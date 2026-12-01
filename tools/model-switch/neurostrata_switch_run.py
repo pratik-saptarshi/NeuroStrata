@@ -1317,6 +1317,11 @@ kill $DPID 2>/dev/null
 
     def cmd_run(self):
         self.require_approval()
+        if self.manifest["stages"].get("flip", {}).get("status") == "complete":
+            raise SystemExit(
+                "this run has already flipped; a switch run is single-use — "
+                "start a fresh run home for another switch"
+            )
         self.preflight()
         try:
             self.stage_freeze()

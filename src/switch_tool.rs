@@ -1210,7 +1210,7 @@ async fn smoke(args: SmokeArgs) -> Result<serde_json::Value> {
     );
 
     let client = reqwest::Client::new();
-    let mcp_call = |id: usize, name: &str, arguments: serde_json::Value| {
+    let mcp_call = |id: usize, name: &'static str, arguments: serde_json::Value| {
         let client = client.clone();
         let addr = addr.clone();
         let token = daemon_token.clone();
