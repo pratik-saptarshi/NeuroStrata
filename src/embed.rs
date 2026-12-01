@@ -581,6 +581,12 @@ impl FastEmbedder {
     /// session exactly; it never re-resolves the model and never
     /// re-reads any configuration source.
     fn with_model(target_model: AcceptableEmbedder, disable_arena: bool) -> Result<Self> {
+        // Model-switch tool hook (feat/model-switch-tool branch):
+        // a user-defined model directory short-circuits registry
+        // resolution. Inert unless the runner sets the hook environment.
+        if let Some(spec) = switch_ud_spec() {
+            return switch_ud_build(&target_model, disable_arena, spec);
+        }
         // The descriptor must describe the model actually loaded: an unknown
         // configured name silently falls back to NomicEmbedTextV15 (768 dims).
         let (model_enum, loaded_model_name, loaded_dims) =
@@ -746,6 +752,122 @@ impl Embedder for FastEmbedder {
             distance_metric: "cosine".into(),
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// Model-switch tool: user-defined (bring-your-own-ONNX) loader hook.
+// Active only when the operator sets
+// NEUROSTRATA_SWITCH_UD_DIR; with it unset, FastEmbedder construction is the
+// stock path untouched. The hook verifies the graph and external-data
+// SHA-256 pins itself (fail closed) in place of the registry pin gate,
+// which has no registry entry to verify a user-defined model against.
+
+struct SwitchUdSpec {
+    dir: PathBuf,
+    graph_sha256: String,
+    data_sha256: String,
+    pooling: fastembed::Pooling,
+    max_length: usize,
+}
+
+fn switch_ud_spec() -> Option<SwitchUdSpec> {
+    let dir = std::env::var_os("NEUROSTRATA_SWITCH_UD_DIR")?;
+    let need = |name: &str| -> String {
+        std::env::var(name)
+            .unwrap_or_else(|_| panic!("Switch UD hook: runner must set {name}"))
+    };
+    let pooling = match need("NEUROSTRATA_SWITCH_UD_POOLING").as_str() {
+        "Cls" => fastembed::Pooling::Cls,
+        "Mean" => fastembed::Pooling::Mean,
+        other => panic!("Switch UD hook: unknown pooling '{other}'"),
+    };
+    let max_length: usize = need("NEUROSTRATA_SWITCH_UD_MAXLEN")
+        .parse()
+        .expect("Switch UD hook: NEUROSTRATA_SWITCH_UD_MAXLEN must be a number");
+    Some(SwitchUdSpec {
+        dir: PathBuf::from(dir),
+        graph_sha256: need("NEUROSTRATA_SWITCH_UD_SHA256"),
+        data_sha256: need("NEUROSTRATA_SWITCH_UD_DATA_SHA256"),
+        pooling,
+        max_length,
+    })
+}
+
+fn switch_sha256_hex(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
+    digest.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn switch_ud_build(
+    target_model: &AcceptableEmbedder,
+    disable_arena: bool,
+    spec: SwitchUdSpec,
+) -> Result<FastEmbedder> {
+    let read = |name: &str| -> Result<Vec<u8>> {
+        fs::read(spec.dir.join(name))
+            .with_context(|| format!("Switch UD hook: read {} from UD dir", name))
+    };
+    let graph = read("model_quantized.onnx")?;
+    let data = read("model_quantized.onnx_data")?;
+    let graph_sha = switch_sha256_hex(&graph);
+    if graph_sha != spec.graph_sha256 {
+        anyhow::bail!(
+            "Switch UD hook: graph sha256 {graph_sha} != pinned {} — refusing to load",
+            spec.graph_sha256
+        );
+    }
+    let data_sha = switch_sha256_hex(&data);
+    if data_sha != spec.data_sha256 {
+        anyhow::bail!(
+            "Switch UD hook: external-data sha256 {data_sha} != pinned {} — refusing to load",
+            spec.data_sha256
+        );
+    }
+    let tokenizer_files = fastembed::TokenizerFiles {
+        tokenizer_file: read("tokenizer.json")?,
+        config_file: read("config.json")?,
+        special_tokens_map_file: read("special_tokens_map.json")?,
+        tokenizer_config_file: read("tokenizer_config.json")?,
+    };
+
+    eprintln!(
+        "Initializing FastEmbedder (Switch UD hook) with model: {} from {:?}",
+        target_model.model_name, spec.dir
+    );
+
+    // Same construction discipline as the stock factory: the shared ORT
+    // environment, the same arena execution-provider decision, and an
+    // IdleSession whose factory captures only construction-time values.
+    let ort_env = shared_ort_environment()?.clone();
+    let captured_identity = target_model.model_name.clone();
+    let pooling = spec.pooling.clone();
+    let max_length = spec.max_length;
+    let factory = move || -> Result<(TextEmbedding, String)> {
+        let model_def = fastembed::UserDefinedEmbeddingModel::new(
+            graph.clone(),
+            tokenizer_files.clone(),
+        )
+        .with_pooling(pooling.clone())
+        .with_external_initializer(
+            "model_quantized.onnx_data".to_string(),
+            data.clone(),
+        );
+        let mut opts = fastembed::InitOptionsUserDefined::new()
+            .with_environment(ort_env.clone())
+            .with_max_length(max_length);
+        if let Some(providers) = arena_execution_providers(disable_arena) {
+            opts = opts.with_execution_providers(providers);
+        }
+        let model = TextEmbedding::try_new_from_user_defined(model_def, opts)?;
+        Ok((model, captured_identity.clone()))
+    };
+    let session = IdleSession::new(factory, idle_unload_threshold()?)?;
+
+    Ok(FastEmbedder {
+        session: Arc::new(session),
+        model_name: target_model.model_name.clone(),
+        dimensions: target_model.dimensions,
+    })
 }
 
 pub struct RemoteEmbedder {

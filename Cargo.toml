@@ -13,6 +13,13 @@ exclude = ["tools/runtime-validation/**"]
 name = "neurostrata-mcp"
 path = "src/main.rs"
 
+# The model-switch tool: a second bin target over the same module tree
+# (the crate ships binary targets only). Its stage operations live in
+# src/switch_tool.rs; the pipeline runner lives in tools/model-switch/.
+[[bin]]
+name = "neurostrata-switch"
+path = "src/switch_main.rs"
+
 # The context DTO contract lives in its own integration test target: the
 # crate ships a binary only, so the test compiles the module from its real
 # source path instead of importing a library that does not exist.
