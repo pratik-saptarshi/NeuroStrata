@@ -86,7 +86,9 @@ class Runner:
     def __init__(self, args):
         self.args = args
         self.mode = args.mode
-        self.run_home = Path(args.run_home).resolve()
+        self.run_home = Path(args.run_home).expanduser().resolve()
+        if args.corpus_export:
+            args.corpus_export = str(Path(args.corpus_export).expanduser().resolve())
         self.run_home.mkdir(parents=True, exist_ok=True)
         (self.run_home / "logs").mkdir(exist_ok=True)
         (self.run_home / "scratch").mkdir(exist_ok=True)
@@ -113,18 +115,18 @@ class Runner:
                 f"# Switch run ledger — {self.run_home.name}\n\n"
                 f"Mode: {self.mode}. Target: {args.target_model}.\n"
             )
-        self.tool_bin = Path(args.tool_bin).resolve() if args.tool_bin else None
-        self.daemon_bin = Path(args.daemon_bin).resolve() if args.daemon_bin else None
-        self.ort_lib = args.ort_lib_dir
+        self.tool_bin = Path(args.tool_bin).expanduser().resolve() if args.tool_bin else None
+        self.daemon_bin = Path(args.daemon_bin).expanduser().resolve() if args.daemon_bin else None
+        self.ort_lib = str(Path(args.ort_lib_dir).expanduser()) if args.ort_lib_dir else None
         if self.mode == "production":
             self.prod_home = Path.home()
         else:
-            self.prod_home = Path(args.prod_home).resolve()
+            self.prod_home = Path(args.prod_home).expanduser().resolve()
         self.prod_config_dir = self.prod_home / ".config" / "neurostrata"
         self.prod_config = self.prod_config_dir / "config.json"
-        self.prod_embedders = self.prod_config_dir / "embedders.json"
+        self.prod_embedders_path = self.prod_config_dir / "embedders.json"
         self.cache_source = (
-            Path(args.cache_source).resolve()
+            Path(args.cache_source).expanduser().resolve()
             if args.cache_source
             else Path.home() / ".cache" / "neuro" / "models" / "fastembed"
         )
@@ -221,9 +223,15 @@ class Runner:
     def netns_argv(self, argv: list) -> list:
         """Wrap a command in a private network namespace (loopback up), so
         its daemon probe on 127.0.0.1:34343 finds nothing and every CLI
-        surface direct-opens the store its HOME's config names."""
+        surface direct-opens the store its HOME's config names.
+
+        -Urn (user + net namespace), not plain -n: this container grants
+        no CAP_NET_ADMIN, so in a plain net namespace loopback stays DOWN
+        — daemons can bind and listen but nothing can connect to them
+        (rehearsal (a) freeze failure, 2026-12-01). Inside a user
+        namespace the process owns the net namespace and may raise lo."""
         return [
-            "unshare", "-n", "sh", "-c",
+            "unshare", "-Urn", "sh", "-c",
             "ip link set lo up 2>/dev/null; exec \"$@\"",
             "_",
         ] + [str(a) for a in argv]
@@ -267,7 +275,7 @@ class Runner:
         return home
 
     def prod_embedders(self) -> list:
-        return json.loads(self.prod_embedders.read_text())
+        return json.loads(self.prod_embedders_path.read_text())
 
     def prod_db_path(self) -> Path:
         cfg = json.loads(self.prod_config.read_text())
@@ -416,7 +424,7 @@ class Runner:
         probe_copy = probe_copy_dir / "ladybug.store"
         shutil.copy2(probe_file, probe_copy)
         entries = self.embedders_with_target(spike["pin_pair"]) \
-            if self.prod_embedders.exists() else [self.target_entry(spike["pin_pair"])]
+            if self.prod_embedders_path.exists() else [self.target_entry(spike["pin_pair"])]
         probe_home = self.make_home("probe-home", entries, db_path=probe_copy)
         rc, out = self.run_cli("qualify-probe-open", probe_home, ["namespaces"], timeout=600)
         refusal = re.search(r"Database file version: (\d+), Current build storage version: (\d+)", out)
@@ -597,7 +605,7 @@ stat -c %Y "$STORE" > "$RAW/post_mtime"
 kill $DPID 2>/dev/null
 """)
         helper.chmod(0o755)
-        rc, _ = self.run_capture("freeze-helper", ["unshare", "-n", "bash", str(helper)],
+        rc, _ = self.run_capture("freeze-helper", ["unshare", "-Urn", "bash", str(helper)],
                                  self.base_env(self.prod_home), timeout=900)
         if not (raw / "shutdown_rc").exists():
             self.fail("freeze", f"freeze helper produced no facts (rc={rc})")
@@ -662,7 +670,7 @@ kill $DPID 2>/dev/null
         a = self.args
         guard = {
             "config.json": sha256_file(self.prod_config),
-            "embedders.json": sha256_file(self.prod_embedders),
+            "embedders.json": sha256_file(self.prod_embedders_path),
         }
         inputs = {"guard": guard, "db_path": str(self.prod_db_path())}
         if self.stage_skip_if_done("freeze", inputs):
@@ -804,7 +812,20 @@ kill $DPID 2>/dev/null
         exports = {}
         exp_dir = self.run_home / "capture" / "exports"
         exp_dir.mkdir(exist_ok=True)
-        for name, flags in variants.items():
+        # The fullest variant runs FIRST with --clear: a frozen store
+        # whose last export is behind its mutations carries dirty
+        # per-namespace freshness flags, and a plain export-graph
+        # refuses on them. --clear is the product's flush path — the
+        # export is taken and the flags are cleared on the disposable
+        # working copy (the snapshot and the frozen store are never
+        # opened, let alone mutated). The remaining variants then run
+        # on the flushed copy. Flag state does not affect content: the
+        # sentinel rows are removed by capture_filter either way.
+        order = ["arch", "default", "nosup", "mig"]
+        for name in order:
+            flags = list(variants[name])
+            if name == "arch":
+                flags.append("--clear")
             out_p = exp_dir / f"export-{name}.json"
             rc, out = self.run_cli(
                 f"capture-export-{name}", cap_home,
@@ -861,32 +882,56 @@ kill $DPID 2>/dev/null
         entries = self.embedders_with_target(pin_pair)
         build_home = self.make_home("build-home", entries)
         store_dir = self.run_home / "staging" / "store"
-        if store_dir.exists():
-            shutil.rmtree(store_dir)
-        store_dir.mkdir(parents=True)
-        rc, ingest, _ = self.run_tool(
-            "build-ingest", build_home,
-            ["ingest", "--model", self.args.target_model, "--dims", str(self.args.target_dims),
-             "--export", str(build_input), "--store-dir", str(store_dir)],
-            timeout=14400,
-        )
-        if rc != 0 or ingest is None:
-            self.fail("build", f"ingest failed rc={rc}")
-        problems = []
-        if ingest["inserted"] != cap["nodes"]:
-            problems.append(f"inserted {ingest['inserted']} != build-input nodes {cap['nodes']}")
-        if ingest["stubs_ingested"] != cap["stub_count"]:
-            problems.append(f"stubs {ingest['stubs_ingested']} != stub ledger {cap['stub_count']}")
-        if ingest["skipped_embed_failed"]:
-            problems.append(f"embed failures: {ingest['skipped_embed_failed'][:5]}")
-        if problems:
-            self.fail("build", "; ".join(problems))
+        staged_file = store_dir / "ladybug.store"
+        # Pass-level resume: a build interrupted between passes (memory
+        # floor, host restart) resumes at the next pass instead of
+        # redoing a long ingest. Substeps are keyed to the frozen
+        # build-input hash and the staged store's presence; a mismatch
+        # discards them and rebuilds from a clean store dir.
+        st = self.manifest["stages"]["build"]
+        sub = st.get("substeps") or {}
+        if sub.get("for_sha") != cap["build_input_sha256"] or not staged_file.exists():
+            sub = {"for_sha": cap["build_input_sha256"]}
+            if store_dir.exists():
+                shutil.rmtree(store_dir)
+            store_dir.mkdir(parents=True)
+        st["substeps"] = sub
+        self.save_manifest()
+
+        def record_sub():
+            st["substeps"] = sub
+            self.save_manifest()
+
+        if "ingest" in sub:
+            ingest = sub["ingest"]
+            self.ledger("Build pass ingest: already complete for this input — skipped (resume).")
+        else:
+            rc, ingest, _ = self.run_tool(
+                "build-ingest", build_home,
+                ["ingest", "--model", self.args.target_model, "--dims", str(self.args.target_dims),
+                 "--export", str(build_input), "--store-dir", str(store_dir)],
+                timeout=14400,
+            )
+            if rc != 0 or ingest is None:
+                self.fail("build", f"ingest failed rc={rc}")
+            problems = []
+            if ingest["inserted"] != cap["nodes"]:
+                problems.append(f"inserted {ingest['inserted']} != build-input nodes {cap['nodes']}")
+            if ingest["stubs_ingested"] != cap["stub_count"]:
+                problems.append(f"stubs {ingest['stubs_ingested']} != stub ledger {cap['stub_count']}")
+            if ingest["skipped_embed_failed"]:
+                problems.append(f"embed failures: {ingest['skipped_embed_failed'][:5]}")
+            if problems:
+                self.fail("build", "; ".join(problems))
+            sub["ingest"] = ingest
+            record_sub()
         # Normalize: the product CLI step, part of the ingest flow —
         # never a repair stage.
-        staged_file = store_dir / "ladybug.store"
         cli_home = self.make_home("build-cli-home", entries, db_path=staged_file)
-        normalize = {}
+        normalize = dict(sub.get("normalize") or {})
         for ns in namespaces:
+            if ns in normalize:
+                continue
             rc, out = self.run_cli(f"build-normalize-{ns}", cli_home, ["normalize-metadata", ns], timeout=3600)
             if rc != 0:
                 self.fail("build", f"normalize-metadata {ns} failed rc={rc}")
@@ -894,6 +939,8 @@ kill $DPID 2>/dev/null
             if not m:
                 self.fail("build", f"normalize-metadata {ns}: output not parseable")
             normalize[ns] = {"scanned": int(m.group(1)), "updated": int(m.group(2))}
+            sub["normalize"] = normalize
+            record_sub()
         self.check_memory_floor("build/replay")
         details_path = self.run_home / "staging" / "declreplay-details.json"
         rc, replay, _ = self.run_tool(
@@ -1093,11 +1140,21 @@ kill $DPID 2>/dev/null
         flip. Returns the pre/post hashes and the new store path."""
         aside = self.run_home / "config-aside"
         aside.mkdir(exist_ok=True)
-        for f in (self.prod_config, self.prod_embedders):
+        for f in (self.prod_config, self.prod_embedders_path):
             shutil.copy2(f, aside / f.name)
-        aside_hashes = {f.name: sha256_file(aside / f.name) for f in (self.prod_config, self.prod_embedders)}
+        aside_hashes = {f.name: sha256_file(aside / f.name) for f in (self.prod_config, self.prod_embedders_path)}
         slug = self.args.store_slug or re.sub(r"[^a-z0-9]+", "", self.args.target_model.lower())
-        new_store = self.prod_db_path().parent / f"ladybug-{slug}.db"
+        current_store = self.prod_db_path()
+        new_store = current_store.parent / f"ladybug-{slug}.db"
+        if new_store.resolve() == current_store.resolve():
+            # NEVER overwrite the serving store file: it is the rollback
+            # store. An identity switch (or any slug colliding with the
+            # current filename) places the staged store under a distinct
+            # name instead. (Found by rehearsal (a): slug "arctic" ==
+            # the current ladybug-arctic.db, and the first flip attempt
+            # overwrote the scratch old store; rollback restored the
+            # configs but could not un-overwrite the file.)
+            new_store = current_store.parent / f"ladybug-{slug}-switched.db"
         for src in (staged_file,
                     staged_file.with_name(staged_file.name + ".store-state.json")):
             if src.exists():
@@ -1110,12 +1167,12 @@ kill $DPID 2>/dev/null
         cfg["db_path"] = str(new_store)
         self.prod_config.write_text(json.dumps(cfg, indent=2) + "\n")
         pin_pair = self.manifest["qualification"]["pin_pair"]
-        self.prod_embedders.write_text(json.dumps(self.embedders_with_target(pin_pair), indent=2) + "\n")
+        self.prod_embedders_path.write_text(json.dumps(self.embedders_with_target(pin_pair), indent=2) + "\n")
         return {
             "aside_hashes": aside_hashes,
             "new_store": str(new_store),
             "config.json_sha256": sha256_file(self.prod_config),
-            "embedders.json_sha256": sha256_file(self.prod_embedders),
+            "embedders.json_sha256": sha256_file(self.prod_embedders_path),
         }
 
     def live_smoke(self) -> dict:
@@ -1152,9 +1209,13 @@ for i in $(seq 1 120); do
   python3 -c "import socket; socket.create_connection(('127.0.0.1', 34343), 1).close()" 2>/dev/null && break
   sleep 1
 done
-NS=$("$BIN" namespaces 2>&1)
+NS=""
+for i in $(seq 1 90); do
+  NS=$("$BIN" namespaces 2>&1)
+  case "$NS" in *"did not answer"*) sleep 2 ;; *) break ;; esac
+done
 DOC=$("$BIN" doctor 2>&1)
-python3 - "$result" "$NS" "$DOC" <<'PYEOF'
+python3 - "{result}" "$NS" "$DOC" <<'PYEOF'
 import json, re, sys
 doc = {{}}
 for m in re.finditer(r"^\\[(.+)\\] (\\d+) memories", sys.argv[3], re.M):
@@ -1165,7 +1226,7 @@ PYEOF
 kill $DPID 2>/dev/null
 """)
         helper.chmod(0o755)
-        rc, _ = self.run_capture("flip-smoke-helper", ["unshare", "-n", "bash", str(helper)],
+        rc, _ = self.run_capture("flip-smoke-helper", ["unshare", "-Urn", "bash", str(helper)],
                                  self.base_env(self.prod_home), timeout=900)
         if not result.exists():
             return {"error": f"flip smoke helper produced no result (rc={rc})"}
@@ -1176,7 +1237,12 @@ kill $DPID 2>/dev/null
         aside = self.run_home / "config-aside"
         for name in ("config.json", "embedders.json"):
             shutil.copy2(aside / name, self.prod_config_dir / name)
-        self.manifest["stages"]["flip"]["rolled_back"] = True
+        flip_st = self.manifest["stages"]["flip"]
+        flip_st["rolled_back"] = True
+        # The recorded edits no longer describe the on-disk configs
+        # (they were just restored); a resume must redo the edits, not
+        # reuse the stale outputs.
+        flip_st.pop("outputs", None)
         self.save_manifest()
         if self.mode == "production":
             self.restart_old_daemon("post-rollback restart on the restored config")
@@ -1203,14 +1269,25 @@ kill $DPID 2>/dev/null
             self.ledger("Stage flip: PARKED at the flip gate (--flip-tap). All four gates PASS. "
                         "Re-run with `stage flip --tap-approved` to proceed.")
             raise SystemExit(10)
-        if st.get("outputs", {}).get("new_store"):
-            # A previous attempt already performed the config edits and
-            # recorded them; never re-edit (a second copies-aside would
-            # capture the FLIPPED configs and destroy the rollback set).
-            flip_outputs = st["outputs"]
-            self.ledger("Stage flip: reusing the recorded config edits from the previous attempt.")
+        recorded = st.get("outputs") or {}
+        edits_in_place = (
+            bool(recorded.get("new_store"))
+            and not st.get("rolled_back")
+            and recorded.get("new_store") == current_db
+            and recorded.get("config.json_sha256") == sha256_file(self.prod_config)
+            and recorded.get("embedders.json_sha256") == sha256_file(self.prod_embedders_path)
+        )
+        if edits_in_place:
+            # A previous attempt performed the config edits and they are
+            # VERIFIED still in place on disk (db_path + both config
+            # hashes match the record, and no rollback intervened);
+            # never re-edit (a second copies-aside would capture the
+            # FLIPPED configs and destroy the rollback set).
+            flip_outputs = recorded
+            self.ledger("Stage flip: recorded config edits verified in place — reusing them.")
         else:
             flip_outputs = self.flip_config_edits(staged_file)
+            self.manifest["stages"]["flip"]["rolled_back"] = False
         self.manifest["stages"]["flip"]["outputs"] = flip_outputs
         self.save_manifest()
         if self.mode == "production":
@@ -1225,9 +1302,28 @@ kill $DPID 2>/dev/null
             time.sleep(5)
         smoke = self.live_smoke()
         self.ledger(f"Live smoke: {json.dumps(smoke)[:500]}")
-        expected = dict(cap["per_namespace"])
-        add_ns = min(cap["per_namespace"], key=lambda k: cap["per_namespace"][k])
-        expected[add_ns] = expected.get(add_ns, 0) + 1
+        # The expected doctor counts are MEASURED from the staged
+        # artefact, not derived from the capture counts: doctor counts
+        # raw rows, including freshness-flag sentinels — and the G-d
+        # smoke's own daemon created one in the add namespace when it
+        # recorded the gate add (rehearsal (a): doctor mcp-verify-test
+        # 5 = 3 build + 1 gate add + 1 sentinel, against a derived
+        # expectation of 4; the artefact was right, the derivation was
+        # wrong). A fresh export of the staged store counts rows the
+        # same way doctor does.
+        pin_pair = self.manifest["qualification"]["pin_pair"]
+        flip_home = self.make_home("flip-home", self.embedders_with_target(pin_pair))
+        exp_out = self.run_home / "staging" / "flip-expect-export.json"
+        rc, exp, _ = self.run_tool(
+            "flip-expect-export", flip_home,
+            ["export", "--model", self.args.target_model, "--dims", str(self.args.target_dims),
+             "--store-file", str(staged_file), "--out", str(exp_out)],
+            timeout=1200,
+        )
+        if rc != 0 or exp is None:
+            self.rollback_flip(flip_outputs, "could not measure the staged store for the smoke expectation")
+            self.fail("flip", f"staged-store export for smoke expectation failed rc={rc}")
+        expected = dict(exp["per_namespace"])
         doctor = smoke.get("doctor", {})
         ok = doctor == expected
         flip_outputs["live_smoke"] = smoke
