@@ -1,6 +1,6 @@
 # React + TypeScript + Vite
 
-This template provides a minimal setup to get React working in Vite with HMR and some ESLint rules.
+This template provides a minimal setup to get React working in Vite with HMR and some oxlint rules.
 
 Currently, two official plugins are available:
 
@@ -11,63 +11,27 @@ Currently, two official plugins are available:
 
 The React Compiler is not enabled on this template because of its impact on dev & build performances. To add it, see [this documentation](https://react.dev/learn/react-compiler/installation).
 
-## Expanding the ESLint configuration
+## Expanding the oxlint configuration
 
-If you are developing a production application, we recommend updating the configuration to enable type-aware lint rules:
+Linting runs with [oxlint](https://oxc.rs/docs/guide/usage/linter.html). Run it with `npm run lint`, which executes `oxlint .` from this directory.
 
-```js
-export default defineConfig([
-  globalIgnores(['dist']),
-  {
-    files: ['**/*.{ts,tsx}'],
-    extends: [
-      // Other configs...
+The configuration lives in `.oxlintrc.json` in this directory. The shipped config applies its rules through an override scoped to `**/*.{ts,tsx}`, with the `typescript` and `react` plugins and the `es2020` and `browser` environments, and it ignores `dist`. Most rules are set to `error`; three react rules stay at `warn`: `react/exhaustive-deps`, `react/incompatible-library`, and `react/unsupported-syntax`.
 
-      // Remove tseslint.configs.recommended and replace with this
-      tseslint.configs.recommendedTypeChecked,
-      // Alternatively, use this for stricter rules
-      tseslint.configs.strictTypeChecked,
-      // Optionally, add this for stylistic rules
-      tseslint.configs.stylisticTypeChecked,
+To extend the rules, edit the `rules` map of that override in `.oxlintrc.json`. Each entry maps a rule name to a severity (`"error"`, `"warn"`, or `"off"`), or to a `[severity, options]` pair:
 
-      // Other configs...
-    ],
-    languageOptions: {
-      parserOptions: {
-        project: ['./tsconfig.node.json', './tsconfig.app.json'],
-        tsconfigRootDir: import.meta.dirname,
-      },
-      // other options...
-    },
-  },
-])
-```
-
-You can also install [eslint-plugin-react-x](https://github.com/Rel1cx/eslint-react/tree/main/packages/plugins/eslint-plugin-react-x) and [eslint-plugin-react-dom](https://github.com/Rel1cx/eslint-react/tree/main/packages/plugins/eslint-plugin-react-dom) for React-specific lint rules:
-
-```js
-// eslint.config.js
-import reactX from 'eslint-plugin-react-x'
-import reactDom from 'eslint-plugin-react-dom'
-
-export default defineConfig([
-  globalIgnores(['dist']),
-  {
-    files: ['**/*.{ts,tsx}'],
-    extends: [
-      // Other configs...
-      // Enable lint rules for React
-      reactX.configs['recommended-typescript'],
-      // Enable lint rules for React DOM
-      reactDom.configs.recommended,
-    ],
-    languageOptions: {
-      parserOptions: {
-        project: ['./tsconfig.node.json', './tsconfig.app.json'],
-        tsconfigRootDir: import.meta.dirname,
-      },
-      // other options...
-    },
-  },
-])
+```json
+{
+  "overrides": [
+    {
+      "files": ["**/*.{ts,tsx}"],
+      "rules": {
+        "no-unused-vars": "error",
+        "react/only-export-components": [
+          "error",
+          { "allowConstantExport": true, "allowCompoundComponents": true }
+        ]
+      }
+    }
+  ]
+}
 ```
