@@ -20,7 +20,7 @@
   "license": "MIT",
   "peerDependencies": {},
   "devDependencies": {
-    "@types/node": "^22.0.0",
+    "@types/node": "^26.6.6",
     "typescript": "^7.0.2"
   },
   "engines": {
