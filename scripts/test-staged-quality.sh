@@ -62,22 +62,22 @@ exit 0
 PRETTIER_EOF
     chmod +x "$bindir/prettier"
 
-    cat > "$bindir/eslint" <<'ESLINT_EOF'
+    cat > "$bindir/oxlint" <<'OXLINT_EOF'
 #!/usr/bin/env bash
-echo "eslint $*" >> "$FAKE_TOOL_LOG"
+echo "oxlint $*" >> "$FAKE_TOOL_LOG"
 exit 0
-ESLINT_EOF
-    chmod +x "$bindir/eslint"
+OXLINT_EOF
+    chmod +x "$bindir/oxlint"
 
-    # Local-only Prettier/ESLint resolution: the quality script resolves
-    # node_modules/.bin/prettier (repo root) and web-ui/node_modules/.bin/eslint
+    # Local-only Prettier/oxlint resolution: the quality script resolves
+    # node_modules/.bin/prettier (repo root) and web-ui/node_modules/.bin/oxlint
     # relative to the repo.  bindir is always $tmpdir/bin, so repo is $tmpdir/repo.
     # Derive repo dir from bindir (always $tmpdir/repo when bindir is $tmpdir/bin).
     local repo_dir
     repo_dir="$(dirname "$bindir")/repo"
     mkdir -p "$repo_dir/node_modules/.bin" "$repo_dir/web-ui/node_modules/.bin"
     cp "$bindir/prettier" "$repo_dir/node_modules/.bin/prettier"
-    cp "$bindir/eslint" "$repo_dir/web-ui/node_modules/.bin/eslint"
+    cp "$bindir/oxlint" "$repo_dir/web-ui/node_modules/.bin/oxlint"
 }
 
 # Test helper: run script in temp repo
@@ -557,8 +557,8 @@ P_EOF
     return 0
 }
 
-# Test 13: PATH eslint exists but local web-ui/node_modules/.bin/eslint absent -> fail with npm --prefix web-ui ci
-test_local_eslint_mandatory() {
+# Test 13: PATH oxlint exists but local web-ui/node_modules/.bin/oxlint absent -> fail with npm --prefix web-ui ci
+test_local_oxlint_mandatory() {
     local tmpdir
     tmpdir=$(mktemp -d)
     local repo="$tmpdir/repo"
@@ -566,13 +566,13 @@ test_local_eslint_mandatory() {
     export FAKE_TOOL_LOG="$tmpdir/tool.log"
 
     mkdir -p "$bindir"
-    cat > "$bindir/eslint" <<'E_EOF'
+    cat > "$bindir/oxlint" <<'E_EOF'
 #!/usr/bin/env bash
-echo "PATH_ESLINT_EXECUTED $*" >> "$FAKE_TOOL_LOG"
+echo "PATH_OXLINT_EXECUTED $*" >> "$FAKE_TOOL_LOG"
 exit 0
 E_EOF
-    chmod +x "$bindir/eslint"
-    # local prettier present so prettier check does not mask the eslint check
+    chmod +x "$bindir/oxlint"
+    # local prettier present so prettier check does not mask the oxlint check
     mkdir -p "$repo/node_modules/.bin"
     cat > "$repo/node_modules/.bin/prettier" <<'P_EOF'
 #!/usr/bin/env bash
@@ -592,24 +592,24 @@ P_EOF
     PATH="$bindir:$PATH" bash "$SCRIPT_PATH" > "$tmpdir/out.log" 2>&1
     local exit_code=$?
 
-    [ $exit_code -ne 0 ] || { echo "Expected nonzero exit when local eslint missing" >&2; cat "$tmpdir/out.log" >&2; return 1; }
-    grep -q "required tool 'eslint' not found" "$tmpdir/out.log" || { echo "Missing eslint setup diagnostic" >&2; cat "$tmpdir/out.log" >&2; return 1; }
+    [ $exit_code -ne 0 ] || { echo "Expected nonzero exit when local oxlint missing" >&2; cat "$tmpdir/out.log" >&2; return 1; }
+    grep -q "required tool 'oxlint' not found" "$tmpdir/out.log" || { echo "Missing oxlint setup diagnostic" >&2; cat "$tmpdir/out.log" >&2; return 1; }
     grep -Fxq "  npm --prefix web-ui ci" "$tmpdir/out.log" || { echo "Setup hint must be exactly 'npm --prefix web-ui ci'" >&2; cat "$tmpdir/out.log" >&2; return 1; }
-    ! grep -q "PATH_ESLINT_EXECUTED" "$FAKE_TOOL_LOG" 2>/dev/null || { echo "PATH eslint executed despite local-only requirement" >&2; cat "$FAKE_TOOL_LOG" >&2; return 1; }
+    ! grep -q "PATH_OXLINT_EXECUTED" "$FAKE_TOOL_LOG" 2>/dev/null || { echo "PATH oxlint executed despite local-only requirement" >&2; cat "$FAKE_TOOL_LOG" >&2; return 1; }
 
     cd - >/dev/null
     rm -rf "$tmpdir"
     return 0
 }
 
-# Test 14: local ESLint runs from $ROOT/web-ui with web-ui-relative args (space-safe, one arg); non-web-ui excluded
-test_eslint_cwd_and_args() {
+# Test 14: local oxlint runs from $ROOT/web-ui with web-ui-relative args (space-safe, one arg); non-web-ui excluded
+test_oxlint_cwd_and_args() {
     local tmpdir
     tmpdir=$(mktemp -d)
     local repo="$tmpdir/repo"
     local bindir="$tmpdir/bin"
     export FAKE_TOOL_LOG="$tmpdir/tool.log"
-    export ESLINT_LOG="$tmpdir/eslint.log"
+    export OXLINT_LOG="$tmpdir/oxlint.log"
 
     mkdir -p "$bindir"
     mkdir -p "$repo/node_modules/.bin" "$repo/web-ui/node_modules/.bin" "$repo/web-ui/src" "$repo/src"
@@ -620,13 +620,13 @@ exit 0
 P_EOF
     chmod +x "$repo/node_modules/.bin/prettier"
 
-    cat > "$repo/web-ui/node_modules/.bin/eslint" <<'E_EOF'
+    cat > "$repo/web-ui/node_modules/.bin/oxlint" <<'E_EOF'
 #!/usr/bin/env bash
-pwd >> "$ESLINT_LOG"
-for a in "$@"; do echo "ARG:$a" >> "$ESLINT_LOG"; done
+pwd >> "$OXLINT_LOG"
+for a in "$@"; do echo "ARG:$a" >> "$OXLINT_LOG"; done
 exit 0
 E_EOF
-    chmod +x "$repo/web-ui/node_modules/.bin/eslint"
+    chmod +x "$repo/web-ui/node_modules/.bin/oxlint"
 
     echo 'export const a = 1;' > "$repo/web-ui/src/a file.ts"
     echo 'const b = 1;' > "$repo/src/b.js"
@@ -639,10 +639,10 @@ E_EOF
     PATH="$bindir:$PATH" bash "$SCRIPT_PATH" > "$tmpdir/out.log" 2>&1
     local exit_code=$?
     [ $exit_code -eq 0 ] || { echo "Expected exit 0, got $exit_code" >&2; cat "$tmpdir/out.log" >&2; return 1; }
-    grep -Eq '/tree/web-ui$' "$ESLINT_LOG" || { echo "ESLint cwd was not the staged snapshot web-ui" >&2; cat "$ESLINT_LOG" >&2; return 1; }
-    grep -Fxq "ARG:src/a file.ts" "$ESLINT_LOG" || { echo "ESLint did not receive web-ui-relative 'src/a file.ts' as one arg" >&2; cat "$ESLINT_LOG" >&2; return 1; }
-    ! grep -q "ARG:src/b.js" "$ESLINT_LOG" || { echo "ESLint received non-web-ui src/b.js" >&2; cat "$ESLINT_LOG" >&2; return 1; }
-    ! grep -q "ARG:web-ui/src/a file.ts" "$ESLINT_LOG" || { echo "ESLint received non-relative web-ui/ prefix" >&2; cat "$ESLINT_LOG" >&2; return 1; }
+    grep -Eq '/tree/web-ui$' "$OXLINT_LOG" || { echo "oxlint cwd was not the staged snapshot web-ui" >&2; cat "$OXLINT_LOG" >&2; return 1; }
+    grep -Fxq "ARG:src/a file.ts" "$OXLINT_LOG" || { echo "oxlint did not receive web-ui-relative 'src/a file.ts' as one arg" >&2; cat "$OXLINT_LOG" >&2; return 1; }
+    ! grep -q "ARG:src/b.js" "$OXLINT_LOG" || { echo "oxlint received non-web-ui src/b.js" >&2; cat "$OXLINT_LOG" >&2; return 1; }
+    ! grep -q "ARG:web-ui/src/a file.ts" "$OXLINT_LOG" || { echo "oxlint received non-relative web-ui/ prefix" >&2; cat "$OXLINT_LOG" >&2; return 1; }
 
     cd - >/dev/null
     rm -rf "$tmpdir"
@@ -1335,8 +1335,8 @@ run_test "Clippy skipped without Rust/Cargo files" test_clippy_skipped_without_r
 run_test "Clippy runs for staged Cargo.toml" test_clippy_runs_for_cargo_manifest
 run_test "Cargo exit 1 with no stdout is fatal" test_cargo_exit1_no_stdout
 run_test "Local Prettier mandatory over PATH" test_local_prettier_mandatory
-run_test "Local ESLint mandatory over PATH" test_local_eslint_mandatory
-run_test "ESLint cwd and web-ui-relative args" test_eslint_cwd_and_args
+run_test "Local oxlint mandatory over PATH" test_local_oxlint_mandatory
+run_test "oxlint cwd and web-ui-relative args" test_oxlint_cwd_and_args
 run_test "Pre-commit delegation quality failure nonzero, ledger unchanged" test_pre_commit_hook_delegation_quality_failure_propagates_nonzero_ledger_unchanged
 run_test "Pre-commit delegation quality success preserves ledger" test_pre_commit_hook_delegation_quality_success_preserves_ledger
 run_test "Pre-commit delegation absent quality script no fabrication" test_pre_commit_hook_delegation_absent_quality_script

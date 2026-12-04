@@ -63,7 +63,7 @@ Formatting and lint enforcement is staged and non-destructive: the pre-commit ho
 
 - Rust staged files: `rustfmt --edition <crate edition> --config skip_children=true --check`; Clippy with staged-file diagnostics filtered by `scripts/clippy-staged-diagnostics.mjs`.
 - Shell staged files: `bash -n` and `shellcheck`.
-- JS/TS staged files: Prettier via local `node_modules/.bin/prettier` (and web-ui ESLint via `web-ui/node_modules/.bin/eslint`).
+- JS/TS staged files: Prettier via local `node_modules/.bin/prettier` (and web-ui oxlint via `web-ui/node_modules/.bin/oxlint`).
 - Full runner: `scripts/check-staged-quality.sh`; all checks use local, repo-locked tools. The hook is fail-closed: if a required tool is absent, the gate reports what is missing and exits nonzero.
 
 ### Repair workflow
