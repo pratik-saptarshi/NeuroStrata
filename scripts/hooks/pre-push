@@ -1,20 +1,22 @@
 #!/bin/bash
-# NeuroStrata pre-push hook: (1) upstream-push guard, (2) task gate.
+# NeuroStrata task gate — scaffolded by neurostrata-bootstrap / task_setup.
 #
+# The hook IS the gate. It runs on every push on ANY git host, so it is the
+# required default; CI is vendor-specific and only a defense-in-depth extra.
 # Install once with:  bash scripts/install-hooks.sh
-# The installer copies this file into the directory git actually runs
-# hooks from (core.hooksPath if set, otherwise the common git dir's
-# hooks/ — shared by all worktrees of the clone). Safe to re-run.
-#
+# (`neurostrata-mcp hooks install` writes these exact bytes into the
+# directory git actually runs hooks from, core.hooksPath honored — one
+# hook text for both install paths, so they cannot drift.)
+
 # ── Guard 1: upstream-push guard (Anthropic-Memory Parity, Task 0.2) ──
 # This fork's venue rule: nothing is pushed to upstream
 # Cognilogical/NeuroStrata without Pratik's explicit per-action
 # consent. The guard is mechanical, not prose: it rejects (exit 1) any
 # push whose remote URL's owner/repo path is Cognilogical/NeuroStrata,
 # in any common form and on any host:
-#   https://github.com/Cognilogical/NeuroStrata[.git]
-#   git@github.com:Cognilogical/NeuroStrata.git
-#   ssh://git@github.com/Cognilogical/NeuroStrata[.git]
+#   https://<host>/Cognilogical/NeuroStrata[.git]
+#   git@<host>:Cognilogical/NeuroStrata.git
+#   ssh://git@<host>/Cognilogical/NeuroStrata[.git]
 # Matching is on the path segment after the host, case-insensitive, so
 # a mirror or proxy host carrying that path is rejected too. The fork
 # (pratik-saptarshi/NeuroStrata) and every other remote pass. The
@@ -56,46 +58,31 @@ if [ -n "$_ns_remote_url" ]; then
 fi
 unset _ns_remote_name _ns_remote_url _ns_path
 
-# ── Guard 2: NeuroStrata task gate ────────────────────────────────────
-# Scaffolded by neurostrata-bootstrap / task_setup.
-# The hook IS the gate. It runs on every push on ANY git host, so it is
-# the required default; CI is vendor-specific and only a defense-in-depth
-# extra. (`neurostrata-mcp hooks install` writes a hook into the
-# directory git actually runs hooks from, core.hooksPath honored; the
-# scaffolded hook text it writes — and that hook hygiene auto-installs
-# over a stale copy — carries the same Guard 1 executable guard above,
-# so either install path, and any hygiene pass, retains the guard.)
-
-command -v neurostrata-mcp >/dev/null 2>&1 || { echo "warning: neurostrata-mcp not found — gate NOT run for this push" >&2; exit 0; }
-if [ "$NEUROSTRATA_SKIP_GATE" = "1" ]; then
-    echo "NeuroStrata task gate: skipped (NEUROSTRATA_SKIP_GATE=1) — the gate did NOT run for this push" >&2
-    exit 0
+# ── Pushed refs (best-effort) ────────────────────────────────────────────
+# git invokes pre-push as: pre-push <remote-name> <remote-url> with one
+# "<local ref> <local sha> <remote ref> <remote sha>" line per updated
+# ref on stdin. Capture them for guards that need the exact push range
+# (e.g. the Rust gate validates pushed refs, not just the checkout).
+# /dev/null or empty stdin yields empty immediately; a TTY is never read
+# (it would hang waiting for input).
+HOOK_PUSH_REFS=""
+if [ ! -t 0 ]; then
+    HOOK_PUSH_REFS="$(cat 2>/dev/null || true)"
 fi
+export HOOK_PUSH_REFS
 
-NAMESPACE=$(basename "$(git rev-parse --show-toplevel)")
-
-# ── NeuroStrata gate (required) ────────────────────────────────────────────
-# --strict maps an unavailable database to a blocking exit too, so a 1
-# below is always a verdict: violations, or a database that could not be
-# checked under --strict. The hook blocks on the verdict code only.
-neurostrata-mcp task gate "$NAMESPACE" --strict
-code=$?
-if [ $code -eq 1 ]; then
-    echo "Push blocked: resolve the tasks above, or NEUROSTRATA_SKIP_GATE=1 git push" >&2
-    exit 1
-fi
-# A 2 here is never a verdict: under --strict the gate itself exits
-# only 0 or 1, so a 2 means the binary that answered was stale,
-# foreign, or died before it could report. Announced, never silent —
-# and it still does not block (0 and 2 pass, per the exit line below).
-if [ $code -eq 2 ]; then
-    echo "warning: neurostrata-mcp task gate exited 2 — the gate could NOT run for this push; proceeding without it" >&2
-fi
-
-# ── project guards (add yours here) ────────────────────────────────────────
-# Add the path of each local guard; it runs before every push on every host.
+# ── Project guards (run before the task gate, independently of it) ───────
+# These run BEFORE Guard 2 below on purpose: NEUROSTRATA_SKIP_GATE=1
+# exits 0 at the top of Guard 2, so project guards placed after it would
+# be skipped along with the task gate; running them first makes them
+# skip-proof.
 # A guard that belongs here does NOT need a CI workflow to be real.
 PROJECT_GATES=(
+    # Rust quality gate: fmt/clippy deltas + audit delta on pushes that
+    # touch Rust sources or manifests. Never blocks on legacy backlog
+    # (the quality-baseline file owns that); see
+    # docs/SECDEVOPS-CHECKLIST.md. Bypass: RUST_QUALITY_SKIP=1.
+    ./scripts/rust-quality-gate.sh
     # Task-coverage gate: blocks pushes when changed docs contain work-item
     # language without a NeuroStrata task ID citation.
     ./scripts/task-coverage-gate.sh
@@ -104,9 +91,41 @@ PROJECT_GATES=(
 
 if [ ${#PROJECT_GATES[@]} -gt 0 ]; then
     for g in "${PROJECT_GATES[@]}"; do
-        [ -f "$g" ] || { echo "task-coverage-gate: guard $g missing — skipping" >&2; continue; }
+        [ -f "$g" ] || { echo "project guard $g missing — skipping" >&2; continue; }
         "$g" || { echo "Push blocked: $g failed" >&2; exit 1; }
     done
 fi
 
-exit 0   # 0 and 2 both pass here unless --strict flips 2 to blocking
+command -v neurostrata-mcp >/dev/null 2>&1 || { echo "error: neurostrata-mcp not found — gate NOT run for this push" >&2; exit 1; }
+if [ "$NEUROSTRATA_SKIP_GATE" = "1" ]; then
+    echo "NeuroStrata task gate: skipped (NEUROSTRATA_SKIP_GATE=1) — the gate did NOT run for this push" >&2
+    exit 0
+fi
+
+# The namespace configured for this project, resolved in one place
+# (`neurostrata-mcp namespace resolve`); a failed lookup blocks the push.
+# The folder name, the namespace this gate checked before, is gated too.
+NAMESPACE=$(neurostrata-mcp namespace resolve) || { echo "error: neurostrata-mcp namespace resolve failed — gate NOT run for this push (an older neurostrata-mcp without the namespace resolve command is a likely cause: upgrade it)" >&2; exit 1; }
+FOLDER_NAMESPACE=$(basename "$(git rev-parse --show-toplevel)")
+GATE_NAMESPACES=("$NAMESPACE")
+[ "$FOLDER_NAMESPACE" = "$NAMESPACE" ] || GATE_NAMESPACES+=("$FOLDER_NAMESPACE")
+
+# ── NeuroStrata gate (required) ────────────────────────────────────────────
+# --strict maps an unavailable database to a blocking exit too, so a 1
+# below is always a verdict: violations, or a database that could not be
+# checked under --strict. The hook blocks on the verdict code only.
+for GATE_NAMESPACE in "${GATE_NAMESPACES[@]}"; do
+    neurostrata-mcp task gate "$GATE_NAMESPACE" --strict
+    code=$?
+    if [ $code -eq 1 ]; then
+        echo "Push blocked: resolve the tasks above" >&2
+        exit 1
+    fi
+    if [ $code -ne 0 ]; then
+        echo "error: neurostrata-mcp task gate exited $code — the gate could NOT run for this push" >&2
+        exit 1
+    fi
+done
+
+exit 0   # the gate passed and all project guards passed
+# neurostrata-hook-sha256: 171b4ce9eab330bbcc44cf25be0d941346ad9e53638092ce5bb0c606f22c2bf8
