@@ -33,7 +33,7 @@ jobs:
     name: Version and test receipt
     runs-on: ubuntu-latest
     env:
-      LBUG_VERSION: "0.22.3"
+      LBUG_VERSION: "0.23.1"
     steps:
       - name: Checkout
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -101,7 +101,7 @@ jobs:
       # LBUG_VERSION pins the engine archive the lbug build script
       # downloads; keep it equal to the lbug crate version in Cargo.toml
       # and move it whenever that version changes.
-      LBUG_VERSION: "0.22.3"
+      LBUG_VERSION: "0.23.1"
     strategy:
       # A failure on one platform still lets the rest build, so a single run
       # shows every platform that is broken rather than just the first.
