@@ -146,6 +146,7 @@ async fn search_inner(params: SearchInnerParams<'_>) -> Result<DomainSearchOutco
                     match conn.query(&hydrate_q) {
                         Ok(rows) => {
                             for row in rows {
+                                let row = row?;
                                 let id = format!("{}", row[0]);
                                 if id.is_empty() || out.contains_key(&id) {
                                     continue;
@@ -298,6 +299,7 @@ async fn search_inner(params: SearchInnerParams<'_>) -> Result<DomainSearchOutco
                     match conn.query(&exact_q) {
                         Ok(rows) => {
                             for row in rows {
+                                let row = row?;
                                 let id: String = format!("{}", row[0]);
                                 let content: String = format!("{}", row[1]);
                                 let user_id: String = format!("{}", row[2]);
@@ -398,6 +400,7 @@ async fn search_inner(params: SearchInnerParams<'_>) -> Result<DomainSearchOutco
             let mut best_by_bare: HashMap<String, (u64, usize)> = HashMap::new();
 
             for row in result {
+                let row = row?;
                 let id: String = format!("{}", row[0]);
                 let distance: f32 = match &row[1] {
                     lbug::Value::Float(f) if f.is_finite() && *f >= 0.0 => *f,
@@ -792,6 +795,7 @@ async fn search_inner(params: SearchInnerParams<'_>) -> Result<DomainSearchOutco
                     match conn.query(q) {
                         Ok(rows) => {
                         for row in rows {
+                            let row = row?;
                             let result_id: String = format!("{}", row[0]);
                             let content: String = format!("{}", row[1]);
                             let user_id: String = format!("{}", row[2]);
@@ -874,6 +878,7 @@ async fn search_inner(params: SearchInnerParams<'_>) -> Result<DomainSearchOutco
                     match conn.query(q) {
                         Ok(rows) => {
                         for row in rows {
+                            let row = row?;
                             let result_id: String = format!("{}", row[0]);
                             // memory_type is at row[3] (r.memory_type) - use column directly for task filter
                             let memory_type: String = format!("{}", row[3]);
@@ -965,6 +970,7 @@ async fn search_inner(params: SearchInnerParams<'_>) -> Result<DomainSearchOutco
                     match conn.query(q) {
                         Ok(rows) => {
                         for row in rows {
+                            let row = row?;
                             let result_id: String = format!("{}", row[0]);
                             let memory_type: String = format!("{}", row[3]);
                             let metadata_str: String = format!("{}", row[7]);
@@ -1058,6 +1064,7 @@ async fn search_inner(params: SearchInnerParams<'_>) -> Result<DomainSearchOutco
                 match conn.query(&episode_sibling_q) {
                     Ok(rows) => {
                     for row in rows {
+                        let row = row?;
                         let result_id: String = format!("{}", row[0]);
                         let content: String = format!("{}", row[1]);
                         let user_id: String = format!("{}", row[2]);
@@ -1512,8 +1519,8 @@ impl OpenProvenance {
             Self::UnverifiedWalReplay => Some("unverified_wal_replay"),
             Self::DiscardedUnreadableWal => Some("discarded_unreadable_wal"),
         }
-    }}
-
+    }
+}
 
 /// One pass of the row-identity audit init() runs (Task 7): the store's
 /// Memory rows classified by their (namespace, id) identity. A row whose
@@ -1880,8 +1887,8 @@ impl Dirty {
 
     fn take(&self) -> bool {
         self.0.swap(false, std::sync::atomic::Ordering::AcqRel)
-    }}
-
+    }
+}
 
 /// Normal open: checksums on, and replay failures throw. The throw is the whole
 /// point -- with it off the engine swallows a failed verification, opens anyway
@@ -2074,9 +2081,7 @@ impl CheckpointLatch {
     fn record_skip(&self) {
         crate::storage::snapshot::record_checkpoint_skip(self.store_path());
     }
-
 }
-
 
 /// After a checkpoint runs out of buffer pool, stop checkpointing for the rest
 /// of this process (see [`CheckpointLatch`] for why).
@@ -2389,9 +2394,7 @@ mod buffer_pool_tests {
         eprintln!("close changed ladybug.db by {on_close} bytes");
         assert_eq!(on_close, 0, "closing the store retried the checkpoint");
     }
-
 }
-
 
 #[cfg(test)]
 mod checkpoint_latch_tests {
@@ -2439,7 +2442,10 @@ mod checkpoint_latch_tests {
         store
             .with_conn(move |conn| {
                 let mut rows = conn.query(&format!("CALL current_setting('{name}') RETURN *"))?;
-                let row = rows.next().expect("current_setting returns one row");
+                let row = rows
+                    .next()
+                    .transpose()?
+                    .expect("current_setting returns one row");
                 Ok(format!("{}", row[0]).to_lowercase())
             })
             .await
@@ -2685,9 +2691,7 @@ mod checkpoint_latch_tests {
             "the next open must not treat this close as unclean: {preserved:?}"
         );
     }
-
 }
-
 
 /// Reads at most the first 25 bytes of a WAL and hands them to the header rule.
 fn read_wal_header_probe(path: &std::path::Path) -> crate::store::wal_header::HeaderProbe {
@@ -3032,8 +3036,8 @@ impl WalSide {
             WalSide::Active => ".wal.unclean.",
             WalSide::Frozen => ".wal.checkpoint.unclean.",
         }
-    }}
-
+    }
+}
 
 /// Both preserved copies of a WAL pair (`#207` B8). A refusing arm restores
 /// only the sides it needs from here; both are recorded so the operator message
@@ -3050,8 +3054,8 @@ impl PreservedPair {
             WalSide::Active => self.active.as_ref(),
             WalSide::Frozen => self.frozen.as_ref(),
         }
-    }}
-
+    }
+}
 
 /// Copies one WAL side aside with the hardened primitive (`create_new`, `0600`,
 /// `O_NOFOLLOW`).
@@ -4498,7 +4502,8 @@ impl Drop for LadybugStore {
                 }
             }
         }
-    }}
+    }
+}
 
 /// The configured model's embedding-space descriptor, synthesized from
 /// the config directory and the store's width alone: the factored form
@@ -4643,7 +4648,6 @@ impl FirstWriteFlip {
         }
     }
 }
-
 
 /// A clonable handle to everything the LockedUnknown provenance
 /// stamp touches, built from `&LadybugStore` at stamp-step entry so
@@ -4804,7 +4808,6 @@ impl LockedUnknownStamp {
         }
     }
 }
-
 
 /// The Phase B migration handle for a data-bearing LockedUnknown
 /// store (#77): a snapshot of the migration's inputs taken at entry
@@ -5316,7 +5319,6 @@ impl LadybugStore {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-
     /// Atomic publication cannot return a timeout while the transaction may
     /// still commit in the background. Log when the ordinary write deadline
     /// expires, then wait for a definitive commit or rollback result. The
@@ -5431,7 +5433,6 @@ impl LadybugStore {
         .map_err(|e| anyhow::anyhow!("the database thread did not finish: {}", e))
     }
 
-
     /// `with_conn` for a caller that already holds `write_lock` (stage-lease
     /// recovery in `remove_orphan_stage_lease_sidecars` is the one such
     /// caller): the write turn's exclusion is already in force for this
@@ -5448,7 +5449,6 @@ impl LadybugStore {
         self.with_conn_inner(f, false).await
     }
 
-
     /// Takes the write turn for a `with_conn` caller, waiting at most
     /// `write_timeout()` — the same budget `write_with_deadline` gives its
     /// own queue. The wait is a queue wait only: no statement has been
@@ -5462,7 +5462,6 @@ impl LadybugStore {
     async fn acquire_write_turn(&self) -> Result<tokio::sync::OwnedMutexGuard<()>> {
         self.acquire_write_turn_within(write_timeout()).await
     }
-
 
     /// Maintain the sidecar at a successful `init`, keyed on the
     /// *serving* descriptor: the
@@ -5502,9 +5501,9 @@ impl LadybugStore {
                             &self.local_path,
                             &state,
                         ) {
-                            Ok(()) => {
-                                self.set_cached_store_state(CachedStoreState::Recorded(Box::new(state)))
-                            }
+                            Ok(()) => self.set_cached_store_state(CachedStoreState::Recorded(
+                                Box::new(state),
+                            )),
                             Err(e) => {
                                 tracing::warn!("store-state sidecar update failed: {e}")
                             }
@@ -5520,9 +5519,9 @@ impl LadybugStore {
                             &self.local_path,
                             &state,
                         ) {
-                            Ok(()) => {
-                                self.set_cached_store_state(CachedStoreState::Recorded(Box::new(state)))
-                            }
+                            Ok(()) => self.set_cached_store_state(CachedStoreState::Recorded(
+                                Box::new(state),
+                            )),
                             Err(e) => {
                                 tracing::warn!("store-state sidecar write failed: {e}")
                             }
@@ -6040,9 +6039,7 @@ impl LadybugStore {
         // points carry them.
         self.with_conn_inner(f, true).await
     }
-
 }
-
 
 /// One shape warning produced during vocabulary validation of a write.
 #[derive(Debug, Clone)]
@@ -6377,7 +6374,11 @@ impl HygieneView for LiveView<'_, '_> {
         );
         let live = match self.conn.query(&q) {
             Ok(mut res) => match res.next() {
-                Some(row) => !hygiene_meta_archived(&format!("{}", row[0])),
+                Some(Ok(row)) => !hygiene_meta_archived(&format!("{}", row[0])),
+                Some(Err(e)) => {
+                    self.fail("reading a target row", e);
+                    false
+                }
                 None => false,
             },
             Err(e) => {
@@ -6429,6 +6430,13 @@ impl HygieneView for LiveView<'_, '_> {
             Ok(mut res) => {
                 let mut live = 0usize;
                 while let Some(row) = res.next() {
+                    let row = match row {
+                        Ok(row) => row,
+                        Err(e) => {
+                            self.fail("looking up ids by prefix", e);
+                            return false;
+                        }
+                    };
                     if !hygiene_meta_archived(&format!("{}", row[0])) {
                         live += 1;
                         if live > 1 {
@@ -6767,7 +6775,7 @@ fn hygiene_repair_chunk(
             "MATCH (m:Memory) WHERE m.id = '{}' AND m.namespace = '{safe_ns}' RETURN m.id, m.memory_type, m.location, m.content, m.metadata",
             escape_ladybug_string(id)
         ))?;
-        while let Some(row) = res.next() {
+        while let Some(row) = res.next().transpose()? {
             let meta_str = format!("{}", row[4]);
             if hygiene_meta_archived(&meta_str) {
                 continue;
@@ -6876,7 +6884,13 @@ fn active_generation_of_source(conn: &Connection, namespace: &str, source_key: &
     );
     match conn.query(&query) {
         Ok(mut rows) => match rows.next() {
-            Some(row) => format!("{}", row[0]).parse::<i64>().unwrap_or(0).max(0) as u64,
+            Some(Ok(row)) => format!("{}", row[0]).parse::<i64>().unwrap_or(0).max(0) as u64,
+            Some(Err(e)) => {
+                tracing::warn!(
+                    "active_generation_of_source query failed for ({namespace}, {source_key}): {e}"
+                );
+                0
+            }
             None => 0,
         },
         Err(e) => {
@@ -6902,6 +6916,15 @@ fn active_generation_of(conn: &Connection, namespace: &str) -> u64 {
         Ok(rows) => {
             let mut latest: u64 = 0;
             for row in rows {
+                // A row that fails to materialize is a failed read, like the
+                // query failing: log it and report no active generation.
+                let row = match row {
+                    Ok(row) => row,
+                    Err(e) => {
+                        tracing::warn!("active_generation_of query failed for {namespace}: {e}");
+                        return 0;
+                    }
+                };
                 if let Ok(g) = format!("{}", row[0]).parse::<i64>() {
                     if g > 0 {
                         latest = latest.max(g as u64);
@@ -6945,6 +6968,7 @@ fn active_generations_checked(
     );
     let mut gens = std::collections::HashSet::new();
     for row in conn.query(&query)? {
+        let row = row?;
         if let Ok(g) = format!("{}", row[0]).parse::<i64>() {
             if g > 0 {
                 gens.insert(g as u64);
@@ -6965,6 +6989,7 @@ fn previous_generations_of(
     );
     let mut gens = std::collections::HashSet::new();
     for row in conn.query(&query)? {
+        let row = row?;
         if let Ok(g) = format!("{}", row[0]).parse::<i64>() {
             if g > 0 {
                 gens.insert(g as u64);
@@ -6984,6 +7009,7 @@ fn ingest_pointers_of(conn: &Connection, namespace: &str) -> Result<Vec<(String,
     );
     let mut out = Vec::new();
     for row in conn.query(&query)? {
+        let row = row?;
         let source = format!("{}", row[0]);
         let active = format!("{}", row[1]).parse::<i64>().unwrap_or(0).max(0) as u64;
         let previous = format!("{}", row[2]).parse::<i64>().unwrap_or(0).max(0) as u64;
@@ -7025,6 +7051,7 @@ fn staging_generations_at(
     );
     let mut gens = std::collections::HashSet::new();
     for row in conn.query(&query)? {
+        let row = row?;
         let created_at = format!("{}", row[2]).parse::<i64>().unwrap_or(0);
         if now.saturating_sub(created_at) > STAGING_TTL_SECS {
             continue;
@@ -7078,6 +7105,15 @@ pub(crate) fn active_generations_by_source_of(
     match conn.query(&query) {
         Ok(rows) => {
             for row in rows {
+                // A row that fails to materialize is a failed read, like the
+                // query failing: log it and report no active generations.
+                let row = match row {
+                    Ok(row) => row,
+                    Err(e) => {
+                        tracing::warn!("active_generations_by_source_of query failed: {e}");
+                        return (HashMap::new(), std::collections::HashSet::new(), None);
+                    }
+                };
                 let source_key = format!("{}", row[0]);
                 let gen = match format!("{}", row[1]).parse::<i64>() {
                     Ok(g) if g > 0 => g,
@@ -7286,7 +7322,6 @@ fn normative_slot_limit(limit: usize) -> usize {
     usize::min(3, limit.div_ceil(2))
 }
 
-
 /// Two-pool slot reservation (`neurostrata-5xjo` §4.3), backed by the formally
 /// verified `crate::formal_kernel::allocate_hybrid_slots` allocator:
 /// 1. Primary Normative Quota (`normative_slot_limit(limit)`) for `DirectMatch`
@@ -7438,6 +7473,15 @@ fn all_active_generations(conn: &Connection) -> std::collections::HashSet<(Strin
     match conn.query(query) {
         Ok(rows) => {
             for row in rows {
+                // A row that fails to materialize is a failed read, like the
+                // query failing: log it and report no active generations.
+                let row = match row {
+                    Ok(row) => row,
+                    Err(e) => {
+                        tracing::warn!("all_active_generations query failed: {e}");
+                        return std::collections::HashSet::new();
+                    }
+                };
                 let ns = if let lbug::Value::String(s) = &row[0] {
                     s.clone()
                 } else {
@@ -8003,6 +8047,7 @@ fn create_missing_edges(
 
     let mut present = std::collections::HashSet::new();
     for row in existing {
+        let row = row?;
         present.insert((format!("{}", row[0]), format!("{}", row[1])));
     }
 
@@ -8063,6 +8108,7 @@ fn create_missing_edges(
             list, rel_type, safe_ns, replay.now, replay.generation, safe_extractor, evidence
         );
         for row in conn.query(&query)? {
+            let row = row?;
             created += format!("{}", row[0]).parse::<usize>().unwrap_or(0);
         }
     }
@@ -8087,7 +8133,9 @@ fn create_missing_edges(
                 "MATCH (m:Memory) WHERE m.namespace = '{safe_ns}' AND m.id = '{safe_id}' RETURN m.metadata"
             );
             let mut rows = conn.query(&read)?;
-            let Some(row) = rows.next() else { continue };
+            let Some(row) = rows.next().transpose()? else {
+                continue;
+            };
             let lbug::Value::String(meta_str) = &row[0] else {
                 continue;
             };
@@ -8165,6 +8213,7 @@ fn reconcile_declared_edges_on(
     stale_query.push_str(" RETURN b.id");
     let mut stale = Vec::new();
     for row in conn.query(&stale_query)? {
+        let row = row?;
         stale.push(format!("{}", row[0]));
     }
     if !stale.is_empty() {
@@ -8189,7 +8238,7 @@ fn reconcile_declared_edges_on(
          RETURN m.metadata"
     );
     let mut rows = conn.query(&meta_query)?;
-    if let Some(row) = rows.next() {
+    if let Some(row) = rows.next().transpose()? {
         if let lbug::Value::String(meta_str) = &row[0] {
             if let Ok(mut meta) = serde_json::from_str::<serde_json::Value>(meta_str) {
                 let mut changed = false;
@@ -8325,7 +8374,7 @@ impl LadybugStore {
             );
             let count = conn
                 .query(&count_query)?
-                .next()
+                .next().transpose()?
                 .map(|row| format!("{}", row[0]).parse::<i64>().unwrap_or(0).max(0) as usize)
                 .unwrap_or(0);
             if count == 0 {
@@ -8392,7 +8441,7 @@ impl LadybugStore {
                 let mut generations = std::collections::BTreeSet::new();
                 let mut by_source: HashMap<String, std::collections::BTreeSet<u64>> =
                     HashMap::new();
-                while let Some(row) = rows.next() {
+                while let Some(row) = rows.next().transpose()? {
                     let id = format!("{}", row[0]);
                     let Some((_, generation, _)) = split_scoped_id(&id) else {
                         continue;
@@ -8558,6 +8607,7 @@ impl LadybugStore {
             let mut rows: Vec<(String, String)> = Vec::new();
             let now = chrono::Utc::now().timestamp();
             for row in res {
+                let row = row?;
                 let id = if let lbug::Value::String(s) = &row[0] {
                     s.clone()
                 } else {
@@ -8740,6 +8790,7 @@ impl LadybugStore {
             let mut results = Vec::new();
 
             for row in result {
+                let row = row?;
                 let id: String = format!("{}", row[0]);
                 let content: String = format!("{}", row[1]);
                 let uid: String = format!("{}", row[2]);
@@ -8878,7 +8929,7 @@ impl LadybugStore {
                     );
                     let mut res = conn.query(&query)?;
                     let mut out = Vec::new();
-                    while let Some(row) = res.next() {
+                    while let Some(row) = res.next().transpose()? {
                         let meta_str = format!("{}", row[4]);
                         let meta: Value = serde_json::from_str(&meta_str).unwrap_or(serde_json::json!({}));
                         let archived = meta.get("archived").and_then(|v| v.as_bool()).unwrap_or(false);
@@ -8957,6 +9008,12 @@ impl LadybugStore {
                     );
                     if let Ok(mut res) = conn.query(&q) {
                         while let Some(row) = res.next() {
+                            // Best-effort read: a row that fails to materialize
+                            // ends this table's read, as a failed query ends it.
+                            let row = match row {
+                                Ok(row) => row,
+                                Err(_) => break,
+                            };
                             out.insert((format!("{}", row[0]), format!("{}", row[1]), rel));
                         }
                     }
@@ -9385,6 +9442,7 @@ impl LadybugStore {
                     let active = ActiveGenerations::read(conn, &namespace_owned);
                     let mut docs = Vec::new();
                     for row in rows {
+                        let row = row?;
                         let id: String = format!("{}", row[0]);
                         let content: String = format!("{}", row[1]);
                         let user_id: String = format!("{}", row[2]);
@@ -9521,6 +9579,7 @@ impl LadybugStore {
                 // snapshot is per namespace; a whole-store rebuild reuses it.
                 let mut snapshots: HashMap<String, ActiveGenerations> = HashMap::new();
                 for row in rows {
+                    let row = row?;
                     let ns: String = format!("{}", row[0]);
                     let id: String = format!("{}", row[1]);
                     let content: String = format!("{}", row[2]);
@@ -9856,6 +9915,7 @@ impl LadybugStore {
                 let rows = conn.query(&q)?;
                 let mut out = Vec::new();
                 for row in rows {
+                    let row = row?;
                     let id = format!("{}", row[0]);
                     let ts = format!("{}", row[1]).parse::<i64>().unwrap_or(0);
                     let value = format!("{}", row[2]).parse::<f64>().unwrap_or(0.0);
@@ -9920,6 +9980,7 @@ impl LadybugStore {
             let rows = conn.query(&q)?;
             let mut docs = Vec::new();
             for row in rows {
+                let row = row?;
                 let id = format!("{}", row[0]);
                 let content = format!("{}", row[1]);
                 let user_id = format!("{}", row[2]);
@@ -9966,6 +10027,7 @@ impl LadybugStore {
                 match conn.query(&eq) {
                     Ok(erows) => {
                         for erow in erows {
+                            let erow = erow?;
                             let from = format!("{}", erow[0]);
                             let to = format!("{}", erow[1]);
                             let src_str = format!("{}", erow[2]);
@@ -10001,8 +10063,8 @@ impl LadybugStore {
             Ok((docs, edges))
         })
         .await
-    }}
-
+    }
+}
 
 /// The Memory schema DDL at `dimensions`: the node-table string
 /// and the five rel-table strings `init`'s schema closure runs.
@@ -10087,6 +10149,12 @@ fn graft_pk_column(conn: &Connection, created_fresh: bool) -> bool {
             .query("MATCH (m:Memory) WHERE m.namespace IS NOT NULL RETURN m.id, m.namespace, m.pk")
         {
             for row in rows.by_ref() {
+                // Best-effort audit: a row that fails to materialize ends the
+                // scan, as a failed query ends it above.
+                let row = match row {
+                    Ok(row) => row,
+                    Err(_) => break,
+                };
                 let row_id = format!("{}", row[0]);
                 let row_ns = format!("{}", row[1]);
                 let row_pk = format!("{}", row[2]);
@@ -10180,6 +10248,7 @@ impl MemoryCatalogFacts {
 fn inspect_memory_embedding_and_count(conn: &Connection) -> Result<MemoryCatalogFacts> {
     let mut embedding: Option<lbug::Value> = None;
     for row in conn.query("CALL table_info('Memory') RETURN *")? {
+        let row = row?;
         let name = match row.get(1) {
             Some(lbug::Value::String(s)) => s.as_str(),
             _ => continue,
@@ -10190,7 +10259,10 @@ fn inspect_memory_embedding_and_count(conn: &Connection) -> Result<MemoryCatalog
         embedding = row.get(2).cloned();
     }
     let mut count_rows = conn.query("MATCH (m:Memory) RETURN count(m)")?;
-    let count = count_rows.next().and_then(|row| row.get(0).cloned());
+    let count = count_rows
+        .next()
+        .transpose()?
+        .and_then(|row| row.get(0).cloned());
     Ok(MemoryCatalogFacts { embedding, count })
 }
 
@@ -10444,7 +10516,6 @@ enum WalRole {
     Both,
     None,
 }
-
 
 impl LadybugStore {
     /// The snapshot retention budget `export_database` prunes with. The
@@ -10862,11 +10933,9 @@ impl VectorStore for LadybugStore {
         let locked_unknown_attested_empty =
             std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let locked_unknown_attested_flag = locked_unknown_attested_empty.clone();
-        let pk_ready_flag =
-            std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let pk_ready_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let pk_ready_flag_in_closure = pk_ready_flag.clone();
-        let audit_flag =
-            std::sync::Arc::new(std::sync::Mutex::new(RowIdentityAudit::default()));
+        let audit_flag = std::sync::Arc::new(std::sync::Mutex::new(RowIdentityAudit::default()));
         let audit_flag_in_closure = audit_flag.clone();
         #[cfg(test)]
         let db_path = self.local_path.clone();
@@ -10946,7 +11015,7 @@ impl VectorStore for LadybugStore {
             // here degrades to a count, never an error.
             let mut audit = RowIdentityAudit::default();
             if let Ok(mut rows) = conn.query("MATCH (m:Memory) RETURN count(m)") {
-                if let Some(row) = rows.next() {
+                if let Ok(Some(row)) = rows.next().transpose() {
                     audit.total_rows = format!("{}", row[0]).parse().unwrap_or(0);
                 }
             }
@@ -10955,6 +11024,12 @@ impl VectorStore for LadybugStore {
                 "MATCH (m:Memory) WHERE m.namespace IS NULL RETURN m.id, m.metadata",
             ) {
                 for row in rows.by_ref() {
+                    // Best-effort audit: a row that fails to materialize ends
+                    // the scan, as a failed query ends it above.
+                    let row = match row {
+                        Ok(row) => row,
+                        Err(_) => break,
+                    };
                     orphans.push((format!("{}", row[0]), format!("{}", row[1])));
                 }
             }
@@ -11188,10 +11263,9 @@ impl VectorStore for LadybugStore {
             *self
                 .identity_audit
                 .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner()) =
-                *audit_flag
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = *audit_flag
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
         }
         outcome
     }
@@ -11631,7 +11705,7 @@ impl VectorStore for LadybugStore {
                         escape_ladybug_string(&check_ns)
                     );
                     let mut result = conn.query(&query)?;
-                    let found = result.next().map(|row| format!("{}", row[0]));
+                    let found = result.next().transpose()?.map(|row| format!("{}", row[0]));
                     Ok(found)
                 })
                 .await?;
@@ -11655,7 +11729,7 @@ impl VectorStore for LadybugStore {
                 safe_id
             ))?;
             let held_count = held
-                .next()
+                .next().transpose()?
                 .map(|row| format!("{}", row[0]).parse::<i64>().unwrap_or(0))
                 .unwrap_or(0);
             if held_count > 0 {
@@ -11905,7 +11979,17 @@ impl VectorStore for LadybugStore {
                 let target_type = {
                     let q = format!("MATCH (m:Memory {{id: '{}'}}) RETURN m.memory_type", escape_ladybug_string(&target));
                     match conn.query(&q) {
-                        Ok(mut r) => r.next().map(|row| format!("{}", row[0])).unwrap_or_default(),
+                        Ok(mut r) => match r.next().transpose() {
+                            Ok(row) => row
+                                .map(|row| format!("{}", row[0]))
+                                .unwrap_or_default(),
+                            Err(e) => {
+                                tracing::warn!(
+                                    "upsert target_type lookup failed for {target}: {e}"
+                                );
+                                String::new()
+                            }
+                        },
                         Err(e) => {
                             tracing::warn!("upsert target_type lookup failed for {target}: {e}");
                             String::new()
@@ -12045,7 +12129,7 @@ impl VectorStore for LadybugStore {
                 "MATCH (m:Memory) WHERE m.id = '{safe_id}' AND m.namespace = '{safe_ns}' RETURN m.metadata"
             );
             let mut rows = conn.query(&read)?;
-            let Some(row) = rows.next() else {
+            let Some(row) = rows.next().transpose()? else {
                 return Ok(());
             };
             let metadata_str = format!("{}", row[0]);
@@ -12326,6 +12410,7 @@ impl VectorStore for LadybugStore {
             let result = conn.query(&search_query)?;
             let mut out = Vec::new();
             for row in result {
+                let row = row?;
                 if out.len() >= limit {
                     break;
                 }
@@ -12453,6 +12538,7 @@ impl VectorStore for LadybugStore {
             let result = conn.query(&query)?;
             let mut out = Vec::new();
             for row in result {
+                let row = row?;
                 let id: String = format!("{}", row[0]);
                 let content: String = format!("{}", row[1]);
                 let user_id: String = format!("{}", row[2]);
@@ -12542,7 +12628,7 @@ impl VectorStore for LadybugStore {
                 safe_id
             ))?;
             let held_count = held
-                .next()
+                .next().transpose()?
                 .map(|row| format!("{}", row[0]).parse::<i64>().unwrap_or(0))
                 .unwrap_or(0);
             if held_count > 0 {
@@ -12690,6 +12776,7 @@ impl VectorStore for LadybugStore {
                             vec![("pk", lbug::Value::String(old_pk.clone()))],
                         )?;
                         for row in rows {
+                            let row = row?;
                             let other_pk = format!("{}", row[0]);
                             // A self-edge's other end is the moved row
                             // itself, and the outgoing pass already
@@ -12842,18 +12929,14 @@ impl VectorStore for LadybugStore {
         // copies below.
         let mig_source = source.clone();
         let mig_aliases = self.path_aliases.clone();
-        let (returned, mig) = Self::write_owning_turn(
-            self.db.clone(),
-            latch.clone(),
-            turn,
-            move |conn| {
+        let (returned, mig) =
+            Self::write_owning_turn(self.db.clone(), latch.clone(), turn, move |conn| {
                 let writer = acquire_database_writer_lock(&mig_source)?;
                 migrate_legacy_stages_at_snapshot_cut(conn, &mig_source, &mig_aliases)?;
                 let stages = read_stage_provenance(conn)?;
                 Ok((writer, stages))
-            },
-        )
-        .await?;
+            })
+            .await?;
         turn = returned;
         let (snapshot_writer, stage_provenance) = mig?;
         let stage_namespaces: Vec<String> = stage_provenance
@@ -13043,6 +13126,7 @@ impl VectorStore for LadybugStore {
                 );
                 let mut existing = std::collections::HashSet::new();
                 for row in conn.query(&existing_query)? {
+                    let row = row?;
                     existing.insert(format!("{}", row[0]));
                 }
                 // The unchanged head is the provenance source: its stored
@@ -13054,7 +13138,7 @@ impl VectorStore for LadybugStore {
                          RETURN m.metadata, m.location, m.location_lines, m.content"
                     );
                     let mut rows = conn.query(&query)?;
-                    rows.next().map(|row| {
+                    rows.next().transpose()?.map(|row| {
                         let metadata = match &row[0] {
                             lbug::Value::String(raw) => {
                                 serde_json::from_str(raw).unwrap_or_else(|_| serde_json::json!({}))
@@ -13122,7 +13206,7 @@ impl VectorStore for LadybugStore {
                          RETURN m.metadata"
                     );
                     let mut rows = conn.query(&read_q)?;
-                    if let Some(row) = rows.next() {
+                    if let Some(row) = rows.next().transpose()? {
                         if let lbug::Value::String(meta_str) = &row[0] {
                             if let Ok(mut meta) = serde_json::from_str::<Value>(meta_str) {
                                 if let Some(obj) = meta.as_object_mut() {
@@ -13499,9 +13583,14 @@ impl VectorStore for LadybugStore {
                 escape_ladybug_string(&namespace_owned)
             );
             let has_stale_mention_edges = match conn.query(&existing_mention_q) {
+                // Fail-closed, as the query-error arm is: a row that fails to
+                // materialize counts as a stale edge, so the edges are rebuilt.
                 Ok(rows) => rows.into_iter().any(|row| {
-                    let pair = (format!("{}", row[0]), format!("{}", row[1]));
-                    !wanted_mention_set.contains(&pair)
+                    row.map(|row| {
+                        let pair = (format!("{}", row[0]), format!("{}", row[1]));
+                        !wanted_mention_set.contains(&pair)
+                    })
+                    .unwrap_or(true)
                 }),
                 Err(_) => true,
             };
@@ -13571,7 +13660,7 @@ impl VectorStore for LadybugStore {
             );
             let mut current: i64 = 0;
             let mut rows = conn.query(&read)?;
-            if let Some(row) = rows.next() {
+            if let Some(row) = rows.next().transpose()? {
                 current = format!("{}", row[0]).parse::<i64>().unwrap_or(0);
             }
             let next = (current.max(0) as u64).saturating_add(1);
@@ -13610,7 +13699,7 @@ impl VectorStore for LadybugStore {
             );
             let base = conn
                 .query(&read_active)?
-                .next()
+                .next().transpose()?
                 .map(|row| format!("{}", row[0]).parse::<i64>().unwrap_or(0).max(0) as u64)
                 .unwrap_or(0);
             let staging_id = format!(
@@ -13661,7 +13750,7 @@ impl VectorStore for LadybugStore {
             );
             let previous = conn
                 .query(&read_active)?
-                .next()
+                .next().transpose()?
                 .map(|row| format!("{}", row[0]).parse::<i64>().unwrap_or(0).max(0) as u64)
                 .unwrap_or(0);
             let write = format!(
@@ -13751,6 +13840,7 @@ impl VectorStore for LadybugStore {
             let rows = conn.query(&query)?;
             let mut ids = Vec::new();
             for row in rows {
+                let row = row?;
                 ids.push(format!("{}", row[0]));
             }
             Ok(ids)
@@ -13780,7 +13870,7 @@ impl VectorStore for LadybugStore {
             );
             let mut result = conn.query(&query)?;
             let mut out = Vec::new();
-            while let Some(row) = result.next() {
+            while let Some(row) = result.next().transpose()? {
                 let id: String = format!("{}", row[0]);
                 let memory_type: String = format!("{}", row[1]);
                 let location: String = format!("{}", row[2]);
@@ -13851,7 +13941,7 @@ impl VectorStore for LadybugStore {
 
             let mut result = conn.query(&query)?;
 
-            if let Some(row) = result.next() {
+            if let Some(row) = result.next().transpose()? {
                 // The column is FLOAT[N], a fixed-size ARRAY, so the engine hands
                 // back Value::Array. Matching only Value::List meant this always
                 // returned an empty vector, and every caller that read a memory
@@ -13934,6 +14024,7 @@ impl VectorStore for LadybugStore {
 
             let mut namespaces = Vec::new();
             for row in result {
+                let row = row?;
                 if let lbug::Value::String(ns) = row[0].clone() {
                     if !hidden_stages.contains(&ns) {
                         namespaces.push(ns);
@@ -13976,6 +14067,7 @@ impl VectorStore for LadybugStore {
             let result_nodes = conn.query(query_nodes)?;
 
             for row in result_nodes {
+                let row = row?;
                 let id = if let lbug::Value::String(s) = &row[0] { s.clone() } else { continue };
                 let namespace = if let lbug::Value::String(s) = &row[1] { s.clone() } else { "global".to_string() };
                 if hidden_stage_namespaces.contains(&namespace) {
@@ -14082,6 +14174,7 @@ impl VectorStore for LadybugStore {
             let query_relates = "MATCH (a:Memory)-[r:RELATES_TO]->(b:Memory) RETURN a.id, b.id;";
             let res_relates = conn.query(query_relates)?;
             for row in res_relates {
+                let row = row?;
                 let source = if let lbug::Value::String(s) = &row[0] { s.clone() } else { continue };
                 let target = if let lbug::Value::String(s) = &row[1] { s.clone() } else { continue };
                 if !include_retired && (retired_ids.contains(&source) || retired_ids.contains(&target)) {
@@ -14101,6 +14194,7 @@ impl VectorStore for LadybugStore {
             let query_contains = "MATCH (a:Memory)-[r:CONTAINS]->(b:Memory) RETURN a.id, b.id;";
             let res_contains = conn.query(query_contains)?;
             for row in res_contains {
+                let row = row?;
                 let source = if let lbug::Value::String(s) = &row[0] { s.clone() } else { continue };
                 let target = if let lbug::Value::String(s) = &row[1] { s.clone() } else { continue };
                 if !include_retired && (retired_ids.contains(&source) || retired_ids.contains(&target)) {
@@ -14120,6 +14214,7 @@ impl VectorStore for LadybugStore {
             let query_governs = "MATCH (a:Memory)-[r:GOVERNS]->(b:Memory) RETURN a.id, b.id;";
             let res_governs = conn.query(query_governs)?;
             for row in res_governs {
+                let row = row?;
                 let source = if let lbug::Value::String(s) = &row[0] { s.clone() } else { continue };
                 let target = if let lbug::Value::String(s) = &row[1] { s.clone() } else { continue };
                 if !include_retired && (retired_ids.contains(&source) || retired_ids.contains(&target)) {
@@ -14141,6 +14236,7 @@ impl VectorStore for LadybugStore {
             let query_extracted = "MATCH (a:Memory)-[r:EXTRACTED_FROM]->(b:Memory) RETURN a.id, b.id;";
             let res_extracted = conn.query(query_extracted)?;
             for row in res_extracted {
+                let row = row?;
                 let source = if let lbug::Value::String(s) = &row[0] { s.clone() } else { continue };
                 let target = if let lbug::Value::String(s) = &row[1] { s.clone() } else { continue };
                 if !include_retired && (retired_ids.contains(&source) || retired_ids.contains(&target)) {
@@ -14160,6 +14256,7 @@ impl VectorStore for LadybugStore {
             let query_depends = "MATCH (a:Memory)-[r:DEPENDS_ON]->(b:Memory) RETURN a.id, b.id;";
             let res_depends = conn.query(query_depends)?;
             for row in res_depends {
+                let row = row?;
                 let source = if let lbug::Value::String(s) = &row[0] { s.clone() } else { continue };
                 let target = if let lbug::Value::String(s) = &row[1] { s.clone() } else { continue };
                 if !include_retired && (retired_ids.contains(&source) || retired_ids.contains(&target)) {
@@ -14202,7 +14299,8 @@ impl VectorStore for LadybugStore {
                     }
                     Err(error) => return Err(error.into()),
                 };
-                Ok(rows.next().is_some_and(|row| format!("{}", row[0]) != "0"))
+                let first = rows.next().transpose()?;
+                Ok(first.is_some_and(|row| format!("{}", row[0]) != "0"))
             })
             .await?;
         if already_present {
@@ -14317,6 +14415,7 @@ impl VectorStore for LadybugStore {
                     ))?;
                     let mut page = Vec::with_capacity(128);
                     for row in staged.by_ref() {
+                        let row = row?;
                         page.push((format!("{}", row[0]), format!("{}", row[1])));
                     }
                     drop(staged);
@@ -14396,6 +14495,7 @@ impl VectorStore for LadybugStore {
                 let mut edge_rows = Vec::new();
                 let mut known_ids = Vec::new();
                 for row in memories {
+                    let row = row?;
                     let id = format!("{}", row[0]);
                     let user_id = format!("{}", row[1]);
                     let metadata_text = format!("{}", row[2]);
@@ -14545,7 +14645,7 @@ impl VectorStore for LadybugStore {
                 safe_ns, safe_id
             );
             let mut result = conn.query(&read)?;
-            let current = match result.next() {
+            let current = match result.next().transpose()? {
                 Some(row) => format!("{}", row[0]),
                 None => return Ok(()),
             };
@@ -14577,7 +14677,7 @@ impl VectorStore for LadybugStore {
                     safe_ns, safe_id
                 );
                 let mut result = conn.query(&read)?;
-                let current = match result.next() {
+                let current = match result.next().transpose()? {
                     Some(row) => format!("{}", row[0]),
                     None => continue,
                 };
@@ -14593,16 +14693,13 @@ impl VectorStore for LadybugStore {
         })
         .await
     }
-
-
 }
-
 
 impl crate::traits::AsAny for LadybugStore {
     fn as_any(&self) -> &dyn std::any::Any {
         self
-    }}
-
+    }
+}
 
 /// A zero vector of `dimensions` floats, decimal-formatted for the engine's
 /// `ARRAY_DISTANCE` binder (R16) -- the shape structural nodes store.
@@ -14673,6 +14770,7 @@ fn retire_replaced_stubs(
     let rows = conn.query(&query)?;
     let mut stubs = Vec::new();
     for row in rows {
+        let row = row?;
         let id = format!("{}", row[0]);
         let path = crate::parser::ingest::logical_path_of(&id);
         if active_paths.contains(path) {
@@ -14733,6 +14831,7 @@ fn edge_hits_from_rows(
     let rows = conn.query(query)?;
     let mut hits = Vec::new();
     for row in rows {
+        let row = row?;
         let target_id = format!("{}", row[0]);
         let id = format!("{}", row[1]);
         let content = format!("{}", row[2]);
@@ -14964,6 +15063,7 @@ fn discover_candidates(
         .exact
         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     for row in rows {
+        let row = row?;
         let id = format!("{}", row[0]);
         if !is_active_id(&id, active_gens) {
             continue;
@@ -15003,6 +15103,7 @@ fn discover_candidates(
             .directory
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         for row in rows {
+            let row = row?;
             let id = format!("{}", row[0]);
             if !is_active_id(&id, active_gens) {
                 continue;
@@ -15084,6 +15185,7 @@ fn read_metadata_fallback_rows(
         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let mut declarations = Vec::new();
     for row in rows {
+        let row = row?;
         let id = format!("{}", row[0]);
         // A superseded tree declares nothing to the reader, the same way the
         // edge path refuses a superseded node.
@@ -15300,7 +15402,7 @@ fn read_fan_out(
         );
         queries += 1;
         let mut rows = conn.query(&query)?;
-        while let Some(row) = rows.next() {
+        while let Some(row) = rows.next().transpose()? {
             let id = format!("{}", row[0]);
             let target = format!("{}", row[1]);
             let target_ns = format!("{}", row[2]);
@@ -15401,7 +15503,7 @@ fn read_fallback_fan_out(
     );
     let now = chrono::Utc::now().timestamp();
     let mut rows = conn.query(&query)?;
-    while let Some(row) = rows.next() {
+    while let Some(row) = rows.next().transpose()? {
         let id = format!("{}", row[0]);
         if !fallback_ids.contains(&id) {
             continue;
@@ -15677,7 +15779,8 @@ impl LadybugStore {
                             memory_types: &[],
                             limit: 50,
                             cursor: None,
-                            cross_namespace: &crate::graph_read::traversal::CrossNamespacePolicy::default(),
+                            cross_namespace:
+                                &crate::graph_read::traversal::CrossNamespacePolicy::default(),
                         })
                         .await
                     {
@@ -16127,8 +16230,8 @@ impl GraphRead for LadybugStore {
             generation,
             cursor,
         ))
-    }}
-
+    }
+}
 
 impl LadybugStore {
     /// Resolve a caller-supplied file-path seed (expanded into every spelling
@@ -16210,6 +16313,7 @@ impl LadybugStore {
                 );
                 let result = conn.query(&direct_q)?;
                 for row in result {
+                    let row = row?;
                     let id = format!("{}", row[0]);
                     let memory_type = format!("{}", row[1]);
                     let metadata = parse_meta(&format!("{}", row[3]));
@@ -16227,6 +16331,7 @@ impl LadybugStore {
                     );
                     let result = conn.query(&meta_q)?;
                     for row in result {
+                        let row = row?;
                         let id = format!("{}", row[0]);
                         let memory_type = format!("{}", row[1]);
                         let metadata = parse_meta(&format!("{}", row[3]));
@@ -16360,7 +16465,7 @@ fn fetch_related_subgraph(
         escape_ladybug_string(seed)
     );
     let mut rows = conn.query(&exact_q)?;
-    if let Some(row) = rows.next() {
+    if let Some(row) = rows.next().transpose()? {
         let id = format!("{}", row[0]);
         let memory_type = format!("{}", row[1]);
         let content = format!("{}", row[2]);
@@ -16392,6 +16497,7 @@ fn fetch_related_subgraph(
         // Prefer the file node over a symbol over any other row.
         let mut candidate: Option<(String, String, String, Value)> = None;
         for row in rows {
+            let row = row?;
             let id = format!("{}", row[0]);
             let memory_type = format!("{}", row[1]);
             let content = format!("{}", row[2]);
@@ -16465,6 +16571,7 @@ fn fetch_related_subgraph(
         {
             let rows = conn.query(&out_q)?;
             for row in rows {
+                let row = row?;
                 let frontier_id = format!("{}", row[0]);
                 let relation = format!("{}", row[1]);
                 let neighbor_id = format!("{}", row[2]);
@@ -16524,6 +16631,7 @@ fn fetch_related_subgraph(
         {
             let rows = conn.query(&in_q)?;
             for row in rows {
+                let row = row?;
                 let frontier_id = format!("{}", row[0]);
                 let relation = format!("{}", row[1]);
                 let neighbor_id = format!("{}", row[2]);
@@ -16713,6 +16821,7 @@ impl LadybugStore {
                         let res = conn.query(&query)?;
                         let mut rows_seen = 0usize;
                         for row in res {
+                            let row = row?;
                             rows_seen += 1;
                             let id = Self::cell_string(&row[0]);
                             let metadata = Self::cell_metadata(&row[3]);
@@ -16766,6 +16875,7 @@ impl LadybugStore {
                     );
                     let res = conn.query(&query)?;
                     for row in res {
+                        let row = row?;
                         let id = Self::cell_string(&row[0]);
                         let metadata = Self::cell_metadata(&row[1]);
                         if let Some(by) = metadata
@@ -16782,7 +16892,7 @@ impl LadybugStore {
                                     "MATCH (t:Memory) WHERE t.id = '{safe_by}' AND t.namespace = '{safe_ns}' RETURN t.id, t.content, t.memory_type, t.metadata LIMIT 1"
                                 );
                                 let mut tres = conn.query(&target_q)?;
-                                if let Some(trow) = tres.next() {
+                                if let Some(trow) = tres.next().transpose()? {
                                     let tid = Self::cell_string(&trow[0]);
                                     let tmeta = Self::cell_metadata(&trow[3]);
                                     if !is_archived(&tmeta)
@@ -16913,6 +17023,7 @@ impl LadybugStore {
             let res = conn.query(&symbol_query)?;
             let mut rows_seen = 0usize;
             for row in res {
+                let row = row?;
                 rows_seen += 1;
                 let id = Self::cell_string(&row[0]);
                 let raw_content = Self::cell_string(&row[1]);
@@ -16981,6 +17092,7 @@ impl LadybugStore {
             );
             let res = conn.query(&file_query)?;
             for row in res {
+                let row = row?;
                 let id = Self::cell_string(&row[0]);
                 let meta = Self::cell_metadata(&row[1]);
                 if !is_visible(&id, &meta) || symbol_ids.contains(&id) {
@@ -17039,6 +17151,7 @@ impl LadybugStore {
                 let res = conn.query(&callee_query)?;
                 let mut rows_seen = 0usize;
                 for row in res {
+                    let row = row?;
                     rows_seen += 1;
                     let id = Self::cell_string(&row[0]);
                     let meta = Self::cell_metadata(&row[3]);
@@ -17092,6 +17205,7 @@ impl LadybugStore {
                 let res = conn.query(&caller_query)?;
                 let mut rows_seen = 0usize;
                 for row in res {
+                    let row = row?;
                     rows_seen += 1;
                     let id = Self::cell_string(&row[0]);
                     let meta = Self::cell_metadata(&row[3]);
@@ -17154,6 +17268,7 @@ impl LadybugStore {
             let res = conn.query(&edge_importer_query)?;
             let mut rows_seen = 0usize;
             for row in res {
+                let row = row?;
                 rows_seen += 1;
                 let id = Self::cell_string(&row[0]);
                 let meta = Self::cell_metadata(&row[3]);
@@ -17211,6 +17326,7 @@ impl LadybugStore {
             let res = conn.query(&fallback_importer_query)?;
             let mut rows_seen = 0usize;
             for row in res {
+                let row = row?;
                 rows_seen += 1;
                 let id = Self::cell_string(&row[0]);
                 let meta = Self::cell_metadata(&row[3]);
@@ -17279,9 +17395,7 @@ impl LadybugStore {
             "related_memories_truncated": related_truncated,
         }))
     }
-
 }
-
 
 /// IntakeStore implementation for LadybugStore (PQTH durable intake ledger).
 #[async_trait::async_trait]
@@ -17440,7 +17554,7 @@ impl crate::traits::IntakeStore for LadybugStore {
             );
             let total: i64 = conn
                 .query(&count_query)?
-                .next()
+                .next().transpose()?
                 .and_then(|row| format!("{}", row[0]).parse().ok())
                 .unwrap_or(0);
 
@@ -17463,6 +17577,7 @@ impl crate::traits::IntakeStore for LadybugStore {
             );
             let mut results = Vec::new();
             for row in conn.query(&query)?.skip(offset).take(limit) {
+                let row = row?;
                 let id: String = format!("{}", row[0]);
                 let ns: String = format!("{}", row[1]);
                 let source_kind_str: String = format!("{}", row[2]);
@@ -17539,7 +17654,7 @@ impl crate::traits::IntakeStore for LadybugStore {
             );
             let total: i64 = conn
                 .query(&count_query)?
-                .next()
+                .next().transpose()?
                 .and_then(|row| format!("{}", row[0]).parse().ok())
                 .unwrap_or(0);
 
@@ -17562,6 +17677,7 @@ impl crate::traits::IntakeStore for LadybugStore {
             );
             let mut results = Vec::new();
             for row in conn.query(&query)?.skip(offset).take(limit) {
+                let row = row?;
                 let id: String = format!("{}", row[0]);
                 let ns: String = format!("{}", row[1]);
                 let receipt_id: String = format!("{}", row[2]);
@@ -17701,7 +17817,7 @@ impl crate::traits::IntakeStore for LadybugStore {
                     safe_cand_id, safe_ns
                 );
                 let mut check_result = conn.query(&check_query)?;
-                if let Some(row) = check_result.next() {
+                if let Some(row) = check_result.next().transpose()? {
                     let current_version: i64 = format!("{}", row[0]).parse().unwrap_or(0);
                     return Err(anyhow::anyhow!("CAS conflict: expected version {}, found {}", cas_version, current_version));
                 }
@@ -17714,7 +17830,7 @@ impl crate::traits::IntakeStore for LadybugStore {
                 safe_cand_id, safe_ns
             );
             let mut fetch_result = conn.query(&fetch_query)?;
-            let row = fetch_result.next().ok_or_else(|| anyhow::anyhow!("Candidate not found after update: {}", candidate_id))?;
+            let row = fetch_result.next().transpose()?.ok_or_else(|| anyhow::anyhow!("Candidate not found after update: {}", candidate_id))?;
 
             let id: String = format!("{}", row[0]);
             let ns: String = format!("{}", row[1]);
@@ -17787,10 +17903,7 @@ impl crate::traits::IntakeStore for LadybugStore {
         .await
         .map_err(|e| format!("Failed to resolve candidate: {}", e))
     }
-
-
 }
-
 
 /// Diagnostic counters for work handed to the engine.
 ///
@@ -17958,6 +18071,12 @@ fn resolve_target_on_write(
     };
     let mut found = Vec::new();
     for row in rows {
+        // A row that fails to materialize fails the resolution, exactly as a
+        // failed query does above.
+        let row = match row {
+            Ok(row) => row,
+            Err(e) => return crate::traits::TargetResolution::Failed(e.to_string()),
+        };
         found.push(format!("{}", row[0]));
     }
     pick_declared_target(namespace, active_gen, declared, &found)
@@ -20311,6 +20430,7 @@ eurostrata\src\daemon.rs",
                 ))?;
                 Ok(rows
                     .next()
+                    .transpose()?
                     .map(|row| format!("{}", row[0]).parse().unwrap_or(0))
                     .unwrap_or(0))
             })
@@ -20650,7 +20770,7 @@ eurostrata\src\daemon.rs",
                     .query("MATCH (a:Memory)-[e:GOVERNS]->(b:Memory) RETURN e.source, e.extractor")
                     .unwrap();
                 let mut out = Vec::new();
-                while let Some(row) = r.next() {
+                while let Some(row) = r.next().transpose()? {
                     out.push((format!("{}", row[0]), format!("{}", row[1])));
                 }
                 Ok(out)
@@ -21060,7 +21180,7 @@ eurostrata\src\daemon.rs",
                 let query = "MATCH (m:Memory)-[:GOVERNS]->(t:Memory) WHERE t.id IN ['probe::src/a.rs'] AND m.namespace = 'probe' MATCH (m:Memory)-[:GOVERNS|RELATES_TO]-(fan:Memory) RETURN t.id, m.id, fan.id";
                 let mut rows = conn.query(query)?;
                 let mut out = Vec::new();
-                while let Some(row) = rows.next() {
+                while let Some(row) = rows.next().transpose()? {
                     out.push(format!("{}|{}|{}", row[0], row[1], row[2]));
                 }
                 Ok(out)
@@ -22168,6 +22288,7 @@ eurostrata\src\daemon.rs",
                 let result = conn.query("MATCH (:Memory)-[:GOVERNS]->(:Memory) RETURN count(*)")?;
                 let mut count = 0usize;
                 for row in result {
+                    let row = row?;
                     count += format!("{}", row[0]).parse::<usize>().unwrap_or(0);
                 }
                 Ok(count)
@@ -23989,8 +24110,8 @@ eurostrata\src\daemon.rs",
                 json!("retry"),
                 "the attempt is stored exactly as it was given"
             );
-        }}
-
+        }
+    }
 
     // --- Integration tests: search with evidence ---
 
@@ -26991,7 +27112,9 @@ eurostrata\src\daemon.rs",
                 let rows = conn.query(
                     "MATCH (a:Memory {id: 'declaring-rule'})-[r:GOVERNS]->(b:Memory {id: 'target-node'}) RETURN r.evidence_id",
                 )?;
-                Ok(rows.map(|row| format!("{}", row[0])).collect::<Vec<_>>())
+                Ok(rows
+                    .map(|row| row.map(|row| format!("{}", row[0])))
+                    .collect::<Result<Vec<_>, lbug::ConversionError>>()?)
             })
             .await
             .unwrap();
@@ -27226,7 +27349,7 @@ eurostrata\src\daemon.rs",
                     "MATCH (a:Memory {id: 'declarer'})-[r:RELATES_TO]->(b:Memory) RETURN b.id",
                 )?;
                 let mut out = Vec::new();
-                while let Some(row) = res.next() {
+                while let Some(row) = res.next().transpose()? {
                     out.push(format!("{}", row[0]));
                 }
                 Ok(out)
@@ -29546,6 +29669,7 @@ eurostrata\src\daemon.rs",
                 .query("CALL table_info('Memory') RETURN *")
                 .expect("table_info after reconcile")
             {
+                let row = row.expect("table_info row materializes");
                 if let Some(lbug::Value::String(ty)) = row.get(2) {
                     widths.push(ty.clone());
                 }
@@ -29888,6 +30012,7 @@ eurostrata\src\daemon.rs",
                 .query("CALL table_info('Memory') RETURN *")
                 .expect("table_info still executes afterwards")
             {
+                let row = row.expect("table_info row materializes");
                 if let Some(lbug::Value::String(ty)) = row.get(2) {
                     widths.push(ty.clone());
                 }
@@ -30185,6 +30310,7 @@ eurostrata\src\daemon.rs",
             .with_conn(|conn| {
                 let mut present = false;
                 for row in conn.query("CALL table_info('Memory') RETURN *")? {
+                    let row = row?;
                     if let Some(lbug::Value::String(name)) = row.get(1) {
                         if name == "pk" {
                             present = true;
@@ -30204,6 +30330,7 @@ eurostrata\src\daemon.rs",
             .with_conn(|conn| {
                 let mut width = None;
                 for row in conn.query("CALL table_info('Memory') RETURN *")? {
+                    let row = row?;
                     let name = match row.get(1) {
                         Some(lbug::Value::String(s)) => s.as_str(),
                         _ => continue,
@@ -31015,7 +31142,7 @@ eurostrata\src\daemon.rs",
                 let mut rows = conn.query(
                     "MATCH (m:Memory) WHERE m.id STARTS WITH 'wal-only-' RETURN count(m);",
                 )?;
-                match rows.next() {
+                match rows.next().transpose()? {
                     Some(row) => match row.first() {
                         Some(lbug::Value::Int64(n)) => Ok(*n),
                         other => anyhow::bail!("unexpected count cell: {other:?}"),
@@ -34718,7 +34845,11 @@ eurostrata\src\daemon.rs",
                 let mut rows = conn.query(
                     "MATCH (s:StagingGeneration) WHERE s.namespace = 'gen' RETURN count(s)",
                 )?;
-                Ok(rows.next().map(|r| format!("{}", r[0])).unwrap_or_default())
+                Ok(rows
+                    .next()
+                    .transpose()?
+                    .map(|r| format!("{}", r[0]))
+                    .unwrap_or_default())
             })
             .await
             .unwrap();
@@ -35203,7 +35334,7 @@ eurostrata\src\daemon.rs",
                     safe_namespace
                 ))?;
                 let mut rows = HashMap::<String, (Vec<f32>, MemoryPayload)>::new();
-                while let Some(row) = result.next() {
+                while let Some(row) = result.next().transpose()? {
                     let id = format!("{}", row[0]);
                     let mut embedding = Vec::new();
                     if let lbug::Value::Array(_, values) | lbug::Value::List(_, values) = &row[6] {
@@ -35238,7 +35369,7 @@ eurostrata\src\daemon.rs",
                     safe_namespace, safe_namespace
                 ))?;
                 let mut edges = HashSet::new();
-                while let Some(row) = result.next() {
+                while let Some(row) = result.next().transpose()? {
                     edges.insert((format!("{}", row[0]), format!("{}", row[1])));
                 }
                 Ok((rows, edges))
@@ -35699,7 +35830,6 @@ eurostrata\src\daemon.rs",
         std::fs::remove_dir(path).unwrap();
     }
 
-
     #[tokio::test]
     async fn cancelled_init_keeps_schema_exclusion_until_engine_work_finishes() {
         let root = std::env::temp_dir().join(format!("init-cancel-{}", uuid::Uuid::new_v4()));
@@ -35973,7 +36103,7 @@ eurostrata\src\daemon.rs",
                 let mut rows = conn.query(
                     "MATCH (m:Memory) WHERE m.id = 'dispatched-write-cancel::row' RETURN m.content",
                 )?;
-                Ok(rows.next().map(|row| format!("{}", row[0])))
+                Ok(rows.next().transpose()?.map(|row| format!("{}", row[0])))
             })
             .await
             .unwrap();
@@ -36042,7 +36172,7 @@ eurostrata\src\daemon.rs",
         let row: Option<String> = store
             .with_conn(|conn| {
                 let mut rows = conn.query("MATCH (m:Memory) WHERE m.id = 'dispatched-write-timeout::row' RETURN m.content")?;
-                Ok(rows.next().map(|row| format!("{}", row[0])))
+                Ok(rows.next().transpose()?.map(|row| format!("{}", row[0])))
             })
             .await
             .unwrap();
@@ -36081,7 +36211,7 @@ eurostrata\src\daemon.rs",
                 let mut rows = conn.query(
                     "MATCH (m:Memory) WHERE m.id = 'partial-write-dirty::row' RETURN m.content",
                 )?;
-                Ok(rows.next().map(|row| format!("{}", row[0])))
+                Ok(rows.next().transpose()?.map(|row| format!("{}", row[0])))
             })
             .await
             .unwrap();
@@ -36745,7 +36875,7 @@ eurostrata\src\daemon.rs",
                     safe
                 ))?;
                 let mut values = Vec::new();
-                while let Some(row) = rows.next() {
+                while let Some(row) = rows.next().transpose()? {
                     values.push((0..9).map(|i| format!("{}", row[i])).collect::<Vec<_>>());
                 }
                 Ok(values)
@@ -36757,7 +36887,7 @@ eurostrata\src\daemon.rs",
                     "MATCH (a:Memory)-[r]->(b:Memory) RETURN a.id, label(r), b.id ORDER BY a.id, label(r), b.id",
                 )?;
                 let mut values = Vec::new();
-                while let Some(row) = rows.next() {
+                while let Some(row) = rows.next().transpose()? {
                     values.push((0..3).map(|i| format!("{}", row[i])).collect::<Vec<_>>());
                 }
                 Ok(values)
@@ -36770,7 +36900,7 @@ eurostrata\src\daemon.rs",
                     "MATCH (s:IngestStage) RETURN s.namespace, s.generation ORDER BY s.namespace",
                 )?;
                     let mut values = Vec::new();
-                    while let Some(row) = rows.next() {
+                    while let Some(row) = rows.next().transpose()? {
                         values.push((format!("{}", row[0]), format!("{}", row[1])));
                     }
                     Ok(values)
@@ -37188,7 +37318,7 @@ eurostrata\src\daemon.rs",
                 let mut rows =
                     conn.query("MATCH (a:Memory)-[:GOVERNS]->(b:Memory) RETURN a.id, b.id")?;
                 let mut edges = HashSet::new();
-                while let Some(row) = rows.next() {
+                while let Some(row) = rows.next().transpose()? {
                     edges.insert((format!("{}", row[0]), format!("{}", row[1])));
                 }
                 Ok(edges)
@@ -37216,7 +37346,7 @@ eurostrata\src\daemon.rs",
             .with_conn(move |conn| {
                 let mut rows = conn.query(&query)?;
                 let mut out = Vec::new();
-                while let Some(row) = rows.next() {
+                while let Some(row) = rows.next().transpose()? {
                     out.push((format!("{}", row[0]), format!("{}", row[1])));
                 }
                 Ok(out)
@@ -37440,6 +37570,7 @@ eurostrata\src\daemon.rs",
                 let mut rows = conn.query(&query)?;
                 let n = rows
                     .next()
+                    .transpose()?
                     .map(|row| format!("{}", row[0]).parse::<i64>().unwrap_or(-1))
                     .unwrap_or(-1);
                 Ok(n)
@@ -37514,6 +37645,7 @@ eurostrata\src\daemon.rs",
                     conn.query("MATCH (m:Memory) WHERE m.id = 'legacy-id' RETURN m.pk")?;
                 let pk = rows
                     .next()
+                    .transpose()?
                     .map(|row| format!("{}", row[0]))
                     .unwrap_or_default();
                 Ok(pk)
@@ -37689,6 +37821,7 @@ eurostrata\src\daemon.rs",
                 let mut rows = conn.query(snapshot_query)?;
                 let cols = rows
                     .next()
+                    .transpose()?
                     .map(|row| {
                         (0..11)
                             .map(|i| format!("{}", row[i]))
@@ -37730,6 +37863,7 @@ eurostrata\src\daemon.rs",
                 let mut rows = conn.query(snapshot_query)?;
                 let cols = rows
                     .next()
+                    .transpose()?
                     .map(|row| {
                         (0..11)
                             .map(|i| format!("{}", row[i]))
@@ -37813,7 +37947,7 @@ eurostrata\src\daemon.rs",
                 let mut rows = conn.query(
                     "MATCH (m:Memory) WHERE m.id = 'declaring-rule' RETURN m.metadata, m.pk",
                 )?;
-                let row = rows.next().expect("stored row");
+                let row = rows.next().transpose()?.expect("stored row");
                 Ok((format!("{}", row[0]), format!("{}", row[1])))
             })
             .await
@@ -37913,7 +38047,6 @@ eurostrata\src\daemon.rs",
             .await
             .expect("the store works with a quarantined row present");
     }
-
 
     #[tokio::test]
     async fn adversarial_content_round_trips_byte_identical() {
@@ -39187,7 +39320,7 @@ eurostrata\src\daemon.rs",
                     "MATCH (a:Memory {id: 'rule-a'})-[:GOVERNS]->(b:Memory) RETURN b.namespace",
                 )?;
                 let mut out = Vec::new();
-                while let Some(row) = rows.next() {
+                while let Some(row) = rows.next().transpose()? {
                     out.push(format!("{}", row[0]));
                 }
                 Ok(out)
@@ -39251,7 +39384,7 @@ eurostrata\src\daemon.rs",
                 conn.prepare("MATCH (m:Probe) WHERE m.id = $id RETURN m.content, m.embedding")?;
             let mut rows = Vec::new();
             for row in conn.execute(&mut read, vec![("id", Value::String("x".to_string()))])? {
-                rows.push(row);
+                rows.push(row?);
             }
             Ok(rows)
         })();
@@ -39692,7 +39825,7 @@ eurostrata\src\daemon.rs",
                     rel_owned
                 ))?;
                 let mut out = Vec::new();
-                while let Some(row) = rows.next() {
+                while let Some(row) = rows.next().transpose()? {
                     out.push(format!("{}", row[0]));
                 }
                 Ok(out)
@@ -39712,7 +39845,7 @@ eurostrata\src\daemon.rs",
                     escape_ladybug_string(&rule_owned)
                 ))?;
                 let mut out = Vec::new();
-                while let Some(row) = rows.next() {
+                while let Some(row) = rows.next().transpose()? {
                     out.push(format!("{}", row[0]));
                 }
                 Ok(out)
@@ -40109,10 +40242,8 @@ eurostrata\src\daemon.rs",
             "precondition: no GOVERNS edge before the retained row exists"
         );
         // 2. The retained row the declaration names exactly.
-        let retained_id =
-            crate::parser::ingest::generation_scoped_id("probe", 1, "src/lib.rs");
-        let mut retained =
-            retired_test_payload("file", "owner", json!({ "marker": ["retained"] }));
+        let retained_id = crate::parser::ingest::generation_scoped_id("probe", 1, "src/lib.rs");
+        let mut retained = retired_test_payload("file", "owner", json!({ "marker": ["retained"] }));
         retained.location = "src/lib.rs".to_string();
         store
             .upsert("probe", &retained_id, vec![0.0; 4], retained)
@@ -40168,7 +40299,6 @@ eurostrata\src\daemon.rs",
         );
     }
 }
-
 
 /// `#207` integration tests: one zero-record accounting across every recovery
 /// arm. They live in their own module, not in [`tests`], because the
@@ -40251,7 +40381,7 @@ mod wal_zero_record {
                 let mut rows = conn.query(&format!(
                     "MATCH (m:Memory) WHERE m.id STARTS WITH '{prefix}' RETURN count(m);"
                 ))?;
-                match rows.next() {
+                match rows.next().transpose()? {
                     Some(row) => match row.first() {
                         Some(lbug::Value::Int64(n)) => Ok(*n),
                         other => anyhow::bail!("unexpected count cell: {other:?}"),
@@ -41653,9 +41783,7 @@ mod wal_zero_record {
         let _ = std::fs::remove_dir_all(&root);
         restore_model_env(previous_model);
     }
-
 }
-
 
 /// `#228` C1: the frozen-WAL semantic early failure must be *detected*.
 ///
@@ -42034,9 +42162,7 @@ mod wal_semantic_loss {
 
         let _ = std::fs::remove_dir_all(&root);
     }
-
 }
-
 
 /// `#207` B8/P4: mandatory pair preservation for a refusing arm. Sibling of
 /// `mod tests` for the same eval-filter reason as `wal_zero_record`.
@@ -42515,16 +42641,11 @@ mod wal_preservation {
             "an occupied destination must fail rather than overwrite"
         );
         let _ = std::fs::remove_dir_all(&root);
-    }}
-
+    }
+}
 
 impl LadybugStore {
-
-
-    pub async fn list_edges(
-        &self,
-        namespace: &str,
-    ) -> Result<EdgeList> {
+    pub async fn list_edges(&self, namespace: &str) -> Result<EdgeList> {
         let namespace_owned = namespace.to_string();
         self.with_conn(move |conn: &Connection| -> Result<EdgeList> {
             let safe_ns = escape_ladybug_string(&namespace_owned);
@@ -42537,6 +42658,12 @@ impl LadybugStore {
                 );
                 if let Ok(mut rows) = conn.query(&query) {
                     for row in rows.by_ref() {
+                        // Best-effort listing: a row that fails to materialize
+                        // ends this table's read, as a failed query ends it.
+                        let row = match row {
+                            Ok(row) => row,
+                            Err(_) => break,
+                        };
                         let from = format!("{}", row[0]);
                         let to = format!("{}", row[1]);
                         let source = match format!("{}", row[2]).as_str() {
@@ -42602,7 +42729,7 @@ impl LadybugStore {
                     );
                     let mut reg_meta = None;
                     if let Ok(mut rows) = conn.query(&query) {
-                        if let Some(row) = rows.next() {
+                        if let Ok(Some(row)) = rows.next().transpose() {
                             let meta_str = format!("{}", row[0]);
                             if let Ok(v) = serde_json::from_str::<serde_json::Value>(&meta_str) {
                                 reg_meta = Some(v);
@@ -42617,6 +42744,7 @@ impl LadybugStore {
                     );
                     if let Ok(rows) = conn.query(&action_query) {
                         for row in rows {
+                            let row = row?;
                             let id = format!("{}", row[0]);
                             let content = format!("{}", row[1]);
                             let user_id = format!("{}", row[2]);
@@ -42654,6 +42782,7 @@ impl LadybugStore {
                     );
                     if let Ok(rows) = conn.query(&concept_query) {
                         for row in rows {
+                            let row = row?;
                             let id = format!("{}", row[0]);
                             let content = format!("{}", row[1]);
                             let user_id = format!("{}", row[2]);
@@ -42959,7 +43088,7 @@ impl LadybugStore {
                         let mut res = conn
                             .query(&q)
                             .map_err(|e| ActionError::Storage(e.to_string()))?;
-                        if let Some(row) = res.next() {
+                        if let Some(row) = res.next().transpose().map_err(|e| ActionError::Storage(e.to_string()))? {
                             let existing_ns = format!("{}", row[0]);
                             return Err(ActionError::Storage(format!(
                                 "cross-namespace id collision: memory '{}' belongs to namespace '{}', cannot write into '{}'",
@@ -42985,7 +43114,7 @@ impl LadybugStore {
                                 let mut res = conn
                                     .query(&q)
                                     .map_err(|e| ActionError::Storage(e.to_string()))?;
-                                let Some(row) = res.next() else {
+                                let Some(row) = res.next().transpose().map_err(|e| ActionError::Storage(e.to_string()))? else {
                                     return Err(ActionError::ConflictWithNewerVersion {
                                         receipt_id: row_id.clone(),
                                         superseded_by: "missing".to_string(),
@@ -43036,7 +43165,7 @@ impl LadybugStore {
                                         let mut res_twins = conn
                                             .query(&q_twins)
                                             .map_err(|e| ActionError::Storage(e.to_string()))?;
-                                        while let Some(trow) = res_twins.next() {
+                                        while let Some(trow) = res_twins.next().transpose().map_err(|e| ActionError::Storage(e.to_string()))? {
                                             let other_id = format!("{}", trow[0]);
                                             if &other_id == row_id {
                                                 continue;
@@ -43125,7 +43254,7 @@ impl LadybugStore {
                                 let mut res = conn
                                     .query(&q)
                                     .map_err(|e| ActionError::Storage(e.to_string()))?;
-                                if let Some(row) = res.next() {
+                                if let Some(row) = res.next().transpose().map_err(|e| ActionError::Storage(e.to_string()))? {
                                     let meta_str = format!("{}", row[0]);
                                     let meta: Value = serde_json::from_str(&meta_str)
                                         .unwrap_or_else(|_| serde_json::json!({}));
@@ -43156,6 +43285,8 @@ impl LadybugStore {
                                     .map_err(|e| ActionError::Storage(e.to_string()))?;
                                 let live_payload: Option<MemoryPayload> = res
                                     .next()
+                                    .transpose()
+                                    .map_err(|e| ActionError::Storage(e.to_string()))?
                                     .and_then(|row| {
                                         let content = format!("{}", row[0]);
                                         let user_id = format!("{}", row[1]);
@@ -43250,7 +43381,7 @@ impl LadybugStore {
                                 let mut res = conn
                                     .query(&q)
                                     .map_err(|e| ActionError::Storage(e.to_string()))?;
-                                while let Some(row) = res.next() {
+                                while let Some(row) = res.next().transpose().map_err(|e| ActionError::Storage(e.to_string()))? {
                                     let meta_str = format!("{}", row[0]);
                                     let meta: Value = serde_json::from_str(&meta_str)
                                         .unwrap_or_else(|_| serde_json::json!({}));
@@ -43323,7 +43454,7 @@ impl LadybugStore {
                             String,
                             crate::rdf::taxonomy::ConceptSpec,
                         > = std::collections::BTreeMap::new();
-                        while let Some(trow) = res_tax.next() {
+                        while let Some(trow) = res_tax.next().transpose().map_err(|e| ActionError::Storage(e.to_string()))? {
                             let tid = format!("{}", trow[0]);
                             let content = format!("{}", trow[1]);
                             let user_id = format!("{}", trow[2]);
@@ -43456,9 +43587,7 @@ impl LadybugStore {
         }
         tx_outcome
     }
-
 }
-
 
 /// Task-7 validation for one action-batch row (B2): exactly the checks
 /// `upsert` performs at the store boundary, with the same message texts,
@@ -43520,6 +43649,7 @@ fn conn_upsert_action_row(
     ))?;
     let held_count = held
         .next()
+        .transpose()?
         .map(|row| format!("{}", row[0]).parse::<i64>().unwrap_or(0))
         .unwrap_or(0);
     if held_count > 0 {
@@ -43611,8 +43741,8 @@ impl Drop for IngestStageLease {
             // publication. The next ingest can then safely recover its rows.
             drop(file);
         }
-    }}
-
+    }
+}
 
 pub(crate) fn ingest_stage_lease_path(db_path: &Path, namespace: &str) -> Result<PathBuf> {
     let generation = namespace
@@ -44044,6 +44174,7 @@ fn read_stage_provenance(conn: &Connection) -> Result<Vec<(String, String)>> {
     };
     let mut stages = Vec::new();
     for row in rows {
+        let row = row?;
         let namespace = format!("{}", row[0]);
         let generation = format!("{}", row[1]);
         let valid = namespace
@@ -44084,6 +44215,7 @@ fn read_hidden_stage_namespaces(
         let mut found = false;
         let mut owned = true;
         for row in rows {
+            let row = row?;
             found = true;
             let id = format!("{}", row[0]);
             let user_id = format!("{}", row[1]);
@@ -44161,6 +44293,7 @@ fn migrate_legacy_stages_at_snapshot_cut(
             ))?;
             let mut found = false;
             for row in rows {
+                let row = row?;
                 found = true;
                 let id = format!("{}", row[0]);
                 let user_id = format!("{}", row[1]);
@@ -44368,9 +44501,6 @@ pub(crate) fn width_marker_path(db_path: &Path) -> PathBuf {
     PathBuf::from(marker)
 }
 
-
-
-
 /// Marks a write attempt dirty before its cross-process writer lock is
 /// released. Checkpoint acquires the same lock before taking this flag, so a
 /// canceled caller cannot hide a mutation from the checkpoint loop.
@@ -44379,8 +44509,8 @@ struct MarkDirtyOnDrop(Dirty);
 impl Drop for MarkDirtyOnDrop {
     fn drop(&mut self) {
         self.0.mark();
-    }}
-
+    }
+}
 
 impl LadybugStore {
     #[cfg(test)]
@@ -44658,6 +44788,7 @@ impl LadybugStore {
                         ))?;
                         let mut found = false;
                         for row in rows {
+                            let row = row?;
                             found = true;
                             let id = format!("{}", row[0]);
                             let user_id = format!("{}", row[1]);
@@ -44783,8 +44914,8 @@ impl LadybugStore {
                 .collect())
         })
         .await
-    }}
-
+    }
+}
 
 /// The payload-derived half of one F6 `edge_sources` provenance entry: the
 /// declaring record's file, content hash and line span, and the evidence id
@@ -45130,8 +45261,8 @@ impl std::fmt::Display for StoreBusy {
             "the store is busy: the write turn was still held after waiting {}s (a publication or write is in flight); retry",
             self.waited.as_secs()
         )
-    }}
-
+    }
+}
 
 impl std::error::Error for StoreBusy {}
 
@@ -45141,11 +45272,9 @@ pub fn is_store_busy(err: &anyhow::Error) -> bool {
     err.downcast_ref::<StoreBusy>().is_some()
 }
 
-
 #[cfg(test)]
 fn action_batch_fail_map() -> &'static std::sync::Mutex<std::collections::HashMap<PathBuf, usize>> {
     static MAP: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<PathBuf, usize>>> =
         std::sync::OnceLock::new();
     MAP.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
 }
-
