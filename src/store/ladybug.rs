@@ -6884,37 +6884,26 @@ fn hygiene_repair_chunk(
 /// The disposition of a single-row presence read: the row the iterator
 /// yields first decides presence, and a row that fails to materialize is
 /// an error the caller must see — never a silent "present".
-///
-/// Seam form (M-3/M-4 remediation): this helper currently encodes the
-/// pre-fix disposition — a row error reads as presence (`Ok(true)`) and
-/// no error surfaces. The M-3/M-4 fix commit replaces the `Some(Err(_))`
-/// arm with error propagation.
 fn presence_from_next(
     next: Option<Result<Vec<lbug::Value>, lbug::ConversionError>>,
 ) -> Result<bool, lbug::ConversionError> {
-    Ok(match next {
-        None => false,
-        Some(Ok(_)) => true,
-        Some(Err(_)) => true,
-    })
+    Ok(next.transpose()?.is_some())
 }
 
 /// `presence_from_next` for callers that cannot return an error: a row
 /// error is reported through `on_fail` and the read fails closed
 /// (presence is assumed, so the caller aborts rather than acting on an
 /// unverified absence).
-///
-/// Seam form (M-3/M-4 remediation): `_on_fail` is never invoked and a row
-/// error returns `true` with no failure recorded — the pre-fix
-/// disposition. The M-3/M-4 fix commit invokes the sink on the `Err` arm.
 fn presence_fail_closed(
     next: Option<Result<Vec<lbug::Value>, lbug::ConversionError>>,
-    _on_fail: impl FnOnce(lbug::ConversionError),
+    on_fail: impl FnOnce(lbug::ConversionError),
 ) -> bool {
-    match next {
-        None => false,
-        Some(Ok(_)) => true,
-        Some(Err(_)) => true,
+    match presence_from_next(next) {
+        Ok(present) => present,
+        Err(e) => {
+            on_fail(e);
+            true
+        }
     }
 }
 
@@ -45831,6 +45820,90 @@ mod row_error_disposition_tests {
             edges.len(),
             1,
             "the good edge must be retained, the failing one skipped with a warning"
+        );
+    }
+
+    // M-4 / U-5: the shared presence helper must propagate a row error to
+    // its Result-returning callers (`exact_target_exists`,
+    // `exact_target_in_namespace_exists`, `has_edge`) instead of reading it
+    // as presence. No engineered store can make those sites' id-only rows
+    // fail materialization, so the eval feeds the helper the constructible
+    // year-99999 DATE conversion error directly; site adherence is proven
+    // separately by the gate's call-shape check.
+    #[test]
+    fn pr184_m4_presence_from_next_propagates_row_error() {
+        assert!(
+            presence_from_next(Some(Err(lbug::ConversionError::Date(35_804_357)))).is_err(),
+            "a row error must propagate as Err, not read as presence"
+        );
+        assert_eq!(
+            presence_from_next(Some(Ok(vec![lbug::Value::String("x".into())]))).unwrap(),
+            true,
+            "a materialized row means present"
+        );
+        assert_eq!(
+            presence_from_next(None).unwrap(),
+            false,
+            "no row means absent"
+        );
+    }
+
+    // M-3 / U-4: `edge_exists` cannot return an error (it answers `bool`
+    // under the HygieneView trait), so a row error must be reported
+    // through the fail sink while the read fails closed (`true`), exactly
+    // as its query-error arm already does.
+    #[test]
+    fn pr184_m3_edge_exists_row_error_records_fail() {
+        let recorded = std::cell::RefCell::new(None::<String>);
+        let present =
+            presence_fail_closed(Some(Err(lbug::ConversionError::Date(35_804_357))), |e| {
+                *recorded.borrow_mut() = Some(format!("{e}"))
+            });
+        assert!(present, "a row error fails closed: presence is assumed");
+        assert!(
+            recorded.borrow().is_some(),
+            "the fail sink must be invoked on a row error"
+        );
+
+        let recorded = std::cell::RefCell::new(None::<String>);
+        let present = presence_fail_closed(Some(Ok(vec![lbug::Value::String("x".into())])), |e| {
+            *recorded.borrow_mut() = Some(format!("{e}"))
+        });
+        assert!(present, "a materialized row means present");
+        assert!(
+            recorded.borrow().is_none(),
+            "no failure may be recorded for a good row"
+        );
+
+        let recorded = std::cell::RefCell::new(None::<String>);
+        let present = presence_fail_closed(None, |e| *recorded.borrow_mut() = Some(format!("{e}")));
+        assert!(!present, "no row means absent");
+        assert!(
+            recorded.borrow().is_none(),
+            "no failure may be recorded when there is no row"
+        );
+    }
+
+    // M-3 / U-4: the fail record the wrapper produces must land in the
+    // exact slot `hygiene_repair_chunk` reads to discard the plan
+    // (`view.failed`). Stated limitation: this proves the missing link —
+    // a row error now *sets* the flag the latch reads; the latch's
+    // discard-the-plan return is pre-existing behaviour covered by the
+    // existing hygiene tests, not re-proven here.
+    #[test]
+    fn pr184_m3_row_error_sets_the_hygiene_latch_flag() {
+        let (_dir, path) = tmp_db("m3-latch");
+        let db = Database::new(path.to_str().unwrap(), SystemConfig::default()).unwrap();
+        let conn = Connection::new(&db).unwrap();
+        let view = LiveView::new(&conn, "probe");
+        let present =
+            presence_fail_closed(Some(Err(lbug::ConversionError::Date(35_804_357))), |e| {
+                view.fail("looking up an edge", e)
+            });
+        assert!(present, "a row error fails closed: presence is assumed");
+        assert!(
+            view.failed.borrow().is_some(),
+            "a row error must set the failure flag hygiene_repair_chunk reads"
         );
     }
 }
