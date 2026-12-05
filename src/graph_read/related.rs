@@ -94,6 +94,63 @@ pub fn is_allowed_relation(relation: &str) -> bool {
     DEFAULT_RELATIONS.contains(&relation)
 }
 
+/// Escape a caller-controlled value for interpolation into a plain-text log
+/// event. CR, LF, TAB and other control characters are replaced with their
+/// `\r` / `\n` / `\t` / `\u{..}` escape forms, so a value containing line
+/// breaks cannot split the log record and forge additional log lines. The
+/// Unicode line/paragraph separators U+2028/U+2029 are escaped too: they are
+/// not `char::is_control`, but log shippers and viewers may treat them as
+/// line breaks. Unicode format characters (general category Cf: bidi
+/// overrides and embeddings, zero-width marks, the soft hyphen, tag
+/// characters) are escaped as well: they are not controls either, but they
+/// can reorder or hide log text in Unicode-aware viewers.
+pub fn sanitize_log_value(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for c in value.chars() {
+        match c {
+            '\r' => out.push_str("\\r"),
+            '\n' => out.push_str("\\n"),
+            '\t' => out.push_str("\\t"),
+            '\u{2028}' | '\u{2029}' => out.push_str(&format!("\\u{{{:x}}}", c as u32)),
+            c if c.is_control() || is_format_char(c) => {
+                out.push_str(&format!("\\u{{{:x}}}", c as u32))
+            }
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// True for Unicode general category Cf (format) characters: bidi
+/// overrides, embeddings and isolates, zero-width marks and joiners, the
+/// word joiner and invisible operators, the soft hyphen, interlinear
+/// annotation anchors, and tag characters. `char` exposes no category
+/// query, so the ranges are enumerated.
+fn is_format_char(c: char) -> bool {
+    matches!(
+        c,
+        '\u{ad}'
+            | '\u{600}'..='\u{605}'
+            | '\u{61c}'
+            | '\u{6dd}'
+            | '\u{70f}'
+            | '\u{890}'..='\u{891}'
+            | '\u{8e2}'
+            | '\u{180e}'
+            | '\u{200b}'..='\u{200f}'
+            | '\u{202a}'..='\u{202e}'
+            | '\u{2060}'..='\u{2064}'
+            | '\u{2066}'..='\u{206f}'
+            | '\u{feff}'
+            | '\u{fff9}'..='\u{fffb}'
+            | '\u{13430}'..='\u{1343a}'
+            | '\u{1bca0}'..='\u{1bca3}'
+            | '\u{1d173}'..='\u{1d17a}'
+            | '\u{e0001}'
+            | '\u{e0020}'..='\u{e007f}'
+    )
+}
+
 /// Parse a caller-supplied direction, defaulting to `Both`. An unrecognized
 /// non-empty value is warned about (warn-first, never fail the query) and read
 /// as `Both`.
@@ -101,12 +158,11 @@ pub fn parse_direction(raw: Option<&str>) -> Direction {
     match raw {
         Some("outgoing") => Direction::Outgoing,
         Some("incoming") => Direction::Incoming,
-        _ => Direction::Both,
         Some("both" | "") | None => Direction::Both,
         Some(other) => {
             tracing::warn!(
                 "unknown graph_read direction '{}'; defaulting to Both",
-                other
+                sanitize_log_value(other)
             );
             Direction::Both
         }
@@ -537,6 +593,118 @@ mod tests {
         assert_eq!(edge_role("CONTAINS"), EdgeRole::Structure);
         assert_eq!(edge_role("RELATES_TO"), EdgeRole::Supporting);
         assert_eq!(edge_role("EXTRACTED_FROM"), EdgeRole::Extraction);
+    }
+
+    /// A `MakeWriter` that appends formatted tracing output to a shared
+    /// buffer, so a test can assert that a log event actually fired.
+    #[derive(Clone, Default)]
+    struct LogCapture(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for LogCapture {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0
+                .lock()
+                .expect("log capture lock")
+                .extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for LogCapture {
+        type Writer = Self;
+
+        fn make_writer(&'a self) -> Self::Writer {
+            self.clone()
+        }
+    }
+
+    impl LogCapture {
+        fn text(&self) -> String {
+            String::from_utf8(self.0.lock().expect("log capture lock").clone())
+                .expect("captured log output is utf-8")
+        }
+    }
+
+    #[test]
+    fn parse_direction_warns_on_unknown_non_empty_value() {
+        // Regression test for a shadowed warn arm: the doc on
+        // `parse_direction` promises an unrecognized non-empty direction is
+        // warned about (warn-first) and read as `Both`. A guard-free `_` arm
+        // sat above the `Some(other)` warn arm, so the warning never fired.
+        let capture = LogCapture::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(capture.clone())
+            .with_ansi(false)
+            .with_max_level(tracing_subscriber::filter::LevelFilter::DEBUG)
+            .finish();
+        let direction =
+            tracing::subscriber::with_default(subscriber, || parse_direction(Some("sideways")));
+        assert_eq!(direction, Direction::Both);
+        let logs = capture.text();
+        assert!(
+            logs.contains("unknown graph_read direction 'sideways'"),
+            "expected the warn-first log for an unknown direction, captured: {logs:?}"
+        );
+    }
+
+    #[test]
+    fn parse_direction_log_line_cannot_be_forged_by_newlines() {
+        // The direction is caller-supplied (a request argument). If it were
+        // interpolated into the warn event unescaped, CR/LF inside it would
+        // split the plain-text log record and forge additional log lines.
+        let capture = LogCapture::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(capture.clone())
+            .with_ansi(false)
+            .with_max_level(tracing_subscriber::filter::LevelFilter::DEBUG)
+            .finish();
+        let forged = "sideways\n2099-01-01T00:00:00Z FAKE forged log entry";
+        let direction =
+            tracing::subscriber::with_default(subscriber, || parse_direction(Some(forged)));
+        assert_eq!(direction, Direction::Both);
+        let logs = capture.text();
+        assert_eq!(
+            logs.lines().count(),
+            1,
+            "a newline-bearing direction must stay a single log record, captured: {logs:?}"
+        );
+        assert!(
+            logs.contains(r"sideways\n2099-01-01"),
+            "expected the escaped form of the value in the log, captured: {logs:?}"
+        );
+    }
+
+    #[test]
+    fn sanitize_log_value_escapes_line_breaking_controls() {
+        assert_eq!(sanitize_log_value("plain"), "plain");
+        assert_eq!(sanitize_log_value("a\rb"), "a\\rb");
+        assert_eq!(sanitize_log_value("a\nb"), "a\\nb");
+        assert_eq!(sanitize_log_value("a\tb"), "a\\tb");
+        assert_eq!(sanitize_log_value("a\u{1b}b"), "a\\u{1b}b");
+        assert_eq!(sanitize_log_value("a\u{2028}b"), "a\\u{2028}b");
+        assert!(!sanitize_log_value("x\r\ny").contains(['\r', '\n']));
+    }
+
+    #[test]
+    fn sanitize_log_value_escapes_format_characters() {
+        // Category Cf (format) characters are not `char::is_control`, but
+        // bidi overrides and zero-width marks reorder or hide log text in
+        // Unicode-aware viewers, so they are escaped like controls.
+        assert_eq!(sanitize_log_value("a\u{202e}b"), "a\\u{202e}b");
+        assert_eq!(sanitize_log_value("a\u{202a}b"), "a\\u{202a}b");
+        assert_eq!(sanitize_log_value("a\u{200e}b"), "a\\u{200e}b");
+        assert_eq!(sanitize_log_value("a\u{200f}b"), "a\\u{200f}b");
+        assert_eq!(sanitize_log_value("a\u{200b}b"), "a\\u{200b}b");
+        assert_eq!(sanitize_log_value("a\u{2060}b"), "a\\u{2060}b");
+        assert_eq!(sanitize_log_value("a\u{feff}b"), "a\\u{feff}b");
+        assert_eq!(sanitize_log_value("a\u{ad}b"), "a\\u{ad}b");
+        assert_eq!(sanitize_log_value("a\u{61c}b"), "a\\u{61c}b");
+        assert_eq!(sanitize_log_value("a\u{180e}b"), "a\\u{180e}b");
+        assert!(!sanitize_log_value("x\u{202e}y").contains('\u{202e}'));
     }
 
     #[test]
