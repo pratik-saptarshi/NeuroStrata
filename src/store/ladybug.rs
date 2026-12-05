@@ -6418,6 +6418,9 @@ impl HygieneView for LiveView<'_, '_> {
             Ok(mut res) => match res.next() {
                 Some(Ok(row)) => !hygiene_meta_archived(&format!("{}", row[0])),
                 Some(Err(e)) => {
+                    // Disposition: a row error is recorded as a view
+                    // failure — the repair plan built on this view is
+                    // discarded — and the id is treated as not known.
                     self.fail("reading a target row", e);
                     false
                 }
@@ -6475,6 +6478,9 @@ impl HygieneView for LiveView<'_, '_> {
                     let row = match row {
                         Ok(row) => row,
                         Err(e) => {
+                            // Disposition: a row error is recorded as a
+                            // view failure; uniqueness is not vouched
+                            // for, so this returns false.
                             self.fail("looking up ids by prefix", e);
                             return false;
                         }
@@ -6954,6 +6960,10 @@ fn active_generation_of_source(conn: &Connection, namespace: &str, source_key: &
         Ok(mut rows) => match rows.next() {
             Some(Ok(row)) => format!("{}", row[0]).parse::<i64>().unwrap_or(0).max(0) as u64,
             Some(Err(e)) => {
+                // Disposition: a row that fails to materialize is a
+                // failed read, given the failed query's disposition
+                // below: logged, and reported as no active generation
+                // (0).
                 tracing::warn!(
                     "active_generation_of_source query failed for ({namespace}, {source_key}): {e}"
                 );
@@ -12064,6 +12074,11 @@ impl VectorStore for LadybugStore {
                                 .map(|row| format!("{}", row[0]))
                                 .unwrap_or_default(),
                             Err(e) => {
+                                // Disposition: a failed row, like a failed
+                                // query below, is logged and leaves the
+                                // target type unknown (empty); the
+                                // endpoint-role check then judges without
+                                // it.
                                 tracing::warn!(
                                     "upsert target_type lookup failed for {target}: {e}"
                                 );
