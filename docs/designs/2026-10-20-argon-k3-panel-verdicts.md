@@ -1,8 +1,8 @@
-# Panel verdicts: Argon (Gemini 4) and K3 (Kimi K3) on the NeuroStrata / HyperSkill package
+# Panel verdicts: Argon and K3 on the NeuroStrata / reference-system package
 
 **Part C of the review package.** Read order: Part A
-(`2026-10-20-hyperskill-panel-brief.md`, conclusion-free) → Part B
-(`2026-10-20-hyperskill-review-findings.md`, the author's summation and bug
+(the 2026-10-20 panel brief, archived at `docs/archive/verdicts/`; conclusion-free) → Part B
+(`2026-10-20-reference-system-review-findings.md`, the author's summation and bug
 register) → **this file** (the panel's verdicts, the corrections to Part B, and
 the adjudicated fix plan).
 
@@ -18,8 +18,8 @@ with the same brief and **without sight of each other's verdict**:
 
 | Seat | Model | Session |
 |---|---|---|
-| Argon | Gemini 4 Argon (Copilot) | `ses_ea449a3acffeIOzp0ErjL5eug9` |
-| K3 | Kimi K3 (Copilot) | `ses_ea449a3aaffeg5aVrpHhjitqL3` |
+| Argon | external panel seat | `ses_ea449a3acffeIOzp0ErjL5eug9` |
+| K3 | external panel seat | `ses_ea449a3aaffeg5aVrpHhjitqL3` |
 
 Both were instructed to read Part A first, **write their own answers to Q1–Q5
 before opening Part B**, verify every claim in Part B against source and git
@@ -50,10 +50,10 @@ history. Results:
 | 10 | `access_count` is incremented on expansion rows too | `server.rs:1982-1991` — the spawn loop iterates `&results` with no evidence-kind filter | **Argon correct** (new finding) |
 | 11 | `store.search` admits `task` rows into `primary_ids` and expands from them | `store/ladybug.rs:1036-1062` — the primary loop skips only retired rows, then pushes every id at `:1058`; no `memory_type` filter | **Argon correct** |
 | 12 | `get_snapshot` sorts by `access_count` | `server.rs:1461-1470` | **K3 correct** |
-| 13 | HyperSkill's insertion-time "merge" silently drops the new node | `hyperskill/hypergraph_core.py:437-441` — `find_similar_by_vec` → `if existing is not None: return existing` | **Argon correct** |
-| 14 | HyperSkill's merge prompt omits the shared trajectory fragments the paper claims it reasons over | `hyperskill/prompts.py:247-253` — `get_merge_prompt(node_type, name_a, content_a, name_b, content_b)` | **Argon correct** |
-| 15 | HyperSkill credits `MISTAKE` nodes on episode success | `hyperskill/hypergraph_core.py:325-346` — `update_utility` increments `success_count` for every node in `retrieved_node_ids` | **Argon correct** |
-| 16 | HyperSkill's `fragment` docstring says "Not shown to agent" but the fragments are injected into the prompt | `hyperskill/hypergraph_core.py:498-501` vs `hyperskill/provider.py:416-428` | **Argon correct** (the docstring is wrong) |
+| 13 | the reference system's insertion-time "merge" silently drops the new node | `hypergraph_core.py:437-441` — `find_similar_by_vec` → `if existing is not None: return existing` | **Argon correct** |
+| 14 | the reference system's merge prompt omits the shared trajectory fragments the paper claims it reasons over | `prompts.py:247-253` — `get_merge_prompt(node_type, name_a, content_a, name_b, content_b)` | **Argon correct** |
+| 15 | The reference system credits `MISTAKE` nodes on episode success | `hypergraph_core.py:325-346` — `update_utility` increments `success_count` for every node in `retrieved_node_ids` | **Argon correct** |
+| 16 | the reference system's `fragment` docstring says "Not shown to agent" but the fragments are injected into the prompt | `hypergraph_core.py:498-501` vs `provider.py:416-428` | **Argon correct** (the docstring is wrong) |
 
 **16 of 16 Argon claims verified.** No K3 claim was contradicted by source; the
 two seats' *rulings* differ (see §2) but not their factual base.
@@ -61,12 +61,12 @@ two seats' *rulings* differ (see §2) but not their factual base.
 ### 0.2 The finding that reframes everything else
 
 Argon surfaced a document the author never read:
-`docs/superpowers/specs/2026-10-18-local-self-improvement-design.md` (2026-10-18
-— two days *before* the HyperSkill review began). Its Phase 1 already
+`docs/archive/specs/2026-10-18-local-self-improvement-design.md` (2026-10-18
+— two days *before* the reference-system review began). Its Phase 1 already
 prescribes BUG-2's fix in more detail than the author's Part B does, and
 rejects the very interpretation the author proposed:
 
-> `docs/superpowers/specs/2026-10-18-local-self-improvement-design.md:394-401`
+> `docs/archive/specs/2026-10-18-local-self-improvement-design.md:394-401`
 > "Add unboosted `nearest_by_raw_distance`; test ascending ordering, exact-match
 > retrieval, **invariance to access-count/source metadata**, and **exclusion of
 > GraphRAG sentinel neighbors**, task/structural rows, `symbol`/`code_ast`, and
@@ -136,7 +136,7 @@ loud one that can wedge task completion.
 Both seats ran `git log -S'tantivy' -- Cargo.toml` (empty) and found no FTS
 index or query in `src/store/ladybug.rs`. Both agreed the four documents claim
 a shipped feature that never existed, and both agreed the knock-on requires
-re-deriving the reasoning in `MEMORY_AGENTS_VERDICT.md` even though the
+re-deriving the reasoning in `docs/architecture/MEMORY_AGENTS_VERDICT.md` even though the
 recommendation survives.
 
 ---
@@ -175,7 +175,7 @@ evidence renderer (`MAX_EVIDENCE_BYTES_PER_RESPONSE = 2048`) for exactly the
 | Threshold | Do not reinterpret `similarity_threshold` at all | Reinterpret it, with a doc note |
 
 **Adjudication: Argon.** K3's `1.0 - threshold` reintroduces precisely the
-cosine-threshold reading that `2026-10-18-local-self-improvement-design.md:399-400`
+cosine-threshold reading that `docs/archive/specs/2026-10-18-local-self-improvement-design.md:399-400`
 already ordered removed ("stop interpreting the existing
 `similarity_threshold` as a cosine threshold"), and it still filters on a
 *boosted* distance, so a frequently-retrieved row still looks closer than it
@@ -200,7 +200,7 @@ review, and it is settled by source, not by preference:
    (`:74`) and *before* `matches_trigger` (`:79`), and returns them on every
    verdict. The persisted "which rules fired" signal records **the top-3
    vector matches, regardless of whether any of them triggered.**
-4. Polarity: under HyperSkill's semantics `is_correct = False` means the
+4. Polarity: under the reference system's semantics `is_correct = False` means the
    retrieved skill *failed*. A NeuroStrata guard rule that produces a
    `DeterministicReject` **succeeded** — it caught the bad action.
 
@@ -305,7 +305,7 @@ register is the actual priority list, and the seven-ideas ranking is a
 secondary sort on top of a *working* system. K3's phrasing is the sharper one:
 "the seven-ideas ranking is a secondary sort on top of a working system."
 
-**C6 — two framing slips.** (i) Part B §1.1's "HyperSkill's episode node ≡
+**C6 — two framing slips.** (i) Part B §1.1's "the reference system's episode node ≡
 NeuroStrata's `task` row" is too strong; they are analogous in shape, not
 equivalent in semantics (K3 — and Part B concedes this two sentences later).
 (ii) Part B §1.2 prices negative exemplars as "low (a polarity field)"; K3
@@ -330,7 +330,7 @@ Verified by the orchestrator (§0.1 rows 4, 6, 7, 10, 11, 13–16).
 | **BUG-7** (new, low-medium) | `access_count` is incremented on expansion rows as well as direct hits, so graph neighbours accumulate retrieval credit they never earned — which pollutes `get_snapshot`'s `access_count` sort and inflates `usage_gain` on hub nodes. | `server.rs:1982-1991` |
 | **BUG-8** (new, low) | `store.search` admits `task` rows into `primary_ids` and expands from them; the `!include_tasks` filter is applied only at the server, after the expansion has already run. | `store/ladybug.rs:1036-1062`, `:1058` |
 
-### 4.2 New HyperSkill findings (paper vs. code at `a34978a`)
+### 4.2 New reference-system findings (paper vs. code at `a34978a`)
 
 Argon found four places where the implementation does not do what the paper
 says. All verified.
@@ -355,7 +355,7 @@ says. All verified.
    episode fragment is "Not shown to agent"; `provider.py:416-428` injects
    every retrieved fragment into the prompt.
 
-**Net effect on the HyperSkill verdict: it strengthens it.** The author's
+**Net effect on the reference-system verdict: it strengthens it.** The author's
 conclusion (complementary, not a competitor; do not transplant the substrate)
 is endorsed by both seats. Argon's and K3's additional reasoning converges:
 the empirical case is weaker than the paper presents, because the repository
@@ -371,7 +371,7 @@ operating point.
 Sequenced. Nothing here is authorized; the owner rules.
 
 **Phase 0 — implement the spec that already exists (no new design needed).**
-`docs/superpowers/specs/2026-10-18-local-self-improvement-design.md` Phase 1:
+`docs/archive/specs/2026-10-18-local-self-improvement-design.md` Phase 1:
 add unboosted `nearest_by_raw_distance`; exclude GraphRAG sentinel neighbours,
 task/structural/symbol/`auto-ingestor` rows; remove the inverted
 `score >= 0.85` filter; stop reading `similarity_threshold` as a cosine
@@ -402,7 +402,7 @@ reinforces its siblings. ~15 lines, no schema change, no LLM call.
 
 **Phase 4 — correct the documentation (DOC-1).** Four documents, plus an
 erratum in `CHANGELOG.md` rather than a rewrite of history. Re-derive the
-no-LLM-reranker conclusion in `MEMORY_AGENTS_VERDICT.md` on the true premise
+no-LLM-reranker conclusion in `docs/architecture/MEMORY_AGENTS_VERDICT.md` on the true premise
 (deterministic boosted distance + bounded graph evidence), which both seats
 agree survives. If exact-identifier recall is wanted later, both seats prefer a
 narrow deterministic `CONTAINS`/symbol-id match over a Tantivy+RRF build.
@@ -412,14 +412,14 @@ narrow deterministic `CONTAINS`/symbol-id match over a Tantivy+RRF build.
 2. Deterministic wiring the author missed: `domain`/`file_path` seeds and
    snapshot slots for recently created rules (Argon), plus reading the Episodic
    Buffer's `### 🔄 Topic Switch [tags]` marker, which is written and never
-   read (K3) — this is the gap brief's §D, which the author's HyperSkill frame
+   read (K3) — this is the gap brief's §D, which the author's reference-system frame
    pushed off the list.
 3. Negative exemplars — as a polarity field, but budgeted as **medium**, not low.
 4. Outcome-weighted quality — only after Phase 2 makes the signal real.
 5. Episode-level node — keep as an open option, not a commitment.
 6. LLM task decomposition on the search path — **rejected by both seats**
    (zero-LLM-cost architecture; and its failure mode displaces primaries).
-7. Do not transplant HyperSkill's substrate or its prune-as-delete — a standing
+7. Do not transplant the reference system's substrate or its prune-as-delete — a standing
    constraint, not a list item.
 
 ---
@@ -436,7 +436,7 @@ narrow deterministic `CONTAINS`/symbol-id match over a Tantivy+RRF build.
 - **The `0.85` config field's intended semantics.** K3 proposed a cosine
   reading; the existing spec forbids that reading. The field's intent needs an
   owner's decision, not a code review's.
-- **Any HyperSkill adoption decision.** Both seats endorse the author's
+- **Any reference-system adoption decision.** Both seats endorse the author's
   verdict — complementary, borrow conventions and one signal, do not
   transplant — and both stop there.
 
@@ -460,7 +460,7 @@ the `0.5 * distance` cap), `:1085-1116` (expansion), `:1094`
 `guard/semantic.rs:43`, `:68-89` (`hit_count`, `filter_map`);
 `guard/validator.rs:70`, `:74`, `:79` (`rule_ids`, `deprecated`, `matches_trigger`);
 `guard/models.rs:49`; `config.rs:20-21`, `:29`;
-`docs/superpowers/specs/2026-10-18-local-self-improvement-design.md:390-404`
+`docs/archive/specs/2026-10-18-local-self-improvement-design.md:390-404`
 (Phase 1 — the unimplemented spec);
 `README.md:17`, `:44`; `docs/COGNITIVE_ARCHITECTURE.md:27-29`;
 `docs/architecture/MEMORY_AGENTS_VERDICT.md:25`, `:36`, `:40`, `:71`;
@@ -473,16 +473,16 @@ admission), `61451bd` (2026-10-08, `truncate(5)` + `fetch` 5→15),
 claim), `ce3004e` (2026-04-27, Ladybug migration; pre-migration Kuzu store
 confirms distance-based score and the pre-existing `10.0` sentinel).
 
-**HyperSkill, at `a34978a`:** `hyperskill/hypergraph_core.py:325-346`
+**The reference system, at `a34978a`:** `hypergraph_core.py:325-346`
 (utility credit), `:437-441` (silent drop), `:494`, `:498-501` (docstring),
 `:532-536` (episode node + membership edges), `:568`, `:602-617`, `:667`, `:689`
 (κ sort key), `:698`, `:724`, `:746` (prune = delete), `:776`, `:800`, `:828`,
-`:295`, `:317`; `hyperskill/prompts.py:247-253`; `hyperskill/provider.py:416-428`,
-`:449`, `:546`, `:557`, `:598`; `hyperskill/config.py`. Paper: arXiv:2608.16114
+`:295`, `:317`; `prompts.py:247-253`; `provider.py:416-428`,
+`:449`, `:546`, `:557`, `:598`; `config.py`. Paper: arXiv:2608.16114
 §3.1–3.5, Table 1, Fig. 4a–c, §4.2 ❸, Limitations.
 
-**Package.** Part A `2026-10-20-hyperskill-panel-brief.md`; Part B
-`2026-10-20-hyperskill-review-findings.md`; working analysis
-`2026-10-20-external-review-hyperskill.md`; gap brief
-`2026-10-20-gap-proactive-recall-and-access-topology.md`; prior verdict
-`2026-10-18-laya-openai-verdict.md`.
+**Package.** Part A, the 2026-10-20 panel brief (archived at `docs/archive/verdicts/`); Part B
+`2026-10-20-reference-system-review-findings.md`; working analysis
+the 2026-10-20 external review record (archived at `docs/archive/verdicts/`); gap brief
+`docs/archive/verdicts/2026-10-20-gap-proactive-recall-and-access-topology.md`; prior verdict
+the 2026-10-18 Laya verdict (archived at `docs/archive/verdicts/`).

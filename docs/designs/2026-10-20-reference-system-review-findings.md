@@ -1,6 +1,6 @@
 # Panel findings B: author's summation and NeuroStrata bug register
 
-**Read after** `2026-10-20-hyperskill-panel-brief.md`, and only after
+**Read after** the 2026-10-20 panel brief (archived at `docs/archive/verdicts/`), and only after
 recording your own answers to Q1-Q5 there. The brief is deliberately
 conclusion-free; this file is where the author's conclusions and claims live.
 
@@ -9,7 +9,7 @@ below is stated with its evidence so the panel can refute it.
 
 > ### ⚠️ CORRECTED — read `2026-10-20-argon-k3-panel-verdicts.md` (Part C)
 >
-> The Argon (Gemini 4) and K3 (Kimi K3) panel ran on this package and
+> The Argon and K3 panel ran on this package and
 > **confirmed all three findings** (BUG-1, BUG-2, DOC-1) with the same
 > severities. But it also found **six errors in the material below**, all
 > verified against source at HEAD `230c5ff`. Do not read this file without
@@ -24,10 +24,10 @@ below is stated with its evidence so the panel can refute it.
 > | **C5** | §1.2's idea ranking contradicts §3's "the bug register is upstream of the idea list." The bug register is the priority list; the seven ideas are a secondary sort on top of a *working* system. |
 > | **C6** | Two framing slips: §1.1's "episode node ≡ `task` row" is too strong (analogous in shape, not equivalent in semantics); §1.2 prices negative exemplars as "low" when a vocabulary-contract change with no migration path is **medium**. |
 >
-> **Six new NeuroStrata defects** (BUG-3…BUG-8) and **five new HyperSkill
+> **Six new NeuroStrata defects** (BUG-3…BUG-8) and **five new reference-system
 > paper-vs-code defects** were also found, and **BUG-2's fix was already
 > prescribed** on 2026-10-18 in
-> `docs/superpowers/specs/2026-10-18-local-self-improvement-design.md` Phase 1 —
+> `docs/archive/specs/2026-10-18-local-self-improvement-design.md` Phase 1 —
 > never implemented. All of it is in Part C.
 
 ---
@@ -39,24 +39,24 @@ below is stated with its evidence so the panel can refute it.
 **Complementary, but at a different altitude. Not a competitor, not a
 drop-in, and no reason to replace NeuroStrata's graph.**
 
-HyperSkill is an *experiential* memory for agents that execute tasks in an
+The reference system is an *experiential* memory for agents that execute tasks in an
 environment with a scorer. NeuroStrata is a *durable architectural-knowledge*
 store with provenance, bi-temporal semantics, and cross-instance sharing.
 Their unit of knowledge differs (trajectory vs. row), their correctness oracle
 differs (scorer vs. none), and their lifecycle differs (prune/merge vs.
 supersede/archive).
 
-**On the graph specifically:** the author's first pass overstated HyperSkill's
+**On the graph specifically:** the author's first pass overstated the reference system's
 contribution as "the n-ary hyperedge argument," which read as a case against
-NeuroStrata's graph. Checking the source corrected that. HyperSkill's
+NeuroStrata's graph. Checking the source corrected that. The reference system's
 "hyperedge" is a *node* with `role="hyperedge"` joined to members by ordinary
 binary `role="membership"` edges (`hypergraph_core.py:532-536`); `networkx`
 has no hypergraph primitive. That is a **bipartite two-level graph** — the
 same shape as NeuroStrata's `Memory` nodes with four binary relation types
 (`src/store/ladybug.rs:814-824`), whose 1-hop/2-hop directed traversal with
 evidence paths (`src/store/ladybug.rs:1085-1116`) is the same operation as
-HyperSkill's "expand matched subtask nodes to their incident hyperedges"
-(`hypergraph_core.py:614-617`). HyperSkill's episode node ≡ NeuroStrata's
+the reference system's "expand matched subtask nodes to their incident hyperedges"
+(`hypergraph_core.py:614-617`). The reference system's episode node ≡ NeuroStrata's
 `task` row; its membership edge ≡ `RELATES_TO`/`EXTRACTED_FROM`.
 
 So the transferable parts are **two conventions and one signal**, not a new
@@ -92,7 +92,7 @@ expresses the bipartite episode/member structure. The genuine open question is
 narrower: *is there value in an explicit episode record that carries the
 distilled lesson, as distinct from a task record?* The author's view: yes,
 probably — but this is the idea the author is **least** confident in, because
-the episode's value in HyperSkill comes from its utility counters and its
+the episode's value in the reference system comes from its utility counters and its
 lesson, and NeuroStrata's `task` row has neither.
 
 **Q3 (co-occurrence).** As a **ranking term**, not a separate retrieval
@@ -105,14 +105,14 @@ already materializes.
 
 **Q4 (the success label).** This is the author's **highest-value** item, and
 the reason is that NeuroStrata already owns the input and does not use it.
-HyperSkill's utility is `γ = β·success_rate + (1−β)·step_efficiency` (β=0.7),
+the reference system's utility is `γ = β·success_rate + (1−β)·step_efficiency` (β=0.7),
 updated from episode outcomes. NeuroStrata's guard already persists
 `verdict` and `rule_ids_triggered` per validation
 (`src/events/subscribers/guard_event_log.rs:140-158`), and behavioral rules
 already carry `hit_count` (`src/guard/semantic.rs:43`). Meanwhile
 `access_count` (`src/store/ladybug.rs:1822`) increments on **retrieval**, so a
 memory can be retrieved constantly and be wrong every time — precisely the
-"retrieved often but consistently fails" case HyperSkill prunes and
+"retrieved often but consistently fails" case the reference system prunes and
 NeuroStrata cannot currently detect.
 
 The honest caveat: the "step efficiency" term has no NeuroStrata analog for
@@ -124,7 +124,7 @@ rule that is never triggered is not thereby wrong.
 bad" should be `supersede` (keep the wording as history) or `archive`
 (tombstone, row kept). Transplanting prune-as-delete would violate the
 tombstone-over-delete invariant that the README and the `neurostrata-mcp`
-documentation both state. Merging — the safer half of HyperSkill's M3 — is
+documentation both state. Merging — the safer half of the reference system's M3 — is
 worth borrowing, because `supersede_memory` already is the consolidation
 primitive.
 
@@ -142,12 +142,12 @@ and because demotion is reversible.
 
 ### 1.4 A gap the companion brief did not name
 
-**Negative exemplars.** HyperSkill extracts *mistakes* from failed
+**Negative exemplars.** The reference system extracts *mistakes* from failed
 trajectories and stores them as first-class nodes to avoid. NeuroStrata has no
 vocabulary for a failed attempt: a `rule` states what must hold, a `fact`
 states what is true, and there is no type for "this approach was tried here and
 it went wrong." The companion brief
-(`2026-10-20-gap-proactive-recall-and-access-topology.md`) did not name this;
+(`docs/archive/verdicts/2026-10-20-gap-proactive-recall-and-access-topology.md`) did not name this;
 it was found during this review and is now added there as Q5.
 
 Cheapest fit: a polarity field on an existing type, which needs no vocabulary
@@ -299,7 +299,7 @@ similarity is a blunt instrument for "the user typed this exact identifier."
 
 **Panel questions.** Should the docs be corrected to describe what the code
 does? If hybrid retrieval is wanted, is it a build item? And is the
-`MEMORY_AGENTS_VERDICT.md` reasoning affected — that document uses
+`docs/architecture/MEMORY_AGENTS_VERDICT.md` reasoning affected — that document uses
 "RRF + neural gain" as the justification for *not* adding an LLM reranking
 layer, and the argument's premise (that RRF exists) is false, so the
 conclusion may need re-deriving even though the recommendation (no LLM in the
@@ -366,9 +366,9 @@ Offered explicitly, because the panel's disagreement is the point.
   cheap to describe rather than cheap to build. Idea 2 in particular carries
   a per-task LLM call that the author describes but has not costed against
   NeuroStrata's latency budget.
-- **The author may be anchoring on HyperSkill's framing** even after
+- **The author may be anchoring on the reference system's framing** even after
   correcting the hypergraph over-claim. Having read the source, the author
-  may notice HyperSkill's *problems* less readily than they would on a
+  may notice the reference system's *problems* less readily than they would on a
   cold read — which is exactly why Part A exists.
 - **The claim that BUG-1 is a regression rather than a long-standing
   limitation** rests on reading `git log -L` output. The panel should
@@ -382,16 +382,16 @@ Offered explicitly, because the panel's disagreement is the point.
 
 ## 5. Source anchors
 
-**HyperSkill** (cloned to `<tmp>/HyperSkill`, commit `a34978a`):
-`hyperskill/hypergraph_core.py:494` `add_hyperedge`; `:532-536` episode node
+**The reference system** (cloned to a local scratch directory, commit `a34978a`):
+`hypergraph_core.py:494` `add_hyperedge`; `:532-536` episode node
 and membership edges; `:551-557` membership read-back; `:568` `retrieve`;
 `:602-617` subtask path; `:667` `_rank_skills_mistakes` (κ, sort key `(c, sim)`
 at `:689`); `:698` `maintain_graph`; `:724` `_prune_low_utility` (delete at
 `:746`); `:776` `_build_co_occurrence_matrix`; `:800` `_l_step_propagation`;
 `:828` `_find_merge_candidates`; `:295` `_compute_utility_score`; `:317`
-`update_utility`; `hyperskill/provider.py:135` `provide_memory`; `:274`
+`update_utility`; `provider.py:135` `provide_memory`; `:274`
 `take_in_memory`; `:449` `_extract_with_llm`; `:598` `_generate_initial_plan`;
-`:546` `_llm_merge_nodes`; `hyperskill/config.py` hyperparameters.
+`:546` `_llm_merge_nodes`; `config.py` hyperparameters.
 Paper: arXiv:2608.16114 §3.1–3.5, Table 1, Fig. 4a–c, §4.2 finding ❸,
 Limitations.
 
@@ -412,6 +412,6 @@ Commits: `6e5ffe8` (2026-09-19, expansion + evidence paths), `61451bd`
 filter), `09d569b` (2026-05-25, CHANGELOG FTS claim), `ce3004e` (2026-04-27,
 Ladybug migration; pre-migration Kuzu store confirms distance-based score).
 
-**Companion documents:** `2026-10-20-gap-proactive-recall-and-access-topology.md`
-(the four-question brief; now also Q5), `2026-10-20-external-review-hyperskill.md`
+**Companion documents:** `docs/archive/verdicts/2026-10-20-gap-proactive-recall-and-access-topology.md`
+(the four-question brief; now also Q5), the 2026-10-20 external review record (archived at `docs/archive/verdicts/`)
 (the working analysis this file condenses).
