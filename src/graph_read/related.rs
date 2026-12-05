@@ -100,7 +100,10 @@ pub fn is_allowed_relation(relation: &str) -> bool {
 /// breaks cannot split the log record and forge additional log lines. The
 /// Unicode line/paragraph separators U+2028/U+2029 are escaped too: they are
 /// not `char::is_control`, but log shippers and viewers may treat them as
-/// line breaks.
+/// line breaks. Unicode format characters (general category Cf: bidi
+/// overrides and embeddings, zero-width marks, the soft hyphen, tag
+/// characters) are escaped as well: they are not controls either, but they
+/// can reorder or hide log text in Unicode-aware viewers.
 pub fn sanitize_log_value(value: &str) -> String {
     let mut out = String::with_capacity(value.len());
     for c in value.chars() {
@@ -109,11 +112,43 @@ pub fn sanitize_log_value(value: &str) -> String {
             '\n' => out.push_str("\\n"),
             '\t' => out.push_str("\\t"),
             '\u{2028}' | '\u{2029}' => out.push_str(&format!("\\u{{{:x}}}", c as u32)),
-            c if c.is_control() => out.push_str(&format!("\\u{{{:x}}}", c as u32)),
+            c if c.is_control() || is_format_char(c) => {
+                out.push_str(&format!("\\u{{{:x}}}", c as u32))
+            }
             c => out.push(c),
         }
     }
     out
+}
+
+/// True for Unicode general category Cf (format) characters: bidi
+/// overrides, embeddings and isolates, zero-width marks and joiners, the
+/// word joiner and invisible operators, the soft hyphen, interlinear
+/// annotation anchors, and tag characters. `char` exposes no category
+/// query, so the ranges are enumerated.
+fn is_format_char(c: char) -> bool {
+    matches!(
+        c,
+        '\u{ad}'
+            | '\u{600}'..='\u{605}'
+            | '\u{61c}'
+            | '\u{6dd}'
+            | '\u{70f}'
+            | '\u{890}'..='\u{891}'
+            | '\u{8e2}'
+            | '\u{180e}'
+            | '\u{200b}'..='\u{200f}'
+            | '\u{202a}'..='\u{202e}'
+            | '\u{2060}'..='\u{2064}'
+            | '\u{2066}'..='\u{206f}'
+            | '\u{feff}'
+            | '\u{fff9}'..='\u{fffb}'
+            | '\u{13430}'..='\u{1343a}'
+            | '\u{1bca0}'..='\u{1bca3}'
+            | '\u{1d173}'..='\u{1d17a}'
+            | '\u{e0001}'
+            | '\u{e0020}'..='\u{e007f}'
+    )
 }
 
 /// Parse a caller-supplied direction, defaulting to `Both`. An unrecognized
