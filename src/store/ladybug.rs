@@ -7990,10 +7990,14 @@ type MentionSymbolIds = Arc<
 /// (from id, relation, to id, provenance).
 type EdgeList = Vec<(String, String, String, Option<crate::rdf::EdgeProvenance>)>;
 
+/// Rows read by one `refresh_ontology` pass: the registry metadata, the
+/// action_type rows, the concept rows, and whether any section degraded
+/// (a row or query failed and was skipped with a warning) along the way.
 type OntologyRefreshRows = (
     Option<serde_json::Value>,
     Vec<(String, MemoryPayload)>,
     Vec<(String, MemoryPayload)>,
+    bool,
 );
 
 /// Citations are keyed by relationship type first: one head may declare two
@@ -42717,7 +42721,7 @@ impl LadybugStore {
 impl LadybugStore {
     pub async fn refresh_ontology(&self, namespace: &str) {
         let namespace_owned = namespace.to_string();
-        let (metadata, action_rows, concept_rows) = self
+        let (metadata, action_rows, concept_rows, degraded) = match self
             .with_conn(
                 move |conn: &Connection| -> Result<OntologyRefreshRows> {
                     let safe_ns = escape_ladybug_string(&namespace_owned);
@@ -42727,13 +42731,39 @@ impl LadybugStore {
                         "MATCH (m:Memory) WHERE m.id = '{}' AND m.namespace = '{}' RETURN m.metadata",
                         safe_id, safe_ns
                     );
+                    let mut degraded = false;
                     let mut reg_meta = None;
-                    if let Ok(mut rows) = conn.query(&query) {
-                        if let Ok(Some(row)) = rows.next().transpose() {
-                            let meta_str = format!("{}", row[0]);
-                            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&meta_str) {
-                                reg_meta = Some(v);
+                    match conn.query(&query) {
+                        Ok(mut rows) => match rows.next().transpose() {
+                            Ok(Some(row)) => {
+                                let meta_str = format!("{}", row[0]);
+                                if let Ok(v) =
+                                    serde_json::from_str::<serde_json::Value>(&meta_str)
+                                {
+                                    reg_meta = Some(v);
+                                }
                             }
+                            Ok(None) => {}
+                            Err(e) => {
+                                // Disposition: a registry row that fails to
+                                // materialize is logged and the refresh
+                                // continues without registry metadata for
+                                // this section (warn-and-continue), rather
+                                // than the error being silently mistaken
+                                // for "no registry row".
+                                tracing::warn!(
+                                    "refresh_ontology: registry row for namespace '{}' failed to materialize: {e}; continuing without registry metadata",
+                                    namespace_owned
+                                );
+                                degraded = true;
+                            }
+                        },
+                        Err(e) => {
+                            tracing::warn!(
+                                "refresh_ontology: registry query failed for namespace '{}': {e}; continuing without registry metadata",
+                                namespace_owned
+                            );
+                            degraded = true;
                         }
                     }
 
@@ -42742,9 +42772,20 @@ impl LadybugStore {
                         "MATCH (m:Memory) WHERE m.namespace = '{}' AND m.memory_type = 'action_type' RETURN m.id, m.content, m.user_id, m.agent_name, m.location, m.location_lines, m.metadata",
                         safe_ns
                     );
-                    if let Ok(rows) = conn.query(&action_query) {
-                        for row in rows {
-                            let row = row?;
+                    match conn.query(&action_query) {
+                        Ok(rows) => {
+                            for row in rows {
+                            let row = match row {
+                                Ok(r) => r,
+                                Err(e) => {
+                                    tracing::warn!(
+                                        "refresh_ontology: skipping an unreadable action_type row in namespace '{}': {e}",
+                                        namespace_owned
+                                    );
+                                    degraded = true;
+                                    continue;
+                                }
+                            };
                             let id = format!("{}", row[0]);
                             let content = format!("{}", row[1]);
                             let user_id = format!("{}", row[2]);
@@ -42771,7 +42812,15 @@ impl LadybugStore {
                                     location_lines,
                                     metadata,
                                 },
-                            ));
+                                ));
+                            }
+                        }
+                        Err(e) => {
+                            tracing::warn!(
+                                "refresh_ontology: action_type query failed for namespace '{}': {e}; skipping the section",
+                                namespace_owned
+                            );
+                            degraded = true;
                         }
                     }
 
@@ -42780,10 +42829,21 @@ impl LadybugStore {
                         "MATCH (m:Memory) WHERE m.namespace = '{}' AND m.memory_type = 'concept' RETURN m.id, m.content, m.user_id, m.agent_name, m.location, m.location_lines, m.metadata",
                         safe_ns
                     );
-                    if let Ok(rows) = conn.query(&concept_query) {
-                        for row in rows {
-                            let row = row?;
-                            let id = format!("{}", row[0]);
+                    match conn.query(&concept_query) {
+                        Ok(rows) => {
+                            for row in rows {
+                                let row = match row {
+                                    Ok(r) => r,
+                                    Err(e) => {
+                                        tracing::warn!(
+                                            "refresh_ontology: skipping an unreadable concept row in namespace '{}': {e}",
+                                            namespace_owned
+                                        );
+                                        degraded = true;
+                                        continue;
+                                    }
+                                };
+                                let id = format!("{}", row[0]);
                             let content = format!("{}", row[1]);
                             let user_id = format!("{}", row[2]);
                             let agent_name_str = format!("{}", row[3]);
@@ -42809,16 +42869,31 @@ impl LadybugStore {
                                     location_lines,
                                     metadata,
                                 },
-                            ));
+                                ));
+                            }
+                        }
+                        Err(e) => {
+                            tracing::warn!(
+                                "refresh_ontology: concept query failed for namespace '{}': {e}; skipping the section",
+                                namespace_owned
+                            );
+                            degraded = true;
                         }
                     }
 
-                    Ok((reg_meta, actions, concepts))
+                    Ok((reg_meta, actions, concepts, degraded))
                 },
             )
             .await
-            .ok()
-            .unwrap_or((None, Vec::new(), Vec::new()));
+        {
+            Ok(rows) => rows,
+            Err(e) => {
+                tracing::warn!(
+                    "refresh_ontology read failed for namespace '{namespace}'; keeping the previously cached index: {e}"
+                );
+                return;
+            }
+        };
         let mut idx = metadata
             .as_ref()
             .map(crate::rdf::OntologyIndex::from_registry_metadata)
@@ -42915,6 +42990,11 @@ impl LadybugStore {
             idx.is_symmetric("RELATES_TO"),
             idx.closure_governs("global", &[], &global_budget),
         );
+        if degraded {
+            tracing::warn!(
+                "refresh_ontology: namespace '{namespace}' refreshed with degraded sections; installing the index built from the rows that read successfully"
+            );
+        }
         // Insert into per-namespace map (read-modify-write on ArcSwap).
         let cur = self.ontology.load();
         let mut map: std::collections::BTreeMap<String, crate::rdf::OntologyIndex> =
@@ -45277,4 +45357,102 @@ fn action_batch_fail_map() -> &'static std::sync::Mutex<std::collections::HashMa
     static MAP: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<PathBuf, usize>>> =
         std::sync::OnceLock::new();
     MAP.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+/// Regression tests for the PR #184 row-error dispositions: at every site
+/// where a failed *query* already degrades (warn and continue), a failed
+/// *row* must get the same disposition instead of aborting the operation
+/// or silently substituting a default. The fixtures engineer a scratch
+/// store whose Memory table carries a DATE-typed column, so a row holding
+/// the year-99999 date fails materialization mid-iteration through the
+/// real production code paths.
+#[cfg(test)]
+mod row_error_disposition_tests {
+    use super::*;
+
+    const GOOD_DATE: &str = "CAST('2020-01-01', 'DATE')";
+    const BAD_DATE: &str = "CAST('99999-01-01', 'DATE')";
+
+    fn raw_db(path: &Path, stmts: &[String]) {
+        let db = Database::new(path.to_str().unwrap(), SystemConfig::default()).unwrap();
+        let conn = Connection::new(&db).unwrap();
+        for s in stmts {
+            conn.query(s)
+                .unwrap_or_else(|e| panic!("stmt failed: {s}: {e}"));
+        }
+    }
+
+    fn mem_ddl_location_date() -> String {
+        "CREATE NODE TABLE Memory (id STRING, namespace STRING, content STRING, user_id STRING, memory_type STRING, agent_name STRING, location DATE, location_lines STRING, metadata STRING, embedding FLOAT[4], PRIMARY KEY (id))".to_string()
+    }
+
+    fn mem_row(id: &str, content: &str, mtype: &str, loc: &str, meta: &str, emb: &str) -> String {
+        format!(
+            "CREATE (m:Memory {{id: '{}', namespace: 'probe', content: '{}', user_id: 'u', memory_type: '{}', agent_name: 'a', location: {}, location_lines: '', metadata: '{}', embedding: {}}})",
+            id,
+            content,
+            mtype,
+            loc,
+            escape_ladybug_string(meta),
+            emb
+        )
+    }
+
+    fn tmp_db(tag: &str) -> (PathBuf, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("pr184-eval-{tag}-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("ladybug.db");
+        (dir, path)
+    }
+
+    // M-1 / U-1: a failing action row must not discard registry metadata.
+    #[tokio::test]
+    async fn pr184_m1_refresh_ontology_row_error_preserves_registry_metadata() {
+        let (_dir, path) = tmp_db("m1");
+        let entries = vec![
+            serde_json::json!({"slug":"auth","parent":null,"aliases":["authentication"],"concept_iri":null}),
+            serde_json::json!({"slug":"tls","parent":"auth","aliases":["ssl"],"concept_iri":null}),
+        ];
+        let meta = crate::registry::registry_metadata_v2(&entries).to_string();
+        let rid = crate::registry::registry_row_id("probe");
+        raw_db(
+            &path,
+            &[
+                mem_ddl_location_date(),
+                mem_row(
+                    &rid,
+                    "registry",
+                    "fact",
+                    GOOD_DATE,
+                    &meta,
+                    "[1.0,0.0,0.0,0.0]",
+                ),
+                mem_row(
+                    "act-good",
+                    "good action",
+                    "action_type",
+                    GOOD_DATE,
+                    "{}",
+                    "[0.0,1.0,0.0,0.0]",
+                ),
+                mem_row(
+                    "act-bad",
+                    "bad action",
+                    "action_type",
+                    BAD_DATE,
+                    "{}",
+                    "[0.0,0.0,1.0,0.0]",
+                ),
+            ],
+        );
+        let store = LadybugStore::for_testing(&path, 4).expect("open store");
+        store.refresh_ontology("probe").await;
+        let idx = store.get_ontology("probe");
+        assert_eq!(
+            idx.canonical_slug("authentication"),
+            Some("auth".to_string()),
+            "registry metadata read before the failing row must survive the refresh"
+        );
+        assert!(idx.expand_domain("auth").contains(&"tls".to_string()));
+    }
 }
