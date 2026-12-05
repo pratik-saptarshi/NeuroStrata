@@ -6490,7 +6490,7 @@ impl HygieneView for LiveView<'_, '_> {
             escape_ladybug_string(to)
         );
         match self.conn.query(&q) {
-            Ok(mut res) => res.next().is_some(),
+            Ok(mut res) => presence_fail_closed(res.next(), |e| self.fail("looking up an edge", e)),
             Err(e) => {
                 self.fail("looking up an edge", e);
                 true
@@ -6881,6 +6881,43 @@ fn hygiene_repair_chunk(
     Ok((shape_n, dangling_n))
 }
 
+/// The disposition of a single-row presence read: the row the iterator
+/// yields first decides presence, and a row that fails to materialize is
+/// an error the caller must see — never a silent "present".
+///
+/// Seam form (M-3/M-4 remediation): this helper currently encodes the
+/// pre-fix disposition — a row error reads as presence (`Ok(true)`) and
+/// no error surfaces. The M-3/M-4 fix commit replaces the `Some(Err(_))`
+/// arm with error propagation.
+fn presence_from_next(
+    next: Option<Result<Vec<lbug::Value>, lbug::ConversionError>>,
+) -> Result<bool, lbug::ConversionError> {
+    Ok(match next {
+        None => false,
+        Some(Ok(_)) => true,
+        Some(Err(_)) => true,
+    })
+}
+
+/// `presence_from_next` for callers that cannot return an error: a row
+/// error is reported through `on_fail` and the read fails closed
+/// (presence is assumed, so the caller aborts rather than acting on an
+/// unverified absence).
+///
+/// Seam form (M-3/M-4 remediation): `_on_fail` is never invoked and a row
+/// error returns `true` with no failure recorded — the pre-fix
+/// disposition. The M-3/M-4 fix commit invokes the sink on the `Err` arm.
+fn presence_fail_closed(
+    next: Option<Result<Vec<lbug::Value>, lbug::ConversionError>>,
+    _on_fail: impl FnOnce(lbug::ConversionError),
+) -> bool {
+    match next {
+        None => false,
+        Some(Ok(_)) => true,
+        Some(Err(_)) => true,
+    }
+}
+
 /// Exact ID lookup for qualified target resolution.
 fn exact_target_exists(conn: &Connection, id: &str) -> Result<bool> {
     let safe_id = escape_ladybug_string(id);
@@ -6889,7 +6926,7 @@ fn exact_target_exists(conn: &Connection, id: &str) -> Result<bool> {
         safe_id
     );
     let mut rows = conn.query(&query)?;
-    Ok(rows.next().is_some())
+    Ok(presence_from_next(rows.next())?)
 }
 
 /// A caller-guaranteed exact target is looked up verbatim in this namespace.
@@ -6902,7 +6939,7 @@ fn exact_target_in_namespace_exists(conn: &Connection, namespace: &str, id: &str
         escape_ladybug_string(id)
     );
     let mut rows = conn.query(&query)?;
-    Ok(rows.next().is_some())
+    Ok(presence_from_next(rows.next())?)
 }
 
 /// The generation currently active for one source (`0` = none published).
@@ -43078,7 +43115,7 @@ impl LadybugStore {
                 escape_ladybug_string(&ns)
             );
             let mut res = conn.query(&q)?;
-            Ok(res.next().is_some())
+            Ok(presence_from_next(res.next())?)
         })
         .await
     }
