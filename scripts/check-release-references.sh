@@ -14,6 +14,13 @@
 # docs/archive/ afterwards; rewriting that history is out of scope for a
 # documentation check, and the rest of the docs tree is never scanned.
 #
+# Exempt documents (owner ruling, 2026-12-05): a path reference whose target
+# is listed in the `exempt_files` array of docs/manifest.json -- the same
+# manifest the doc_gate honours, so the two checks share one source of
+# truth -- is reported as an advisory and never fails this check. The
+# exemption covers path references only; MCP tool, daemon route, and CLI
+# references are not document defects and keep failing.
+#
 # Registries are read from the tree itself:
 #   MCP tools        src/server.rs (the tools/list schemas and the dispatch
 #                    arms) plus src/synaptic_mesh/tools.rs (the SynapticMesh
@@ -151,12 +158,38 @@ if [ -z "$TOOLS" ] || [ -z "$ROUTES" ] || [ -z "$CLIS" ]; then
   exit 2
 fi
 
+# Exempt document paths from docs/manifest.json (the doc_gate manifest).
+# A missing manifest means no exemptions.
+# shellcheck disable=SC2016  # awk program: $0 is an awk field, not a shell expansion
+EXEMPT_PATHS="$(
+  if [ -f docs/manifest.json ]; then
+    awk '
+      /"exempt_files"[[:space:]]*:/ { inarr = 1 }
+      inarr {
+        line = $0
+        while (match(line, /"[^"]+"/)) {
+          token = substr(line, RSTART + 1, RLENGTH - 2)
+          if (token != "exempt_files") print token
+          line = substr(line, RSTART + RLENGTH)
+        }
+        if ($0 ~ /\]/) inarr = 0
+      }
+    ' docs/manifest.json
+  fi
+)"
+
 failures=0
 
 report() {
   # report <doc> <line> <kind> <reference> <hint>
   printf '%s:%s: unresolved %s reference: %s (%s)\n' "$1" "$2" "$3" "$4" "$5" >&2
   failures=$((failures + 1))
+}
+
+advise() {
+  # advise <doc> <line> <kind> <reference> <hint> -- like report, but the
+  # reference names an exempt document, so it never increments failures.
+  printf '%s:%s: advisory %s reference: %s (%s)\n' "$1" "$2" "$3" "$4" "$5" >&2
 }
 
 in_list() {
@@ -209,7 +242,11 @@ check_line() {
     [ -n "$path" ] || continue
     if printf '%s' "$path" | grep -qE "$PATH_DIR_PATTERN"; then
       if [ ! -e "$path" ]; then
-        report "$doc" "$lineno" "path" "$ref" "not present in the tree"
+        if in_list "$path" "$EXEMPT_PATHS"; then
+          advise "$doc" "$lineno" "path" "$ref" "exempt document in docs/manifest.json"
+        else
+          report "$doc" "$lineno" "path" "$ref" "not present in the tree"
+        fi
       fi
     else
       for manifest in $ROOT_MANIFESTS; do

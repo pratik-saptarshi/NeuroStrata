@@ -250,5 +250,40 @@ for ref in neurostrata_diff_review "POST /diff-review" "neurostrata-mcp diff-rev
   fi
 done
 
+# --- 8. exempt document path references ---------------------------------------
+
+# A path reference to a document listed in the manifest's exempt_files is
+# advisory only: the narrative may name a restored record that is absent
+# from a fixture tree without failing the check. A missing path that is
+# NOT listed keeps failing, so the exemption cannot widen by accident.
+
+TREE="$WORK/path-exempt"
+make_tree "$TREE"
+cat >"$TREE/docs/manifest.json" <<'EOF'
+{
+  "schema_version": 1,
+  "exempt_files": [
+    "docs/restored-record.md"
+  ]
+}
+EOF
+# shellcheck disable=SC2016  # literal fixture: backtick names never expand
+write_narrative "$TREE" 'Fixture names `docs/restored-record.md`.'
+expect_exit "missing exempt document path is advisory" "$TREE" 0 "advisory path reference: docs/restored-record.md"
+
+TREE="$WORK/path-not-exempt"
+make_tree "$TREE"
+cat >"$TREE/docs/manifest.json" <<'EOF'
+{
+  "schema_version": 1,
+  "exempt_files": [
+    "docs/restored-record.md"
+  ]
+}
+EOF
+# shellcheck disable=SC2016  # literal fixture: backtick names never expand
+write_narrative "$TREE" 'Fixture names `docs/some-other-record.md`.'
+expect_exit "missing non-exempt path still fails beside an exempt list" "$TREE" 1 "unresolved path reference: docs/some-other-record.md"
+
 printf '\nrelease reference self-test: %d passed, %d failed\n' "$passed" "$failed"
 [ "$failed" -eq 0 ]
