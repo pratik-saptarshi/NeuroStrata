@@ -63,10 +63,11 @@ fn run(conn: &Connection, q: &str) -> Result<(), String> {
 fn count(conn: &Connection, q: &str) -> Result<i64, String> {
     let mut r = conn.query(q).map_err(|e| e.to_string())?;
     match r.next() {
-        Some(row) => match &row[0] {
+        Some(Ok(row)) => match &row[0] {
             lbug::Value::Int64(n) => Ok(*n),
             other => Err(format!("unexpected count value: {:?}", other)),
         },
+        Some(Err(e)) => Err(e.to_string()),
         None => Err("query returned no rows".to_string()),
     }
 }

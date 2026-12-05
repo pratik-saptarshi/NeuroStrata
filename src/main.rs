@@ -3258,19 +3258,56 @@ mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         }
 
-        let open_target = target.clone();
-        let opener = tokio::task::spawn_blocking(move || {
-            LadybugStore::new(open_target, dimensions)
-        });
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-        assert!(
-            !opener.is_finished(),
-            "constructor must wait while restore owns the destination writer lock"
+        let lock_file_name = format!(
+            "{}.writer.lock",
+            target.file_name().unwrap().to_string_lossy()
         );
+        let lock_entries: Vec<std::path::PathBuf> = std::fs::read_dir(&root)
+            .unwrap()
+            .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+            .filter(|path| {
+                path.file_name()
+                    .is_some_and(|name| name.to_string_lossy().ends_with(".writer.lock"))
+            })
+            .filter(|path| {
+                path.file_name()
+                    .is_some_and(|name| name == lock_file_name.as_str())
+            })
+            .collect();
+        assert_eq!(
+            lock_entries.len(),
+            1,
+            "exactly one writer lock file for the restore target must exist"
+        );
+        let lock_path = &lock_entries[0];
+        let lock_file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(lock_path)
+            .unwrap();
+        assert!(
+            matches!(lock_file.try_lock(), Err(std::fs::TryLockError::WouldBlock)),
+            "restore must hold the destination writer lock until the database and \
+             provenance are installed"
+        );
+        drop(lock_file);
         release_test_barrier(&barrier);
         let visible = restore.join().unwrap().unwrap();
         assert!(visible.contains(&"preserved".to_string()));
-        let opened = opener.await.unwrap().unwrap();
+        let lock_file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(lock_path)
+            .unwrap();
+        assert!(
+            lock_file.try_lock().is_ok(),
+            "the destination writer lock must be free once restore has installed \
+             the database and provenance"
+        );
+        drop(lock_file);
+        let opened = LadybugStore::new(&target, dimensions).unwrap();
         assert_eq!(
             opened
                 .get("preserved", "exact-row")
