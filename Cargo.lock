@@ -2153,9 +2153,9 @@ checksum = "20870f649af7073d53e38067b2a84312175d56ea15217e1b15bc83506ec50afb"
 
 [[package]]
 name = "lbug"
-version = "0.22.3"
+version = "0.23.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cf04a487886d15eab0fa90253622e0ebdc584864477ac98708ad7fc85553bcb9"
+checksum = "5ff2e8d286d37de0587741e3b4fb7e24092781c72e6154dacb65d76500dd3eb6"
 dependencies = [
  "cmake",
  "cxx",
