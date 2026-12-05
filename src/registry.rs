@@ -1072,6 +1072,147 @@ mod tests {
         );
     }
 
+    #[test]
+    fn registry_domain_count_warning_cannot_be_forged_by_newlines() {
+        use crate::guard::testkit::MockStore;
+        use crate::traits::{AsAny, UpsertReport, VectorStore};
+        use std::sync::Arc;
+
+        struct ForgedReadStore {
+            inner: Arc<MockStore>,
+        }
+        impl AsAny for ForgedReadStore {
+            fn as_any(&self) -> &dyn std::any::Any {
+                self
+            }
+        }
+        #[async_trait::async_trait]
+        impl VectorStore for ForgedReadStore {
+            async fn init(&self, ns: &str) -> anyhow::Result<()> {
+                self.inner.init(ns).await
+            }
+            async fn upsert(
+                &self,
+                ns: &str,
+                id: &str,
+                v: Vec<f32>,
+                p: MemoryPayload,
+            ) -> anyhow::Result<UpsertReport> {
+                self.inner.upsert(ns, id, v, p).await
+            }
+            async fn search(
+                &self,
+                ns: &str,
+                v: Vec<f32>,
+                l: usize,
+                it: bool,
+                ia: bool,
+            ) -> anyhow::Result<Vec<crate::traits::SearchResult>> {
+                self.inner.search(ns, v, l, it, ia).await
+            }
+            async fn delete(&self, ns: &str, id: &str) -> anyhow::Result<()> {
+                self.inner.delete(ns, id).await
+            }
+            async fn clear_ingested(&self, ns: &str) -> anyhow::Result<()> {
+                self.inner.clear_ingested(ns).await
+            }
+            async fn relink_edges(&self, ns: &str, sk: &str) -> anyhow::Result<usize> {
+                self.inner.relink_edges(ns, sk).await
+            }
+            async fn list(
+                &self,
+                ns: &str,
+                u: Option<&str>,
+                mt: Option<&str>,
+            ) -> anyhow::Result<Vec<crate::traits::SearchResult>> {
+                self.inner.list(ns, u, mt).await
+            }
+            async fn get(
+                &self,
+                ns: &str,
+                id: &str,
+            ) -> anyhow::Result<Option<(Vec<f32>, MemoryPayload)>> {
+                if id == registry_row_id(ns) {
+                    Err(anyhow::anyhow!(
+                        "read failed\n2099-01-01T00:00:00Z FAKE forged log entry"
+                    ))
+                } else {
+                    self.inner.get(ns, id).await
+                }
+            }
+            async fn relocate(
+                &self,
+                id: &str,
+                from: &str,
+                to: &str,
+            ) -> anyhow::Result<crate::traits::RelocateOutcome> {
+                self.inner.relocate(id, from, to).await
+            }
+            async fn list_namespaces(&self) -> anyhow::Result<Vec<String>> {
+                self.inner.list_namespaces().await
+            }
+            async fn export_graph(
+                &self,
+                ir: bool,
+                ia: bool,
+                pc: &std::collections::HashMap<String, std::path::PathBuf>,
+                ao: Option<&crate::source_context::ScopedAnchorOverride>,
+            ) -> anyhow::Result<serde_json::Value> {
+                self.inner.export_graph(ir, ia, pc, ao).await
+            }
+            async fn increment_access_count(&self, ns: &str, id: &str) -> anyhow::Result<()> {
+                self.inner.increment_access_count(ns, id).await
+            }
+            async fn export_database(&self, dir: &str) -> anyhow::Result<()> {
+                self.inner.export_database(dir).await
+            }
+            async fn checkpoint(&self) -> anyhow::Result<()> {
+                self.inner.checkpoint().await
+            }
+        }
+
+        let capture = LogCapture::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(capture.clone())
+            .with_ansi(false)
+            .with_max_level(tracing_subscriber::filter::LevelFilter::DEBUG)
+            .finish();
+        // Both values the warning interpolates carry the forged line
+        // break: the caller-supplied namespace and the store's error text.
+        let namespace = "ns\n2099-01-01T00:00:00Z FAKE forged log entry";
+        let count = tracing::subscriber::with_default(subscriber, || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("test runtime");
+            runtime.block_on(async {
+                let store: Arc<dyn VectorStore> = Arc::new(ForgedReadStore {
+                    inner: Arc::new(MockStore::new()),
+                });
+                registry_domain_count(&store, namespace).await
+            })
+        });
+        assert_eq!(count, 0);
+        let logs = capture.text();
+        assert!(
+            logs.contains("registry_domain_count failed"),
+            "expected the domain-count warning, captured: {logs:?}"
+        );
+        assert_eq!(
+            logs.lines().count(),
+            1,
+            "newline-bearing values must stay a single log record, captured: {logs:?}"
+        );
+        assert!(
+            logs.contains(r"ns\n2099-01-01"),
+            "expected the escaped form of the namespace in the log, captured: {logs:?}"
+        );
+        assert!(
+            logs.contains(r"read failed\n2099-01-01"),
+            "expected the escaped form of the error in the log, captured: {logs:?}"
+        );
+    }
+
     #[tokio::test]
     async fn cached_project_root_propagates_store_read_error() {
         use crate::guard::testkit::MockStore;
