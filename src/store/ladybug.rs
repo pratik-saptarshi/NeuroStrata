@@ -12478,10 +12478,10 @@ impl VectorStore for LadybugStore {
             let result = conn.query(&search_query)?;
             let mut out = Vec::new();
             for row in result {
-                let row = row?;
                 if out.len() >= limit {
                     break;
                 }
+                let row = row?;
                 let id: String = format!("{}", row[0]);
                 let distance: f32 = match &row[1] {
                     lbug::Value::Float(f) if f.is_finite() && *f >= 0.0 => *f,
@@ -45905,5 +45905,47 @@ mod row_error_disposition_tests {
             view.failed.borrow().is_some(),
             "a row error must set the failure flag hygiene_repair_chunk reads"
         );
+    }
+
+    // M-5 / U-7: a failing row past a full page must not error the search.
+    #[tokio::test]
+    async fn pr184_m5_nearest_row_error_past_full_page_returns_page() {
+        let (_dir, path) = tmp_db("m5");
+        raw_db(
+            &path,
+            &[
+                mem_ddl_location_date(),
+                mem_row(
+                    "near-1",
+                    "near",
+                    "fact",
+                    GOOD_DATE,
+                    "{}",
+                    "[1.0,0.0,0.0,0.0]",
+                ),
+                mem_row(
+                    "far-bad",
+                    "far",
+                    "fact",
+                    BAD_DATE,
+                    "{}",
+                    "[0.0,0.0,0.0,1.0]",
+                ),
+            ],
+        );
+        let store = LadybugStore::for_testing(&path, 4).expect("open store");
+        let out = store
+            .nearest_by_raw_distance(
+                "probe",
+                vec![1.0, 0.0, 0.0, 0.0],
+                crate::traits::RawDistanceQuery {
+                    limit: 1,
+                    scope: crate::traits::DedupCandidateScope::Domain,
+                },
+            )
+            .await
+            .expect("a complete page must be returned, not an error");
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].id, "near-1");
     }
 }
