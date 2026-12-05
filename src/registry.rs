@@ -695,7 +695,14 @@ pub async fn registry_domain_count(store: &Arc<dyn VectorStore>, namespace: &str
         Ok(Some((_, payload))) => registry_domains(&payload.metadata).len(),
         Ok(None) => 0,
         Err(e) => {
-            tracing::warn!("registry_domain_count failed for '{namespace}': {e}");
+            // `namespace` is caller-supplied and the store error text is
+            // external: escape both so CR/LF in either cannot forge
+            // additional plain-text log lines.
+            tracing::warn!(
+                "registry_domain_count failed for '{}': {}",
+                crate::graph_read::related::sanitize_log_value(namespace),
+                crate::graph_read::related::sanitize_log_value(&e.to_string())
+            );
             0
         }
     }
