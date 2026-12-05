@@ -3,10 +3,14 @@
 A turn that writes to the Episodic Buffer gets an answer back. Until the recall, that
 answer was only about the write: the file, its size, whether it rolled, the tags. The
 memory the turn had just touched was invisible to the turn that touched it. A newly
-written row stamps `access_count: 0` (`src/server.rs:1131`), the snapshot sorts by
-`access_count` and cuts to five (`src/server.rs:1476-1491`), and from the snapshot's
+written row stamps `access_count: 0`, the snapshot sorts by
+`access_count` and cuts to five (`src/server.rs:6059-6076`), and from that top five's
 point of view a memory nobody had ever read was indistinguishable from a memory that did
-not matter.
+not matter. The snapshot is not only its top five, though: a domain-tagged row the cut
+would hide can still surface through the snapshot's recent-domain strap, which ranks
+domain-carrying rows by recency independently of the access-count order
+(`src/server.rs:6078-6229`) — the indistinguishability holds only for rows with no
+domain tag.
 
 The recall closes that hole by riding along on the write. The response of
 `neurostrata_append_log` now carries the memories the turn's own tags matched, as
@@ -84,9 +88,13 @@ never matched.
 
 A recalled memory is not a promoted one. The recall does not move `access_count`: the
 increment is not on this path at all, and a test holds it off
-(`src/buffer.rs:664-668`). Promotion stays the explicit act it always was — a
-`neurostrata_get_memory` call, which is the thing that bumps the counter
-(`src/server.rs:2706`).
+(`src/buffer.rs:1013`, `the_recall_never_moves_an_access_count`). Promotion stays the
+explicit act it always was — a `neurostrata_get_memory` call, one of the two paths
+that bump the counter (`src/handlers/memory.rs:30-39`). The other is search itself:
+`handle_search_memory` increments `access_count` for its direct hits only
+(`src/server.rs:11507-11526`, `:11836-11855`), under the same direct-match test the
+recall uses — which is exactly why the recall's own abstention needs its test: the
+counter moves on read paths adjacent to this one, just never on this one.
 
 The entries are pointers, which is the same statement from the other side: an id, a type,
 a domain, a score and a 120-character snippet. Reading the memory behind a pointer is a
