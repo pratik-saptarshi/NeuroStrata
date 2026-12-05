@@ -970,6 +970,100 @@ mod tests {
         );
     }
 
+    /// A `MakeWriter` that appends formatted tracing output to a shared
+    /// buffer, so a test can assert on the log events a function emits.
+    #[derive(Clone, Default)]
+    struct LogCapture(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for LogCapture {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0
+                .lock()
+                .expect("log capture lock")
+                .extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for LogCapture {
+        type Writer = Self;
+
+        fn make_writer(&'a self) -> Self::Writer {
+            self.clone()
+        }
+    }
+
+    impl LogCapture {
+        fn text(&self) -> String {
+            String::from_utf8(self.0.lock().expect("log capture lock").clone())
+                .expect("captured log output is utf-8")
+        }
+    }
+
+    #[test]
+    fn cache_project_root_upsert_warning_cannot_be_forged_by_newlines() {
+        use crate::guard::testkit::MockStore;
+        use crate::traits::VectorStore;
+        use std::sync::Arc;
+
+        let capture = LogCapture::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(capture.clone())
+            .with_ansi(false)
+            .with_max_level(tracing_subscriber::filter::LevelFilter::DEBUG)
+            .finish();
+        // The namespace is caller-supplied, and the mock's one-shot upsert
+        // error embeds it, so both values the warning interpolates carry
+        // the forged line break.
+        let namespace = "ns\n2099-01-01T00:00:00Z FAKE forged log entry";
+        tracing::subscriber::with_default(subscriber, || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("test runtime");
+            runtime.block_on(async {
+                let mock = Arc::new(MockStore::new());
+                mock.upsert(
+                    namespace,
+                    &registry_row_id(namespace),
+                    vec![0.0; 4],
+                    MemoryPayload {
+                        content: "registry".to_string(),
+                        user_id: "system".to_string(),
+                        memory_type: "fact".to_string(),
+                        agent_name: None,
+                        location: String::new(),
+                        location_lines: String::new(),
+                        metadata: registry_metadata(&[]),
+                    },
+                )
+                .await
+                .expect("seed registry row");
+                mock.fail_next_upsert_in_namespace(Some(namespace.to_string()));
+                let store: Arc<dyn VectorStore> = mock;
+                cache_project_root(&store, None, namespace, "/work/project").await;
+            });
+        });
+        let logs = capture.text();
+        assert!(
+            logs.contains("registry upsert failed"),
+            "expected the upsert warning, captured: {logs:?}"
+        );
+        assert_eq!(
+            logs.lines().count(),
+            1,
+            "a newline-bearing namespace must stay a single log record, captured: {logs:?}"
+        );
+        assert!(
+            logs.contains(r"ns\n2099-01-01"),
+            "expected the escaped form of the namespace in the log, captured: {logs:?}"
+        );
+    }
+
     #[tokio::test]
     async fn cached_project_root_propagates_store_read_error() {
         use crate::guard::testkit::MockStore;
