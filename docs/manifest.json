@@ -6,7 +6,9 @@
     "agent-routing-strategy.md",
     "pitch-astrum.md",
     "remediation_plan.md",
-    "SECDEVOPS-CHECKLIST.md"
+    "SECDEVOPS-CHECKLIST.md",
+    "COGNITIVE_ARCHITECTURE.md",
+    "recall.md"
   ],
   "tiers": {
     "vision": {
@@ -57,7 +59,8 @@
     "docs/architecture",
     "docs/github_issues",
     "docs/plans",
-    "docs/reviews"
+    "docs/reviews",
+    "docs/designs"
   ],
   "prohibited_filename_substrings": [
     "cognee",
