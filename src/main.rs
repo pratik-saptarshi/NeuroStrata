@@ -8937,6 +8937,15 @@ async fn run() -> anyhow::Result<()> {
                         eprintln!("  - [{} / {}] {}: {}", v.rule_id, v.kind, v.path, v.detail);
                     }
                 }
+                if !json && !report.advisories.is_empty() {
+                    println!(
+                        "doc-gate advisories (exempt documents, non-blocking): {}",
+                        report.advisories.len()
+                    );
+                    for a in &report.advisories {
+                        println!("  ~ [{} / {}] {}: {}", a.rule_id, a.kind, a.path, a.detail);
+                    }
+                }
                 if !report.passed {
                     std::process::exit(1);
                 }
