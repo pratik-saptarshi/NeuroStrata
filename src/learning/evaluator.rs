@@ -1,5 +1,4 @@
 //! Evaluation suite for candidate models.
-use anyhow::Result;
 use serde::{Deserialize, Serialize};
 
 /// Report for a single evaluation suite.
@@ -14,12 +13,6 @@ pub struct SuiteReport {
 pub struct EvaluationReport {
     pub candidate: String,
     pub suites: Vec<SuiteReport>,
-}
-
-impl EvaluationReport {
-    pub fn gold_metrics(&self) -> Option<f64> {
-        None
-    }
 }
 
 impl Default for EvaluationReport {

@@ -9,15 +9,26 @@ pub use crate::telemetry::anomaly::MetricKind;
 
 pub type SeriesKey = (String, MetricKind, String);
 
+/// Callback invoked with each anomalous sample pushed to the store.
+pub type AnomalyCallback = Arc<dyn Fn(&SeriesKey, &Sample) + Send + Sync>;
+
+/// Process-wide singleton time-series store used by CLI/daemon surfaces that
+/// do not own a LadybugStore (e.g. the `bench` command's `--record-metrics`).
+pub fn global_store() -> &'static TimeSeriesStore {
+    static STORE: std::sync::OnceLock<TimeSeriesStore> = std::sync::OnceLock::new();
+    STORE.get_or_init(TimeSeriesStore::default)
+}
+
 /// Every metric kind the store tracks. A cross-stage query without an explicit
 /// `kind` sweeps all of these rather than guessing one.
-pub const ALL_METRIC_KINDS: [MetricKind; 6] = [
+pub const ALL_METRIC_KINDS: [MetricKind; 7] = [
     MetricKind::AccessCount,
     MetricKind::EnrichmentFailure,
     MetricKind::EnrichmentLatencyMs,
     MetricKind::RetrievalDistance,
     MetricKind::MemoryCount,
     MetricKind::IngestLatencyMs,
+    MetricKind::ArchitecturalInsight,
 ];
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -185,7 +196,7 @@ pub struct Series {
 pub struct TimeSeriesStore {
     pub series: RwLock<BTreeMap<SeriesKey, Series>>,
     pub config: SeriesConfig,
-    pub anomaly_cb: Option<Arc<dyn Fn(&SeriesKey, &Sample) + Send + Sync>>,
+    pub anomaly_cb: Option<AnomalyCallback>,
     pub detector: crate::telemetry::AnomalyDetector,
     pub anomalies: RwLock<Vec<crate::telemetry::AnomalyEvent>>,
 }
@@ -201,10 +212,7 @@ impl TimeSeriesStore {
         }
     }
 
-    pub fn with_anomaly_callback(
-        mut self,
-        cb: Arc<dyn Fn(&SeriesKey, &Sample) + Send + Sync>,
-    ) -> Self {
+    pub fn with_anomaly_callback(mut self, cb: AnomalyCallback) -> Self {
         self.anomaly_cb = Some(cb);
         self
     }
@@ -347,7 +355,7 @@ impl TimeSeriesStore {
         }
 
         let mut result: Vec<Sample> = merged.into_values().collect();
-        result.sort_by(|a, b| (a.ts, a.seq, a.id.clone()).cmp(&(b.ts, b.seq, b.id.clone())));
+        result.sort_by_key(|a| (a.ts, a.seq, a.id.clone()));
         result
     }
 
@@ -435,7 +443,7 @@ impl TimeSeriesStore {
             let key = (namespace.to_string(), metric, st.to_string());
             if let Some(series) = guard.get(&key) {
                 for s in series.samples.iter() {
-                    if from.map_or(true, |f| s.ts >= f) && to.map_or(true, |t| s.ts <= t) {
+                    if from.is_none_or(|f| s.ts >= f) && to.is_none_or(|t| s.ts <= t) {
                         all_samples.push(s.clone());
                     }
                 }
@@ -444,7 +452,7 @@ impl TimeSeriesStore {
             for (key, series) in guard.iter() {
                 if key.0 == namespace && key.1 == metric {
                     for s in series.samples.iter() {
-                        if from.map_or(true, |f| s.ts >= f) && to.map_or(true, |t| s.ts <= t) {
+                        if from.is_none_or(|f| s.ts >= f) && to.is_none_or(|t| s.ts <= t) {
                             let samp = s.clone();
                             // Ensure stage field reflects stage from series key
                             // (already embedded via id, but keep as-is)
@@ -461,7 +469,7 @@ impl TimeSeriesStore {
         for s in all_samples {
             seen.insert(s.id.clone(), s);
         }
-        for (_, samp) in db_map.iter() {
+        for samp in db_map.values() {
             // DB sample ids embed their `namespace`, `metric` and `stage`
             // segments (`namespace::metric::stage::ts::seq`; legacy rows use
             // single colons). Every segment must match the query: a substring
@@ -481,14 +489,13 @@ impl TimeSeriesStore {
                 }
             }
             // Include DB sample if it matches range
-            if from.map_or(true, |f| samp.ts >= f) && to.map_or(true, |t| samp.ts <= t) {
+            if from.is_none_or(|f| samp.ts >= f) && to.is_none_or(|t| samp.ts <= t) {
                 seen.insert(samp.id.clone(), samp.clone());
             }
         }
 
         let mut result_samples: Vec<Sample> = seen.into_values().collect();
-        result_samples
-            .sort_by(|a, b| (a.ts, a.seq, a.id.clone()).cmp(&(b.ts, b.seq, b.id.clone())));
+        result_samples.sort_by_key(|a| (a.ts, a.seq, a.id.clone()));
 
         // Compute aggregate
         let count = result_samples.len() as u64;

@@ -10,6 +10,9 @@ pub struct GraphQLError {
     pub message: String,
 }
 
+/// Edges grouped by source id: each edge is (target id, relation, extractor).
+pub type EdgesBySource = HashMap<String, Vec<(String, String, Option<String>)>>;
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct GraphQLResponse {
     pub data: Option<Value>,
@@ -248,6 +251,8 @@ fn is_structural(memory_type: &str) -> bool {
         "community_summary",
         "digital_twin",
         "digital_twin_schema",
+        "action_type",
+        "action_receipt",
     ];
     STRUCTURAL.contains(&memory_type)
 }
@@ -270,17 +275,32 @@ fn is_retired_at(metadata: &Value, now: i64) -> bool {
     }
 }
 
-fn build_memory_node(
-    id: &str,
-    namespace: &str,
-    payload: &crate::traits::MemoryPayload,
-    edges_by_source: &HashMap<String, Vec<(String, String, Option<String>)>>,
-    principal: &str,
-    variable_first: Option<i32>,
-    variable_after: Option<&str>,
-    include_archived: bool,
-    include_retired: bool,
-) -> Option<Value> {
+/// Parameters for `build_memory_node`, in the function's original
+/// parameter order.
+struct BuildMemoryNodeParams<'a> {
+    pub id: &'a str,
+    pub namespace: &'a str,
+    pub payload: &'a crate::traits::MemoryPayload,
+    pub edges_by_source: &'a EdgesBySource,
+    pub principal: &'a str,
+    pub variable_first: Option<i32>,
+    pub variable_after: Option<&'a str>,
+    pub include_archived: bool,
+    pub include_retired: bool,
+}
+
+fn build_memory_node(params: BuildMemoryNodeParams<'_>) -> Option<Value> {
+    let BuildMemoryNodeParams {
+        id,
+        namespace,
+        payload,
+        edges_by_source,
+        principal,
+        variable_first,
+        variable_after,
+        include_archived,
+        include_retired,
+    } = params;
     if crate::registry::is_registry_row(&payload.metadata) {
         return None; // hard exclude registry even by id -> null
     }
@@ -330,7 +350,7 @@ fn build_memory_node(
         })
         .collect();
 
-    let first = variable_first.unwrap_or(20).max(1).min(100);
+    let first = variable_first.unwrap_or(20).clamp(1, 100);
     // Edge cursors encode the edge's index (`{node_id}:{idx}`), so an `after`
     // cursor can resume at exactly the edge that follows it.
     let skipped = match variable_after {
@@ -389,7 +409,7 @@ fn build_memory_node(
 
 pub fn execute_on_records(
     records: &[(String, crate::traits::MemoryPayload)],
-    edges_by_source: &std::collections::HashMap<String, Vec<(String, String, Option<String>)>>,
+    edges_by_source: &EdgesBySource,
     namespace: &str,
     principal: &str,
     query: &str,
@@ -701,18 +721,18 @@ pub fn execute_on_records(
                             let (nested_first, nested_after) =
                                 nested_edges_args(f, root_name, var_map);
                             for (id_str, payload) in records.iter() {
-                                if id_str == &id_arg && payload.memory_type != "" {
-                                    root_result = build_memory_node(
-                                        &id_str,
+                                if id_str == &id_arg && !payload.memory_type.is_empty() {
+                                    root_result = build_memory_node(BuildMemoryNodeParams {
+                                        id: id_str,
                                         namespace,
                                         payload,
                                         edges_by_source,
                                         principal,
-                                        nested_first,
-                                        nested_after.as_deref(),
-                                        var_include_archived,
-                                        var_include_retired,
-                                    );
+                                        variable_first: nested_first,
+                                        variable_after: nested_after.as_deref(),
+                                        include_archived: var_include_archived,
+                                        include_retired: var_include_retired,
+                                    });
                                     break;
                                 }
                             }
@@ -752,13 +772,7 @@ pub fn execute_on_records(
                                 ) });
                                 return GraphQLResponse { data: None, errors };
                             }
-                            let first = if var_first < 1 {
-                                1
-                            } else if var_first > 100 {
-                                100
-                            } else {
-                                var_first
-                            };
+                            let first = var_first.clamp(1, 100);
                             if var_first > 100 {
                                 errors.push(GraphQLError {
                                     message: "first clamped to 100".into(),
@@ -773,7 +787,7 @@ pub fn execute_on_records(
                                 Vec::new();
                             let now = chrono::Utc::now().timestamp();
                             for (id_str, payload) in records.iter() {
-                                if payload.memory_type == "" {
+                                if payload.memory_type.is_empty() {
                                     continue;
                                 }
                                 if is_structural(&payload.memory_type)
@@ -940,17 +954,17 @@ pub fn execute_on_records(
                                 nested_edges_args(f, root_name, var_map);
                             let memory_edges_fixed: Vec<Value> = page.iter().map(|(id_str, payload)| {
                                 let sort_key = if root_name == "memories" { "valid_from" } else { "score" };
-                                if let Some(node) = build_memory_node(
-                                    id_str,
+                                if let Some(node) = build_memory_node(BuildMemoryNodeParams {
+                                    id: id_str,
                                     namespace,
                                     payload,
                                     edges_by_source,
                                     principal,
-                                    nested_first,
-                                    nested_after.as_deref(),
-                                    var_include_archived,
-                                    var_include_retired,
-                                ) {
+                                    variable_first: nested_first,
+                                    variable_after: nested_after.as_deref(),
+                                    include_archived: var_include_archived,
+                                    include_retired: var_include_retired,
+                                }) {
                                     json!({ "cursor": encode_cursor(sort_key, id_str), "node": node })
                                 } else {
                                     json!({ "cursor": encode_cursor(sort_key, id_str), "node": null })
