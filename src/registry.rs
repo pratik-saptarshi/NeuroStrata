@@ -820,7 +820,15 @@ pub async fn cache_project_root(
         );
     }
     if let Err(e) = store.upsert(namespace, &registry_id, vector, payload).await {
-        tracing::warn!("registry upsert failed for '{namespace}:{registry_id}': {e}");
+        // `namespace` is caller-supplied and the store error text is
+        // external: escape both so CR/LF in either cannot forge additional
+        // plain-text log lines. (`registry_id` is a derived UUID.)
+        tracing::warn!(
+            "registry upsert failed for '{}:{}': {}",
+            crate::graph_read::related::sanitize_log_value(namespace),
+            registry_id,
+            crate::graph_read::related::sanitize_log_value(&e.to_string())
+        );
     }
 }
 
