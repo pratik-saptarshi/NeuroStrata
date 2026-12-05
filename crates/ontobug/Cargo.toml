@@ -14,7 +14,7 @@ oxigraph = { version = "0.5.11", default-features = false }
 oxrdf = "0.3.4"
 oxrdfio = "0.2.6"
 oxsdatatypes = "0.2.3"
-sha2 = "0.10"
+sha2 = "0.11"
 thiserror = "2"
 rudof_rdf = "0.3.21"
 rudof_iri = "0.3.21"
