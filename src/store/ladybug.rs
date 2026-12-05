@@ -10061,7 +10061,15 @@ impl LadybugStore {
                 match conn.query(&eq) {
                     Ok(erows) => {
                         for erow in erows {
-                            let erow = erow?;
+                            let erow = match erow {
+                                Ok(r) => r,
+                                Err(e) => {
+                                    tracing::warn!(
+                                        "export_wasm_snapshot edge row failed: {e}"
+                                    );
+                                    continue;
+                                }
+                            };
                             let from = format!("{}", erow[0]);
                             let to = format!("{}", erow[1]);
                             let src_str = format!("{}", erow[2]);
@@ -45759,5 +45767,33 @@ mod row_error_disposition_tests {
         let store = LadybugStore::for_testing(&path, 4).expect("open store");
         let outcome = run_search(&store).await;
         assert_expansion_candidate(&outcome);
+    }
+
+    // M-2b / U-3: a failing edge row must not abort the whole export.
+    // (Ported verbatim from the Phase 1 artefact; no fixture change — the
+    // docs use canonical STRING `location`, so the strict docs loop never
+    // sees a failing row; the failing value is on `RELATES_TO.source DATE`.)
+    #[tokio::test]
+    async fn pr184_m2b_export_wasm_snapshot_edge_row_error_does_not_abort() {
+        let (_dir, path) = tmp_db("m2b");
+        raw_db(&path, &[
+            "CREATE NODE TABLE Memory (id STRING, namespace STRING, content STRING, user_id STRING, memory_type STRING, agent_name STRING, location STRING, location_lines STRING, metadata STRING, embedding FLOAT[4], PRIMARY KEY (id))".to_string(),
+            "CREATE REL TABLE RELATES_TO (FROM Memory TO Memory, source DATE, valid_from INT64, valid_to INT64, generation INT64, extractor STRING, confidence DOUBLE, evidence_id STRING, origin STRING)".to_string(),
+            "CREATE (m:Memory {id: 'doc-1', namespace: 'probe', content: 'doc one', user_id: 'u', memory_type: 'fact', agent_name: 'a', location: 'l', location_lines: '', metadata: '{}', embedding: [1.0,0.0,0.0,0.0]})".to_string(),
+            "CREATE (m:Memory {id: 'doc-2', namespace: 'probe', content: 'doc two', user_id: 'u', memory_type: 'fact', agent_name: 'a', location: 'l', location_lines: '', metadata: '{}', embedding: [0.0,1.0,0.0,0.0]})".to_string(),
+            format!("MATCH (a:Memory {{id: 'doc-1'}}), (b:Memory {{id: 'doc-2'}}) CREATE (a)-[:RELATES_TO {{source: {}, valid_from: 0, valid_to: 0, generation: 0, extractor: 'test', confidence: 1.0, evidence_id: 'e1', origin: 'local'}}]->(b)", GOOD_DATE),
+            format!("MATCH (a:Memory {{id: 'doc-2'}}), (b:Memory {{id: 'doc-1'}}) CREATE (a)-[:RELATES_TO {{source: {}, valid_from: 0, valid_to: 0, generation: 0, extractor: 'test', confidence: 1.0, evidence_id: 'e2', origin: 'local'}}]->(b)", BAD_DATE),
+        ]);
+        let store = LadybugStore::for_testing(&path, 4).expect("open store");
+        let (docs, edges) = store
+            .export_wasm_snapshot("probe", true)
+            .await
+            .expect("export must complete despite one failing edge row");
+        assert_eq!(docs.len(), 2, "docs must be retained");
+        assert_eq!(
+            edges.len(),
+            1,
+            "the good edge must be retained, the failing one skipped with a warning"
+        );
     }
 }
