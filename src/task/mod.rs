@@ -10484,7 +10484,7 @@ mod tests {
             "MyProj",
             "clean-meta-row",
             json!({ "reviewer": "sam", "summary": "an ordinary progress note" }),
-                    "admin",
+            "admin",
         )
         .await
         .expect("clean metadata writes");

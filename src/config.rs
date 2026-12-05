@@ -67,7 +67,6 @@ fn default_cb_backoff_max() -> u64 {
     3600
 }
 
-
 impl Default for DeduplicationConfig {
     fn default() -> Self {
         Self {
@@ -85,10 +84,6 @@ impl Default for DeduplicationConfig {
         }
     }
 }
-
-
-
-
 
 /// Memory ceilings for the embedded graph store.
 ///
@@ -161,10 +156,7 @@ pub struct Config {
     pub extra: HashMap<String, serde_json::Value>,
 }
 
-impl Config {
-
-
-}
+impl Config {}
 
 fn default_metrics_ring_capacity() -> usize {
     1024
@@ -384,9 +376,6 @@ mod tests {
         let config: Config = serde_json::from_str(r#"{"db_path":"db"}"#).unwrap();
         assert!(config.project_contexts.is_empty());
     }
-
-
-
 
     /// Task 2 (J6): the caller-path allowlist defaults to empty — a config
     /// that never names `allowed_external_dirs` permits nothing outside the

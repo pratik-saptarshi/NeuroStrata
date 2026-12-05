@@ -1512,8 +1512,8 @@ impl OpenProvenance {
             Self::UnverifiedWalReplay => Some("unverified_wal_replay"),
             Self::DiscardedUnreadableWal => Some("discarded_unreadable_wal"),
         }
-    }}
-
+    }
+}
 
 /// One pass of the row-identity audit init() runs (Task 7): the store's
 /// Memory rows classified by their (namespace, id) identity. A row whose
@@ -1880,8 +1880,8 @@ impl Dirty {
 
     fn take(&self) -> bool {
         self.0.swap(false, std::sync::atomic::Ordering::AcqRel)
-    }}
-
+    }
+}
 
 /// Normal open: checksums on, and replay failures throw. The throw is the whole
 /// point -- with it off the engine swallows a failed verification, opens anyway
@@ -2074,9 +2074,7 @@ impl CheckpointLatch {
     fn record_skip(&self) {
         crate::storage::snapshot::record_checkpoint_skip(self.store_path());
     }
-
 }
-
 
 /// After a checkpoint runs out of buffer pool, stop checkpointing for the rest
 /// of this process (see [`CheckpointLatch`] for why).
@@ -2389,9 +2387,7 @@ mod buffer_pool_tests {
         eprintln!("close changed ladybug.db by {on_close} bytes");
         assert_eq!(on_close, 0, "closing the store retried the checkpoint");
     }
-
 }
-
 
 #[cfg(test)]
 mod checkpoint_latch_tests {
@@ -2685,9 +2681,7 @@ mod checkpoint_latch_tests {
             "the next open must not treat this close as unclean: {preserved:?}"
         );
     }
-
 }
-
 
 /// Reads at most the first 25 bytes of a WAL and hands them to the header rule.
 fn read_wal_header_probe(path: &std::path::Path) -> crate::store::wal_header::HeaderProbe {
@@ -3032,8 +3026,8 @@ impl WalSide {
             WalSide::Active => ".wal.unclean.",
             WalSide::Frozen => ".wal.checkpoint.unclean.",
         }
-    }}
-
+    }
+}
 
 /// Both preserved copies of a WAL pair (`#207` B8). A refusing arm restores
 /// only the sides it needs from here; both are recorded so the operator message
@@ -3050,8 +3044,8 @@ impl PreservedPair {
             WalSide::Active => self.active.as_ref(),
             WalSide::Frozen => self.frozen.as_ref(),
         }
-    }}
-
+    }
+}
 
 /// Copies one WAL side aside with the hardened primitive (`create_new`, `0600`,
 /// `O_NOFOLLOW`).
@@ -4498,7 +4492,8 @@ impl Drop for LadybugStore {
                 }
             }
         }
-    }}
+    }
+}
 
 /// The configured model's embedding-space descriptor, synthesized from
 /// the config directory and the store's width alone: the factored form
@@ -4643,7 +4638,6 @@ impl FirstWriteFlip {
         }
     }
 }
-
 
 /// A clonable handle to everything the LockedUnknown provenance
 /// stamp touches, built from `&LadybugStore` at stamp-step entry so
@@ -4804,7 +4798,6 @@ impl LockedUnknownStamp {
         }
     }
 }
-
 
 /// The Phase B migration handle for a data-bearing LockedUnknown
 /// store (#77): a snapshot of the migration's inputs taken at entry
@@ -5316,7 +5309,6 @@ impl LadybugStore {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-
     /// Atomic publication cannot return a timeout while the transaction may
     /// still commit in the background. Log when the ordinary write deadline
     /// expires, then wait for a definitive commit or rollback result. The
@@ -5431,7 +5423,6 @@ impl LadybugStore {
         .map_err(|e| anyhow::anyhow!("the database thread did not finish: {}", e))
     }
 
-
     /// `with_conn` for a caller that already holds `write_lock` (stage-lease
     /// recovery in `remove_orphan_stage_lease_sidecars` is the one such
     /// caller): the write turn's exclusion is already in force for this
@@ -5448,7 +5439,6 @@ impl LadybugStore {
         self.with_conn_inner(f, false).await
     }
 
-
     /// Takes the write turn for a `with_conn` caller, waiting at most
     /// `write_timeout()` — the same budget `write_with_deadline` gives its
     /// own queue. The wait is a queue wait only: no statement has been
@@ -5462,7 +5452,6 @@ impl LadybugStore {
     async fn acquire_write_turn(&self) -> Result<tokio::sync::OwnedMutexGuard<()>> {
         self.acquire_write_turn_within(write_timeout()).await
     }
-
 
     /// Maintain the sidecar at a successful `init`, keyed on the
     /// *serving* descriptor: the
@@ -5502,9 +5491,9 @@ impl LadybugStore {
                             &self.local_path,
                             &state,
                         ) {
-                            Ok(()) => {
-                                self.set_cached_store_state(CachedStoreState::Recorded(Box::new(state)))
-                            }
+                            Ok(()) => self.set_cached_store_state(CachedStoreState::Recorded(
+                                Box::new(state),
+                            )),
                             Err(e) => {
                                 tracing::warn!("store-state sidecar update failed: {e}")
                             }
@@ -5520,9 +5509,9 @@ impl LadybugStore {
                             &self.local_path,
                             &state,
                         ) {
-                            Ok(()) => {
-                                self.set_cached_store_state(CachedStoreState::Recorded(Box::new(state)))
-                            }
+                            Ok(()) => self.set_cached_store_state(CachedStoreState::Recorded(
+                                Box::new(state),
+                            )),
                             Err(e) => {
                                 tracing::warn!("store-state sidecar write failed: {e}")
                             }
@@ -6040,9 +6029,7 @@ impl LadybugStore {
         // points carry them.
         self.with_conn_inner(f, true).await
     }
-
 }
-
 
 /// One shape warning produced during vocabulary validation of a write.
 #[derive(Debug, Clone)]
@@ -7285,7 +7272,6 @@ const MAX_NORMATIVE_DISTANCE: f32 = 1.0 - NORMATIVE_RELEVANCE_FLOOR;
 fn normative_slot_limit(limit: usize) -> usize {
     usize::min(3, limit.div_ceil(2))
 }
-
 
 /// Two-pool slot reservation (`neurostrata-5xjo` §4.3), backed by the formally
 /// verified `crate::formal_kernel::allocate_hybrid_slots` allocator:
@@ -10001,8 +9987,8 @@ impl LadybugStore {
             Ok((docs, edges))
         })
         .await
-    }}
-
+    }
+}
 
 /// The Memory schema DDL at `dimensions`: the node-table string
 /// and the five rel-table strings `init`'s schema closure runs.
@@ -10445,7 +10431,6 @@ enum WalRole {
     None,
 }
 
-
 impl LadybugStore {
     /// The snapshot retention budget `export_database` prunes with. The
     /// operator override `NEUROSTRATA_SNAPSHOT_RETENTION_COUNT` wins over
@@ -10862,11 +10847,9 @@ impl VectorStore for LadybugStore {
         let locked_unknown_attested_empty =
             std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let locked_unknown_attested_flag = locked_unknown_attested_empty.clone();
-        let pk_ready_flag =
-            std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let pk_ready_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let pk_ready_flag_in_closure = pk_ready_flag.clone();
-        let audit_flag =
-            std::sync::Arc::new(std::sync::Mutex::new(RowIdentityAudit::default()));
+        let audit_flag = std::sync::Arc::new(std::sync::Mutex::new(RowIdentityAudit::default()));
         let audit_flag_in_closure = audit_flag.clone();
         #[cfg(test)]
         let db_path = self.local_path.clone();
@@ -11188,10 +11171,9 @@ impl VectorStore for LadybugStore {
             *self
                 .identity_audit
                 .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner()) =
-                *audit_flag
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = *audit_flag
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
         }
         outcome
     }
@@ -12842,18 +12824,14 @@ impl VectorStore for LadybugStore {
         // copies below.
         let mig_source = source.clone();
         let mig_aliases = self.path_aliases.clone();
-        let (returned, mig) = Self::write_owning_turn(
-            self.db.clone(),
-            latch.clone(),
-            turn,
-            move |conn| {
+        let (returned, mig) =
+            Self::write_owning_turn(self.db.clone(), latch.clone(), turn, move |conn| {
                 let writer = acquire_database_writer_lock(&mig_source)?;
                 migrate_legacy_stages_at_snapshot_cut(conn, &mig_source, &mig_aliases)?;
                 let stages = read_stage_provenance(conn)?;
                 Ok((writer, stages))
-            },
-        )
-        .await?;
+            })
+            .await?;
         turn = returned;
         let (snapshot_writer, stage_provenance) = mig?;
         let stage_namespaces: Vec<String> = stage_provenance
@@ -14593,16 +14571,13 @@ impl VectorStore for LadybugStore {
         })
         .await
     }
-
-
 }
-
 
 impl crate::traits::AsAny for LadybugStore {
     fn as_any(&self) -> &dyn std::any::Any {
         self
-    }}
-
+    }
+}
 
 /// A zero vector of `dimensions` floats, decimal-formatted for the engine's
 /// `ARRAY_DISTANCE` binder (R16) -- the shape structural nodes store.
@@ -15677,7 +15652,8 @@ impl LadybugStore {
                             memory_types: &[],
                             limit: 50,
                             cursor: None,
-                            cross_namespace: &crate::graph_read::traversal::CrossNamespacePolicy::default(),
+                            cross_namespace:
+                                &crate::graph_read::traversal::CrossNamespacePolicy::default(),
                         })
                         .await
                     {
@@ -16127,8 +16103,8 @@ impl GraphRead for LadybugStore {
             generation,
             cursor,
         ))
-    }}
-
+    }
+}
 
 impl LadybugStore {
     /// Resolve a caller-supplied file-path seed (expanded into every spelling
@@ -17279,9 +17255,7 @@ impl LadybugStore {
             "related_memories_truncated": related_truncated,
         }))
     }
-
 }
-
 
 /// IntakeStore implementation for LadybugStore (PQTH durable intake ledger).
 #[async_trait::async_trait]
@@ -17787,10 +17761,7 @@ impl crate::traits::IntakeStore for LadybugStore {
         .await
         .map_err(|e| format!("Failed to resolve candidate: {}", e))
     }
-
-
 }
-
 
 /// Diagnostic counters for work handed to the engine.
 ///
@@ -23989,8 +23960,8 @@ eurostrata\src\daemon.rs",
                 json!("retry"),
                 "the attempt is stored exactly as it was given"
             );
-        }}
-
+        }
+    }
 
     // --- Integration tests: search with evidence ---
 
@@ -35699,7 +35670,6 @@ eurostrata\src\daemon.rs",
         std::fs::remove_dir(path).unwrap();
     }
 
-
     #[tokio::test]
     async fn cancelled_init_keeps_schema_exclusion_until_engine_work_finishes() {
         let root = std::env::temp_dir().join(format!("init-cancel-{}", uuid::Uuid::new_v4()));
@@ -37914,7 +37884,6 @@ eurostrata\src\daemon.rs",
             .expect("the store works with a quarantined row present");
     }
 
-
     #[tokio::test]
     async fn adversarial_content_round_trips_byte_identical() {
         let store = t7_store().await;
@@ -40109,10 +40078,8 @@ eurostrata\src\daemon.rs",
             "precondition: no GOVERNS edge before the retained row exists"
         );
         // 2. The retained row the declaration names exactly.
-        let retained_id =
-            crate::parser::ingest::generation_scoped_id("probe", 1, "src/lib.rs");
-        let mut retained =
-            retired_test_payload("file", "owner", json!({ "marker": ["retained"] }));
+        let retained_id = crate::parser::ingest::generation_scoped_id("probe", 1, "src/lib.rs");
+        let mut retained = retired_test_payload("file", "owner", json!({ "marker": ["retained"] }));
         retained.location = "src/lib.rs".to_string();
         store
             .upsert("probe", &retained_id, vec![0.0; 4], retained)
@@ -40168,7 +40135,6 @@ eurostrata\src\daemon.rs",
         );
     }
 }
-
 
 /// `#207` integration tests: one zero-record accounting across every recovery
 /// arm. They live in their own module, not in [`tests`], because the
@@ -41653,9 +41619,7 @@ mod wal_zero_record {
         let _ = std::fs::remove_dir_all(&root);
         restore_model_env(previous_model);
     }
-
 }
-
 
 /// `#228` C1: the frozen-WAL semantic early failure must be *detected*.
 ///
@@ -42034,9 +41998,7 @@ mod wal_semantic_loss {
 
         let _ = std::fs::remove_dir_all(&root);
     }
-
 }
-
 
 /// `#207` B8/P4: mandatory pair preservation for a refusing arm. Sibling of
 /// `mod tests` for the same eval-filter reason as `wal_zero_record`.
@@ -42515,16 +42477,11 @@ mod wal_preservation {
             "an occupied destination must fail rather than overwrite"
         );
         let _ = std::fs::remove_dir_all(&root);
-    }}
-
+    }
+}
 
 impl LadybugStore {
-
-
-    pub async fn list_edges(
-        &self,
-        namespace: &str,
-    ) -> Result<EdgeList> {
+    pub async fn list_edges(&self, namespace: &str) -> Result<EdgeList> {
         let namespace_owned = namespace.to_string();
         self.with_conn(move |conn: &Connection| -> Result<EdgeList> {
             let safe_ns = escape_ladybug_string(&namespace_owned);
@@ -43456,9 +43413,7 @@ impl LadybugStore {
         }
         tx_outcome
     }
-
 }
-
 
 /// Task-7 validation for one action-batch row (B2): exactly the checks
 /// `upsert` performs at the store boundary, with the same message texts,
@@ -43611,8 +43566,8 @@ impl Drop for IngestStageLease {
             // publication. The next ingest can then safely recover its rows.
             drop(file);
         }
-    }}
-
+    }
+}
 
 pub(crate) fn ingest_stage_lease_path(db_path: &Path, namespace: &str) -> Result<PathBuf> {
     let generation = namespace
@@ -44368,9 +44323,6 @@ pub(crate) fn width_marker_path(db_path: &Path) -> PathBuf {
     PathBuf::from(marker)
 }
 
-
-
-
 /// Marks a write attempt dirty before its cross-process writer lock is
 /// released. Checkpoint acquires the same lock before taking this flag, so a
 /// canceled caller cannot hide a mutation from the checkpoint loop.
@@ -44379,8 +44331,8 @@ struct MarkDirtyOnDrop(Dirty);
 impl Drop for MarkDirtyOnDrop {
     fn drop(&mut self) {
         self.0.mark();
-    }}
-
+    }
+}
 
 impl LadybugStore {
     #[cfg(test)]
@@ -44783,8 +44735,8 @@ impl LadybugStore {
                 .collect())
         })
         .await
-    }}
-
+    }
+}
 
 /// The payload-derived half of one F6 `edge_sources` provenance entry: the
 /// declaring record's file, content hash and line span, and the evidence id
@@ -45130,8 +45082,8 @@ impl std::fmt::Display for StoreBusy {
             "the store is busy: the write turn was still held after waiting {}s (a publication or write is in flight); retry",
             self.waited.as_secs()
         )
-    }}
-
+    }
+}
 
 impl std::error::Error for StoreBusy {}
 
@@ -45141,11 +45093,9 @@ pub fn is_store_busy(err: &anyhow::Error) -> bool {
     err.downcast_ref::<StoreBusy>().is_some()
 }
 
-
 #[cfg(test)]
 fn action_batch_fail_map() -> &'static std::sync::Mutex<std::collections::HashMap<PathBuf, usize>> {
     static MAP: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<PathBuf, usize>>> =
         std::sync::OnceLock::new();
     MAP.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
 }
-

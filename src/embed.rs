@@ -8,8 +8,8 @@ use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
-use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 #[derive(Serialize, Deserialize, Clone)]
@@ -733,7 +733,6 @@ impl Embedder for FastEmbedder {
     fn embedder_id(&self) -> &str {
         &self.model_name
     }
-
 
     fn embedding_descriptor(&self) -> crate::traits::EmbeddingDescriptor {
         crate::traits::EmbeddingDescriptor {
@@ -1840,7 +1839,7 @@ mod tests {
             base_url: None,
             api_key_env: None,
             api_model: None,
-        generated_by: None,
+            generated_by: None,
             model_sha256: None,
         };
         let err = pinned_sha_for(&entry).unwrap_err();
@@ -2748,4 +2747,3 @@ mod tests {
         }
     }
 }
-

@@ -5102,9 +5102,7 @@ async fn handle_add_memory(
         if let Some(o) = metadata.as_object_mut() {
             o.insert(
                 "source".to_string(),
-                serde_json::Value::String(
-                    resolved_source.unwrap_or_else(|| "agent".to_string()),
-                ),
+                serde_json::Value::String(resolved_source.unwrap_or_else(|| "agent".to_string())),
             );
         }
     }
@@ -12443,7 +12441,7 @@ async fn build_guard_validator(
     if let Err(e) = crate::domain::validate_namespace(namespace) {
         return Err(e);
     }
-let validator = GuardValidator::new(store, embedder, namespace).await;
+    let validator = GuardValidator::new(store, embedder, namespace).await;
     Ok((validator, namespace.to_string()))
 }
 
@@ -18508,11 +18506,13 @@ mod tests {
                 epoch: 1,
             })
             .unwrap();
-        let report =
-            crate::synaptic_mesh::worker::drain_once(&outbox, &mesh, "node-author")
-                .await
-                .unwrap();
-        assert_eq!(report.applied, 1, "the shareable rule is published: {report:?}");
+        let report = crate::synaptic_mesh::worker::drain_once(&outbox, &mesh, "node-author")
+            .await
+            .unwrap();
+        assert_eq!(
+            report.applied, 1,
+            "the shareable rule is published: {report:?}"
+        );
         let text = std::fs::read_to_string(
             mesh.root()
                 .join("probe")
@@ -23544,8 +23544,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-
-
     #[tokio::test]
     async fn site_refuses_illegal_namespace_guard() {
         let (store, _) = store_with_one_rule("probe").await;
@@ -23561,8 +23559,6 @@ mod tests {
             Err(e) => assert!(e.contains("ERROR [NAMESPACE]"), "{}", e),
         }
     }
-
-
 
     #[tokio::test]
     async fn site_refuses_illegal_namespace_get_memory() {

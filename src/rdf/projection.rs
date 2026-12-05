@@ -2132,7 +2132,9 @@ mod tests {
         ));
         let _ = std::fs::remove_dir_all(&base);
         std::fs::create_dir_all(&base).unwrap();
-        let mesh = MeshStorage::init(&base, "node-a", "team", &["ns".to_string()], None).await.unwrap();
+        let mesh = MeshStorage::init(&base, "node-a", "team", &["ns".to_string()], None)
+            .await
+            .unwrap();
         let outbox = Outbox::open(&outbox_dir_for(mesh.root())).unwrap();
 
         let action_id = Uuid::now_v7();
