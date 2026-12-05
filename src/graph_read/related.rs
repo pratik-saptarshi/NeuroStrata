@@ -655,6 +655,24 @@ mod tests {
     }
 
     #[test]
+    fn sanitize_log_value_escapes_format_characters() {
+        // Category Cf (format) characters are not `char::is_control`, but
+        // bidi overrides and zero-width marks reorder or hide log text in
+        // Unicode-aware viewers, so they are escaped like controls.
+        assert_eq!(sanitize_log_value("a\u{202e}b"), "a\\u{202e}b");
+        assert_eq!(sanitize_log_value("a\u{202a}b"), "a\\u{202a}b");
+        assert_eq!(sanitize_log_value("a\u{200e}b"), "a\\u{200e}b");
+        assert_eq!(sanitize_log_value("a\u{200f}b"), "a\\u{200f}b");
+        assert_eq!(sanitize_log_value("a\u{200b}b"), "a\\u{200b}b");
+        assert_eq!(sanitize_log_value("a\u{2060}b"), "a\\u{2060}b");
+        assert_eq!(sanitize_log_value("a\u{feff}b"), "a\\u{feff}b");
+        assert_eq!(sanitize_log_value("a\u{ad}b"), "a\\u{ad}b");
+        assert_eq!(sanitize_log_value("a\u{61c}b"), "a\\u{61c}b");
+        assert_eq!(sanitize_log_value("a\u{180e}b"), "a\\u{180e}b");
+        assert!(!sanitize_log_value("x\u{202e}y").contains('\u{202e}'));
+    }
+
+    #[test]
     fn clamps_bound_hops_and_limit() {
         assert_eq!(clamp_max_hops(0), 1);
         assert_eq!(clamp_max_hops(9), 2);
