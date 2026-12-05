@@ -1223,8 +1223,20 @@ impl Embedder for RemoteEmbedder {
 pub(crate) const DEFAULT_REMOTE_API_MODEL: &str = "text-embedding-3-small";
 
 pub fn build_embedder() -> Result<Arc<dyn Embedder>> {
-    let target_model = configured_model()?;
+    build_embedder_from(configured_model()?, || {
+        Ok(Arc::new(FastEmbedder::new()?) as Arc<dyn Embedder>)
+    })
+}
 
+/// [`build_embedder`] with the configured model and the local constructor
+/// injected. The seam exists so the factory's branch logic can be tested
+/// without constructing a real local embedder: `FastEmbedder::new` loads
+/// model weights, which made the fallback test depend on the network and
+/// the local cache and flake across environments.
+fn build_embedder_from(
+    target_model: AcceptableEmbedder,
+    make_local: impl FnOnce() -> Result<Arc<dyn Embedder>>,
+) -> Result<Arc<dyn Embedder>> {
     let emb: Arc<dyn Embedder> = if let (Some(base_url), Some(api_key_env)) =
         (&target_model.base_url, &target_model.api_key_env)
     {
@@ -1246,7 +1258,7 @@ pub fn build_embedder() -> Result<Arc<dyn Embedder>> {
             target_model.dimensions,
         )?) as Arc<dyn Embedder>
     } else {
-        Arc::new(FastEmbedder::new()?) as Arc<dyn Embedder>
+        make_local()?
     };
 
     // Embedding-space identity must resolve at startup: descriptors get
@@ -1573,12 +1585,65 @@ mod tests {
         assert!(!d.compatible(&crate::traits::EmbeddingDescriptor::unknown()));
     }
 
+    /// Stand-in local embedder for the factory test: reports a real
+    /// (non-unknown) descriptor so the factory's startup guard passes,
+    /// without loading model weights.
+    struct LocalStandIn;
+
+    #[async_trait::async_trait]
+    impl Embedder for LocalStandIn {
+        async fn embed(&self, _text: &str) -> Result<Vec<f32>> {
+            Ok(vec![0.0; 4])
+        }
+
+        fn dimensions(&self) -> usize {
+            4
+        }
+
+        fn embedder_id(&self) -> &str {
+            "local-stand-in"
+        }
+
+        fn embedding_descriptor(&self) -> crate::traits::EmbeddingDescriptor {
+            crate::traits::EmbeddingDescriptor {
+                provider: "fastembed".into(),
+                model: "local-stand-in".into(),
+                revision: "test".into(),
+                dims: 4,
+                normalization: "l2".into(),
+                preprocessing: "none".into(),
+                distance_metric: "cosine".into(),
+            }
+        }
+    }
+
     #[test]
     fn build_embedder_falls_back_to_local() {
-        // When no remote config, should use local
-        // This tests the factory logic
-        let embedder = build_embedder();
-        assert!(embedder.is_ok());
+        // When no remote config, should use local. The configured model
+        // and the local constructor are injected, so the test exercises
+        // the factory's branch logic hermetically: no config files, no
+        // model load, no network or cache state.
+        let entry = AcceptableEmbedder {
+            model_name: "local-stand-in".to_string(),
+            dimensions: 4,
+            base_url: None,
+            api_key_env: None,
+            api_model: None,
+            generated_by: None,
+            model_sha256: None,
+        };
+        let constructed = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&constructed);
+        let embedder = build_embedder_from(entry, move || {
+            flag.store(true, Ordering::SeqCst);
+            Ok(Arc::new(LocalStandIn) as Arc<dyn Embedder>)
+        })
+        .expect("the local fallback should construct");
+        assert!(
+            constructed.load(Ordering::SeqCst),
+            "the local constructor must run when no remote config is set"
+        );
+        assert_eq!(embedder.embedder_id(), "local-stand-in");
     }
 
     /// A fresh temp cache root for the verifier fixtures.
