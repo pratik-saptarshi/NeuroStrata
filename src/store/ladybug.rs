@@ -299,7 +299,13 @@ async fn search_inner(params: SearchInnerParams<'_>) -> Result<DomainSearchOutco
                     match conn.query(&exact_q) {
                         Ok(rows) => {
                             for row in rows {
-                                let row = row?;
+                                let row = match row {
+                                    Ok(r) => r,
+                                    Err(e) => {
+                                        tracing::warn!("row failed: {e}");
+                                        continue;
+                                    }
+                                };
                                 let id: String = format!("{}", row[0]);
                                 let content: String = format!("{}", row[1]);
                                 let user_id: String = format!("{}", row[2]);
@@ -795,7 +801,13 @@ async fn search_inner(params: SearchInnerParams<'_>) -> Result<DomainSearchOutco
                     match conn.query(q) {
                         Ok(rows) => {
                         for row in rows {
-                            let row = row?;
+                            let row = match row {
+                                Ok(r) => r,
+                                Err(e) => {
+                                    tracing::warn!("row failed: {e}");
+                                    continue;
+                                }
+                            };
                             let result_id: String = format!("{}", row[0]);
                             let content: String = format!("{}", row[1]);
                             let user_id: String = format!("{}", row[2]);
@@ -878,7 +890,13 @@ async fn search_inner(params: SearchInnerParams<'_>) -> Result<DomainSearchOutco
                     match conn.query(q) {
                         Ok(rows) => {
                         for row in rows {
-                            let row = row?;
+                            let row = match row {
+                                Ok(r) => r,
+                                Err(e) => {
+                                    tracing::warn!("row failed: {e}");
+                                    continue;
+                                }
+                            };
                             let result_id: String = format!("{}", row[0]);
                             // memory_type is at row[3] (r.memory_type) - use column directly for task filter
                             let memory_type: String = format!("{}", row[3]);
@@ -970,7 +988,13 @@ async fn search_inner(params: SearchInnerParams<'_>) -> Result<DomainSearchOutco
                     match conn.query(q) {
                         Ok(rows) => {
                         for row in rows {
-                            let row = row?;
+                            let row = match row {
+                                Ok(r) => r,
+                                Err(e) => {
+                                    tracing::warn!("row failed: {e}");
+                                    continue;
+                                }
+                            };
                             let result_id: String = format!("{}", row[0]);
                             let memory_type: String = format!("{}", row[3]);
                             let metadata_str: String = format!("{}", row[7]);
@@ -1064,7 +1088,13 @@ async fn search_inner(params: SearchInnerParams<'_>) -> Result<DomainSearchOutco
                 match conn.query(&episode_sibling_q) {
                     Ok(rows) => {
                     for row in rows {
-                        let row = row?;
+                        let row = match row {
+                            Ok(r) => r,
+                            Err(e) => {
+                                tracing::warn!("row failed: {e}");
+                                continue;
+                            }
+                        };
                         let result_id: String = format!("{}", row[0]);
                         let content: String = format!("{}", row[1]);
                         let user_id: String = format!("{}", row[2]);
@@ -45454,5 +45484,280 @@ mod row_error_disposition_tests {
             "registry metadata read before the failing row must survive the refresh"
         );
         assert!(idx.expand_domain("auth").contains(&"tls".to_string()));
+    }
+
+    // ---- M-2a / U-2 fixtures -------------------------------------------
+    // Bad rows and their good sibling candidates are typed `file`
+    // (structural): Step 1's base vector search excludes structural types
+    // at the engine level, so its strict `row?` can never fire on them,
+    // while the targeted Step 0 / Step 2 loops have no type filter and do
+    // return them. Bad candidate id "aaa-bad" sorts before good candidate
+    // id "zzz-good" under each loop's ORDER BY, so the failing row is
+    // materialized first and the good candidate's presence proves the
+    // loop continued past the error.
+
+    fn rel_ddls() -> Vec<String> {
+        [
+            "RELATES_TO",
+            "CONTAINS",
+            "GOVERNS",
+            "DEPENDS_ON",
+            "EXTRACTED_FROM",
+        ]
+        .iter()
+        .map(|t| {
+            format!(
+                "CREATE REL TABLE {t} (FROM Memory TO Memory, source STRING, valid_from INT64, valid_to INT64, generation INT64, extractor STRING, confidence DOUBLE, evidence_id STRING, origin STRING)"
+            )
+        })
+        .collect()
+    }
+
+    fn edge(from: &str, rel: &str, to: &str) -> String {
+        format!(
+            "MATCH (a:Memory {{id: '{}'}}), (b:Memory {{id: '{}'}}) CREATE (a)-[:{} {{source: 'test', valid_from: 0, valid_to: 0, generation: 0, extractor: 'test', confidence: 1.0, evidence_id: 'e', origin: 'local'}}]->(b)",
+            from, to, rel
+        )
+    }
+
+    fn search_fixture(
+        tag: &str,
+        extra_rows: Vec<String>,
+        edges: Vec<String>,
+    ) -> (PathBuf, PathBuf) {
+        let (dir, path) = tmp_db(tag);
+        let mut stmts = vec![mem_ddl_location_date()];
+        stmts.extend(rel_ddls());
+        stmts.push(mem_row(
+            "primary-1",
+            "primary-content",
+            "fact",
+            GOOD_DATE,
+            "{}",
+            "[1.0,0.0,0.0,0.0]",
+        ));
+        stmts.extend(extra_rows);
+        stmts.extend(edges);
+        raw_db(&path, &stmts);
+        (dir, path)
+    }
+
+    async fn run_search(store: &LadybugStore) -> DomainSearchOutcome {
+        search_inner(SearchInnerParams {
+            store,
+            namespace: "probe",
+            vector: vec![1.0, 0.0, 0.0, 0.0],
+            limit: 10,
+            include_tasks: false,
+            include_archived: false,
+            include_code_ast: true,
+            domain_keys: HashSet::new(),
+            query_text: Some("primary-content".to_string()),
+            exact: true,
+            search_mode: crate::traits::SearchMode::Default,
+        })
+        .await
+        .expect("search must complete despite one failing row")
+    }
+
+    fn assert_expansion_candidate(outcome: &DomainSearchOutcome) {
+        let ids: Vec<&str> = outcome.results.iter().map(|r| r.id.as_str()).collect();
+        assert!(
+            ids.contains(&"primary-1"),
+            "the primary must be returned; got {ids:?}"
+        );
+        assert!(
+            ids.contains(&"zzz-good"),
+            "the good candidate after the failing row must be returned; got {ids:?}"
+        );
+        assert!(
+            !ids.contains(&"aaa-bad"),
+            "the failing candidate must be skipped; got {ids:?}"
+        );
+    }
+
+    fn bad_and_good_rows() -> Vec<String> {
+        vec![
+            mem_row(
+                "aaa-bad",
+                "bad-candidate-content",
+                "file",
+                BAD_DATE,
+                "{}",
+                "[0.0,1.0,0.0,0.0]",
+            ),
+            mem_row(
+                "zzz-good",
+                "good-candidate-content",
+                "file",
+                GOOD_DATE,
+                "{}",
+                "[0.0,0.0,1.0,0.0]",
+            ),
+        ]
+    }
+
+    // M-2a / U-2: a failing row in the exact-name loop must not abort the search.
+    // (Ported from the Phase 1 artefact with one fixture correction: bad-1 is
+    // typed `file`, not `fact` — Step 1's strict base search scans `fact`
+    // rows and would abort on the same row even after the Step 0 fix, so the
+    // eval could never flip; `file` is excluded from Step 1 at the engine
+    // level while Step 0's unfiltered query still materializes the row.)
+    #[tokio::test]
+    async fn pr184_m2a_search_inner_exact_name_row_error_does_not_abort() {
+        let (_dir, path) = tmp_db("m2a");
+        raw_db(
+            &path,
+            &[
+                mem_ddl_location_date(),
+                mem_row(
+                    "good-1",
+                    "needle-content",
+                    "fact",
+                    GOOD_DATE,
+                    "{}",
+                    "[1.0,0.0,0.0,0.0]",
+                ),
+                mem_row(
+                    "bad-1",
+                    "other-content",
+                    "file",
+                    BAD_DATE,
+                    "{}",
+                    "[0.0,1.0,0.0,0.0]",
+                ),
+            ],
+        );
+        let store = LadybugStore::for_testing(&path, 4).expect("open store");
+        let outcome = search_inner(SearchInnerParams {
+            store: &store,
+            namespace: "probe",
+            vector: vec![1.0, 0.0, 0.0, 0.0],
+            limit: 10,
+            include_tasks: false,
+            include_archived: false,
+            include_code_ast: true,
+            domain_keys: HashSet::new(),
+            query_text: Some("needle-content".to_string()),
+            exact: true,
+            search_mode: crate::traits::SearchMode::Default,
+        })
+        .await;
+        let outcome = outcome.expect("search must complete despite one failing row");
+        assert!(
+            outcome.results.iter().any(|r| r.id == "good-1"),
+            "the exact-name match must be returned; got {:?}",
+            outcome.results.iter().map(|r| &r.id).collect::<Vec<_>>()
+        );
+    }
+
+    // M-2a / U-2: a failing row in the one-hop neighbor loop must not abort
+    // the search, and the loop must continue to the good candidate.
+    #[tokio::test]
+    async fn pr184_m2a_search_inner_neighbor_row_error_does_not_abort() {
+        let (_dir, path) = search_fixture(
+            "m2a-neighbor",
+            bad_and_good_rows(),
+            vec![
+                edge("primary-1", "RELATES_TO", "aaa-bad"),
+                edge("primary-1", "RELATES_TO", "zzz-good"),
+            ],
+        );
+        let store = LadybugStore::for_testing(&path, 4).expect("open store");
+        let outcome = run_search(&store).await;
+        assert_expansion_candidate(&outcome);
+    }
+
+    // M-2a / U-2: a failing row in the two-hop govern loop must not abort
+    // the search, and the loop must continue to the good candidate.
+    #[tokio::test]
+    async fn pr184_m2a_search_inner_govern_row_error_does_not_abort() {
+        let mut rows = vec![mem_row(
+            "mid-fact",
+            "mid-content",
+            "fact",
+            GOOD_DATE,
+            "{}",
+            "[0.0,1.0,0.0,0.0]",
+        )];
+        rows.extend(bad_and_good_rows());
+        let (_dir, path) = search_fixture(
+            "m2a-govern",
+            rows,
+            vec![
+                edge("primary-1", "RELATES_TO", "mid-fact"),
+                edge("aaa-bad", "GOVERNS", "mid-fact"),
+                edge("zzz-good", "GOVERNS", "mid-fact"),
+            ],
+        );
+        let store = LadybugStore::for_testing(&path, 4).expect("open store");
+        let outcome = run_search(&store).await;
+        assert_expansion_candidate(&outcome);
+    }
+
+    // M-2a / U-2: a failing row in the transitive-govern (CONTAINS hops)
+    // loop must not abort the search, and the loop must continue to the
+    // good candidate.
+    #[tokio::test]
+    async fn pr184_m2a_search_inner_transitive_govern_row_error_does_not_abort() {
+        let mut rows = vec![
+            mem_row(
+                "mid1-fact",
+                "mid1-content",
+                "fact",
+                GOOD_DATE,
+                "{}",
+                "[0.0,1.0,0.0,0.0]",
+            ),
+            mem_row(
+                "mid-fact",
+                "mid-content",
+                "fact",
+                GOOD_DATE,
+                "{}",
+                "[0.0,0.0,1.0,0.0]",
+            ),
+        ];
+        rows.extend(bad_and_good_rows());
+        let (_dir, path) = search_fixture(
+            "m2a-transitive",
+            rows,
+            vec![
+                edge("primary-1", "CONTAINS", "mid1-fact"),
+                edge("mid1-fact", "CONTAINS", "mid-fact"),
+                edge("aaa-bad", "GOVERNS", "mid-fact"),
+                edge("zzz-good", "GOVERNS", "mid-fact"),
+            ],
+        );
+        let store = LadybugStore::for_testing(&path, 4).expect("open store");
+        let outcome = run_search(&store).await;
+        assert_expansion_candidate(&outcome);
+    }
+
+    // M-2a / U-2: a failing row in the episode-sibling loop must not abort
+    // the search, and the loop must continue to the good candidate.
+    #[tokio::test]
+    async fn pr184_m2a_search_inner_episode_sibling_row_error_does_not_abort() {
+        let mut rows = vec![mem_row(
+            "task-node",
+            "task-content",
+            "fact",
+            GOOD_DATE,
+            "{}",
+            "[0.0,1.0,0.0,0.0]",
+        )];
+        rows.extend(bad_and_good_rows());
+        let (_dir, path) = search_fixture(
+            "m2a-episode",
+            rows,
+            vec![
+                edge("primary-1", "EXTRACTED_FROM", "task-node"),
+                edge("aaa-bad", "EXTRACTED_FROM", "task-node"),
+                edge("zzz-good", "EXTRACTED_FROM", "task-node"),
+            ],
+        );
+        let store = LadybugStore::for_testing(&path, 4).expect("open store");
+        let outcome = run_search(&store).await;
+        assert_expansion_candidate(&outcome);
     }
 }
