@@ -375,5 +375,91 @@ EOF
 write_narrative "$TREE" 'Fixture names `docs/assets`.'
 expect_exit "missing support-dir path still fails when the array shares a line" "$TREE" 1 "unresolved path reference: docs/assets"
 
+# --- 10. the exemption list is anchored to the top-level key ------------------
+
+# The doc_gate reads the manifest with a typed JSON parser, which sees
+# only the top-level exempt_files array. The extraction here must agree:
+# an exempt_files key nested inside another value is not the manifest's
+# list, and a duplicate top-level key -- which the typed parser rejects
+# outright, honouring no exemptions at all -- must yield no exemptions
+# here either. Anything else lets the two consumers of the manifest
+# diverge, fail-open.
+
+TREE="$WORK/manifest-nested-key"
+make_tree "$TREE"
+cat >"$TREE/docs/manifest.json" <<'EOF'
+{
+  "schema_version": 1,
+  "exempt_files": [
+    "docs/restored-record.md"
+  ],
+  "surface_rules": [
+    {
+      "id": "vision",
+      "target_doc": "docs/vision/product-vision.md",
+      "exempt_files": ["docs/vision/product-vision.md"]
+    }
+  ]
+}
+EOF
+# shellcheck disable=SC2016  # literal fixture: backtick names never expand
+write_narrative "$TREE" 'Fixture names `docs/vision/product-vision.md`.'
+expect_exit "nested exempt_files key does not exempt" "$TREE" 1 "unresolved path reference: docs/vision/product-vision.md"
+
+TREE="$WORK/manifest-nested-key-control"
+make_tree "$TREE"
+cat >"$TREE/docs/manifest.json" <<'EOF'
+{
+  "schema_version": 1,
+  "exempt_files": [
+    "docs/recall.md"
+  ],
+  "surface_rules": [
+    {
+      "id": "vision",
+      "target_doc": "docs/vision/product-vision.md",
+      "exempt_files": ["docs/decoy-record.md"]
+    }
+  ]
+}
+EOF
+# shellcheck disable=SC2016  # literal fixture: backtick names never expand
+write_narrative "$TREE" 'Fixture names `docs/recall.md`.'
+expect_exit "nested key does not disturb the top-level exemption" "$TREE" 0 "advisory path reference: docs/recall.md"
+
+TREE="$WORK/manifest-duplicate-key-first"
+make_tree "$TREE"
+cat >"$TREE/docs/manifest.json" <<'EOF'
+{
+  "schema_version": 1,
+  "exempt_files": [
+    "docs/restored-record.md"
+  ],
+  "exempt_files": [
+    "docs/other-record.md"
+  ]
+}
+EOF
+# shellcheck disable=SC2016  # literal fixture: backtick names never expand
+write_narrative "$TREE" 'Fixture names `docs/restored-record.md`.'
+expect_exit "duplicate top-level key exempts nothing (first array)" "$TREE" 1 "unresolved path reference: docs/restored-record.md"
+
+TREE="$WORK/manifest-duplicate-key-second"
+make_tree "$TREE"
+cat >"$TREE/docs/manifest.json" <<'EOF'
+{
+  "schema_version": 1,
+  "exempt_files": [
+    "docs/restored-record.md"
+  ],
+  "exempt_files": [
+    "docs/other-record.md"
+  ]
+}
+EOF
+# shellcheck disable=SC2016  # literal fixture: backtick names never expand
+write_narrative "$TREE" 'Fixture names `docs/other-record.md`.'
+expect_exit "duplicate top-level key exempts nothing (second array)" "$TREE" 1 "unresolved path reference: docs/other-record.md"
+
 printf '\nrelease reference self-test: %d passed, %d failed\n' "$passed" "$failed"
 [ "$failed" -eq 0 ]
