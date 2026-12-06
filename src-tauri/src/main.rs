@@ -18,7 +18,10 @@ fn get_config_path() -> PathBuf {
     path.push(".config");
     path.push("NeuroStrata");
     if let Err(e) = fs::create_dir_all(&path) {
-        eprintln!("Failed to create NeuroStrata config directory {}: {e}", path.display());
+        eprintln!(
+            "Failed to create NeuroStrata config directory {}: {e}",
+            path.display()
+        );
     }
     path.push("selected-project");
     path
@@ -26,7 +29,9 @@ fn get_config_path() -> PathBuf {
 
 fn load_config() -> Config {
     if let Ok(content) = fs::read_to_string(get_config_path()) {
-        Config { last_project_path: Some(content.trim().to_string()) }
+        Config {
+            last_project_path: Some(content.trim().to_string()),
+        }
     } else {
         Config::default()
     }
@@ -147,7 +152,11 @@ fn ensure_daemon() -> Result<(), String> {
         .build()
         .map_err(|e| e.to_string())?;
 
-    if client.get(&format!("{}/health", daemon_base_url())).send().is_err() {
+    if client
+        .get(&format!("{}/health", daemon_base_url()))
+        .send()
+        .is_err()
+    {
         // Not running, spawn it
         println!("MCP Daemon not running. Starting it...");
 
@@ -250,11 +259,12 @@ fn open_external(url: String) -> Result<(), String> {
 #[tauri::command]
 fn ingest_ast(project_path: String) -> Result<String, String> {
     ensure_daemon()?;
-    
+
     let namespace = namespace_for(&project_path);
 
     let client = daemon_client(INGEST_TIMEOUT)?;
-    let resp = client.post(format!("{}/ingest", daemon_base_url()))
+    let resp = client
+        .post(format!("{}/ingest", daemon_base_url()))
         .json(&serde_json::json!({
             "dir": project_path,
             "namespace": namespace
@@ -265,37 +275,39 @@ fn ingest_ast(project_path: String) -> Result<String, String> {
     if resp.status().is_success() {
         Ok("AST ingested successfully".to_string())
     } else {
-        Err(resp.text().unwrap_or_else(|_| "Failed to ingest".to_string()))
+        Err(resp
+            .text()
+            .unwrap_or_else(|_| "Failed to ingest".to_string()))
     }
 }
 
 #[tauri::command]
 fn delete_memory(namespace: String, id: String) -> Result<String, String> {
     ensure_daemon()?;
-    
+
     let client = daemon_client(QUERY_TIMEOUT)?;
     // /delete is destructive-class on the daemon: it additionally
     // requires the operator token (Task 1, DR-5). The backend holds it
     // as a first-party same-UID client; the web-ui never sees it.
     // A missing token file is an explicit authorization failure, not a
     // silent unauthenticated request the daemon would have to refuse.
-    let operator = daemon_token_file("operator.token").ok_or_else(|| {
-        "operator.token is missing; cannot authorize delete_memory".to_string()
-    })?;
-    let request = client.post(format!("{}/delete", daemon_base_url()))
+    let operator = daemon_token_file("operator.token")
+        .ok_or_else(|| "operator.token is missing; cannot authorize delete_memory".to_string())?;
+    let request = client
+        .post(format!("{}/delete", daemon_base_url()))
         .json(&serde_json::json!({
             "namespace": namespace,
             "id": id
         }))
         .header("x-neurostrata-operator", operator);
-    let resp = request
-        .send()
-        .map_err(|e| e.to_string())?;
+    let resp = request.send().map_err(|e| e.to_string())?;
 
     if resp.status().is_success() {
         Ok("Deleted".to_string())
     } else {
-        Err(resp.text().unwrap_or_else(|_| "Failed to delete".to_string()))
+        Err(resp
+            .text()
+            .unwrap_or_else(|_| "Failed to delete".to_string()))
     }
 }
 
@@ -310,7 +322,8 @@ fn edit_memory(
     ensure_daemon()?;
 
     let client = daemon_client(QUERY_TIMEOUT)?;
-    let resp = client.post(format!("{}/edit", daemon_base_url()))
+    let resp = client
+        .post(format!("{}/edit", daemon_base_url()))
         .json(&serde_json::json!({
             "old_namespace": old_namespace,
             "id": id,
@@ -336,9 +349,10 @@ fn get_graph(project_path: Option<String>) -> Result<GraphData, String> {
     if let Some(path_str) = &project_path {
         namespace_filter = namespace_for(path_str);
     }
-    
+
     let client = daemon_client(QUERY_TIMEOUT)?;
-    let resp = client.get(format!("{}/graph", daemon_base_url()))
+    let resp = client
+        .get(format!("{}/graph", daemon_base_url()))
         .query(&[("namespace", namespace_filter)])
         .send()
         .map_err(|e| e.to_string())?;
@@ -347,7 +361,9 @@ fn get_graph(project_path: Option<String>) -> Result<GraphData, String> {
         let data: GraphData = resp.json().map_err(|e| e.to_string())?;
         Ok(data)
     } else {
-        Err(resp.text().unwrap_or_else(|_| "Failed to fetch graph".to_string()))
+        Err(resp
+            .text()
+            .unwrap_or_else(|_| "Failed to fetch graph".to_string()))
     }
 }
 

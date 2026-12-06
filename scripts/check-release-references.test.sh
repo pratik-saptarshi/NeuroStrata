@@ -250,5 +250,216 @@ for ref in neurostrata_diff_review "POST /diff-review" "neurostrata-mcp diff-rev
   fi
 done
 
+# --- 8. exempt document path references ---------------------------------------
+
+# A path reference to a document listed in the manifest's exempt_files is
+# advisory only: the narrative may name a restored record that is absent
+# from a fixture tree without failing the check. A missing path that is
+# NOT listed keeps failing, so the exemption cannot widen by accident.
+
+TREE="$WORK/path-exempt"
+make_tree "$TREE"
+cat >"$TREE/docs/manifest.json" <<'EOF'
+{
+  "schema_version": 1,
+  "exempt_files": [
+    "docs/restored-record.md"
+  ]
+}
+EOF
+# shellcheck disable=SC2016  # literal fixture: backtick names never expand
+write_narrative "$TREE" 'Fixture names `docs/restored-record.md`.'
+expect_exit "missing exempt document path is advisory" "$TREE" 0 "advisory path reference: docs/restored-record.md"
+
+TREE="$WORK/path-not-exempt"
+make_tree "$TREE"
+cat >"$TREE/docs/manifest.json" <<'EOF'
+{
+  "schema_version": 1,
+  "exempt_files": [
+    "docs/restored-record.md"
+  ]
+}
+EOF
+# shellcheck disable=SC2016  # literal fixture: backtick names never expand
+write_narrative "$TREE" 'Fixture names `docs/some-other-record.md`.'
+expect_exit "missing non-exempt path still fails beside an exempt list" "$TREE" 1 "unresolved path reference: docs/some-other-record.md"
+
+# A reference written with "." or ".." components names the same document
+# as the canonical path: the filesystem resolves it, so the exemption
+# comparison must too. The same non-canonical form for a document that is
+# NOT listed keeps failing -- normalization must not widen the exemption.
+
+TREE="$WORK/path-exempt-dotdot"
+make_tree "$TREE"
+mkdir -p "$TREE/docs/designs"
+cat >"$TREE/docs/manifest.json" <<'EOF'
+{
+  "schema_version": 1,
+  "exempt_files": [
+    "docs/designs/restored-record.md"
+  ]
+}
+EOF
+# shellcheck disable=SC2016  # literal fixture: backtick names never expand
+write_narrative "$TREE" 'Fixture names `docs/designs/../designs/restored-record.md`.'
+expect_exit "missing exempt document named with .. components is advisory" "$TREE" 0 "advisory path reference: docs/designs/../designs/restored-record.md"
+
+TREE="$WORK/path-exempt-dot"
+make_tree "$TREE"
+mkdir -p "$TREE/docs/designs"
+cat >"$TREE/docs/manifest.json" <<'EOF'
+{
+  "schema_version": 1,
+  "exempt_files": [
+    "docs/designs/restored-record.md"
+  ]
+}
+EOF
+# shellcheck disable=SC2016  # literal fixture: backtick names never expand
+write_narrative "$TREE" 'Fixture names `docs/./designs/restored-record.md`.'
+expect_exit "missing exempt document named with a . component is advisory" "$TREE" 0 "advisory path reference: docs/./designs/restored-record.md"
+
+TREE="$WORK/path-not-exempt-dotdot"
+make_tree "$TREE"
+mkdir -p "$TREE/docs/designs"
+cat >"$TREE/docs/manifest.json" <<'EOF'
+{
+  "schema_version": 1,
+  "exempt_files": [
+    "docs/designs/restored-record.md"
+  ]
+}
+EOF
+# shellcheck disable=SC2016  # literal fixture: backtick names never expand
+write_narrative "$TREE" 'Fixture names `docs/designs/../designs/not-listed.md`.'
+expect_exit "missing non-exempt path named with .. components still fails" "$TREE" 1 "unresolved path reference: docs/designs/../designs/not-listed.md"
+
+# --- 9. the exemption list is read structurally -------------------------------
+
+# The manifest is hand-maintained JSON: its formatting is not part of the
+# contract. The exemption extraction must yield exactly the exempt_files
+# array's elements however the document is laid out -- a minified or
+# partially compacted manifest must not exempt strings that merely appear
+# elsewhere in the document, and must not lose the listed entries either.
+
+TREE="$WORK/manifest-minified-nonexempt"
+make_tree "$TREE"
+cat >"$TREE/docs/manifest.json" <<'EOF'
+{"schema_version": 1, "exempt_files": ["docs/recall.md"], "surface_rules": [{"id": "vision", "target_doc": "docs/vision/product-vision.md"}]}
+EOF
+# shellcheck disable=SC2016  # literal fixture: backtick names never expand
+write_narrative "$TREE" 'Fixture names `docs/vision/product-vision.md`.'
+expect_exit "missing non-exempt document still fails with a minified manifest" "$TREE" 1 "unresolved path reference: docs/vision/product-vision.md"
+
+TREE="$WORK/manifest-minified-exempt"
+make_tree "$TREE"
+cat >"$TREE/docs/manifest.json" <<'EOF'
+{"schema_version": 1, "exempt_files": ["docs/recall.md"], "surface_rules": [{"id": "vision", "target_doc": "docs/vision/product-vision.md"}]}
+EOF
+# shellcheck disable=SC2016  # literal fixture: backtick names never expand
+write_narrative "$TREE" 'Fixture names `docs/recall.md`.'
+expect_exit "missing exempt document is advisory with a minified manifest" "$TREE" 0 "advisory path reference: docs/recall.md"
+
+TREE="$WORK/manifest-partial-compact"
+make_tree "$TREE"
+cat >"$TREE/docs/manifest.json" <<'EOF'
+{
+  "schema_version": 1,
+  "exempt_files": [
+    "docs/restored-record.md"
+  ], "support_dirs": ["docs/assets", "docs/releases"]
+}
+EOF
+# shellcheck disable=SC2016  # literal fixture: backtick names never expand
+write_narrative "$TREE" 'Fixture names `docs/assets`.'
+expect_exit "missing support-dir path still fails when the array shares a line" "$TREE" 1 "unresolved path reference: docs/assets"
+
+# --- 10. the exemption list is anchored to the top-level key ------------------
+
+# The doc_gate reads the manifest with a typed JSON parser, which sees
+# only the top-level exempt_files array. The extraction here must agree:
+# an exempt_files key nested inside another value is not the manifest's
+# list, and a duplicate top-level key -- which the typed parser rejects
+# outright, honouring no exemptions at all -- must yield no exemptions
+# here either. Anything else lets the two consumers of the manifest
+# diverge, fail-open.
+
+TREE="$WORK/manifest-nested-key"
+make_tree "$TREE"
+cat >"$TREE/docs/manifest.json" <<'EOF'
+{
+  "schema_version": 1,
+  "exempt_files": [
+    "docs/restored-record.md"
+  ],
+  "surface_rules": [
+    {
+      "id": "vision",
+      "target_doc": "docs/vision/product-vision.md",
+      "exempt_files": ["docs/vision/product-vision.md"]
+    }
+  ]
+}
+EOF
+# shellcheck disable=SC2016  # literal fixture: backtick names never expand
+write_narrative "$TREE" 'Fixture names `docs/vision/product-vision.md`.'
+expect_exit "nested exempt_files key does not exempt" "$TREE" 1 "unresolved path reference: docs/vision/product-vision.md"
+
+TREE="$WORK/manifest-nested-key-control"
+make_tree "$TREE"
+cat >"$TREE/docs/manifest.json" <<'EOF'
+{
+  "schema_version": 1,
+  "exempt_files": [
+    "docs/recall.md"
+  ],
+  "surface_rules": [
+    {
+      "id": "vision",
+      "target_doc": "docs/vision/product-vision.md",
+      "exempt_files": ["docs/decoy-record.md"]
+    }
+  ]
+}
+EOF
+# shellcheck disable=SC2016  # literal fixture: backtick names never expand
+write_narrative "$TREE" 'Fixture names `docs/recall.md`.'
+expect_exit "nested key does not disturb the top-level exemption" "$TREE" 0 "advisory path reference: docs/recall.md"
+
+TREE="$WORK/manifest-duplicate-key-first"
+make_tree "$TREE"
+cat >"$TREE/docs/manifest.json" <<'EOF'
+{
+  "schema_version": 1,
+  "exempt_files": [
+    "docs/restored-record.md"
+  ],
+  "exempt_files": [
+    "docs/other-record.md"
+  ]
+}
+EOF
+# shellcheck disable=SC2016  # literal fixture: backtick names never expand
+write_narrative "$TREE" 'Fixture names `docs/restored-record.md`.'
+expect_exit "duplicate top-level key exempts nothing (first array)" "$TREE" 1 "unresolved path reference: docs/restored-record.md"
+
+TREE="$WORK/manifest-duplicate-key-second"
+make_tree "$TREE"
+cat >"$TREE/docs/manifest.json" <<'EOF'
+{
+  "schema_version": 1,
+  "exempt_files": [
+    "docs/restored-record.md"
+  ],
+  "exempt_files": [
+    "docs/other-record.md"
+  ]
+}
+EOF
+# shellcheck disable=SC2016  # literal fixture: backtick names never expand
+write_narrative "$TREE" 'Fixture names `docs/other-record.md`.'
+expect_exit "duplicate top-level key exempts nothing (second array)" "$TREE" 1 "unresolved path reference: docs/other-record.md"
+
 printf '\nrelease reference self-test: %d passed, %d failed\n' "$passed" "$failed"
 [ "$failed" -eq 0 ]

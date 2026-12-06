@@ -2787,7 +2787,6 @@ mod tests {
             Ok(())
         }
 
-
         async fn publish_ingested(
             &self,
             namespace: &str,
