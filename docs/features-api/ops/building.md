@@ -184,6 +184,19 @@ never kill it -- writes that only reached the WAL are discarded if the process
 dies before a checkpoint. Any stdio proxy started by an MCP client
 holds the installed binary too, and has to stop for the same reason.
 
+### Match the ONNX Runtime the deployment loads
+
+The binary links ONNX Runtime dynamically through `ort`, so a build must be
+linked against the same ONNX Runtime version the deployment stages at
+runtime. A mismatched build is deceptive: the store opens, reads, and
+checkpoints normally, but the binary either fails to load the staged runtime
+library or loads it and cannot initialise the embedder, because the linked
+`ort` expects a different runtime API level than the library provides. When
+building for an existing deployment, resolve the staged runtime's version
+first, link against it, and treat the build as installable only after a
+search returns a vector match — store checks alone do not exercise the
+embedder.
+
 ### Choosing the embedding model at setup
 
 On a fresh install, while the store is still empty, the first interactive
