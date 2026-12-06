@@ -167,7 +167,10 @@ pub async fn handle_synaptic_mesh_command(
                 Ok(k) => k,
                 Err(e) => return format!("error: failed to load or generate node keypair: {e}"),
             };
-            let mesh_id = match store.init_mesh(&ctx.base_root, &ctx.node_id, name, &[], None).await {
+            let mesh_id = match store
+                .init_mesh(&ctx.base_root, &ctx.node_id, name, &[], None)
+                .await
+            {
                 Ok(id) if !id.trim().is_empty() => id,
                 Ok(_) => name.clone(),
                 Err(e) => return format!("error: {e}"),
@@ -910,7 +913,8 @@ mod tests {
             },
             &ctx_a,
             &mut fake,
-        ).await;
+        )
+        .await;
         assert!(
             up_out.contains("nsmesh1"),
             "mesh up must print an nsmesh1 invite token: {up_out}"
@@ -927,10 +931,12 @@ mod tests {
             &SynapticMeshCommands::JoinToken { token },
             &ctx_b,
             &mut fake,
-        ).await;
+        )
+        .await;
         assert!(join_out.contains("joined neuromesh"), "got: {join_out}");
 
-        let peers_b = handle_synaptic_mesh_command(&SynapticMeshCommands::Peers, &ctx_b, &mut fake).await;
+        let peers_b =
+            handle_synaptic_mesh_command(&SynapticMeshCommands::Peers, &ctx_b, &mut fake).await;
         assert!(
             peers_b.contains("peers_connected: 1"),
             "Node B must report 1 connected peer: {peers_b}"
@@ -1001,7 +1007,8 @@ mod tests {
             &SynapticMeshCommands::JoinToken { token: dead_token },
             &ctx_b,
             &mut fake,
-        ).await;
+        )
+        .await;
         assert!(
             dead_join.starts_with("error:"),
             "unreachable seed must fail join: {dead_join}"

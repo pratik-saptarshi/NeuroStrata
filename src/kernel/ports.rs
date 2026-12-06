@@ -749,7 +749,6 @@ impl LadybugExecutivePort {
             _ => WE::LoadContext,
         }
     }
-
 }
 
 #[async_trait]
@@ -858,6 +857,4 @@ impl OntologyPort for LadybugOntologyPort {
             _ => Ok(KernelActionReceiptState::TargetMismatch),
         }
     }
-
-
 }

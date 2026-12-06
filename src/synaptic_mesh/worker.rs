@@ -2649,7 +2649,8 @@ mod tests {
     /// variant in the `.conflicts` overlay while leaving the original mesh
     /// file untouched.
     #[tokio::test]
-    async fn independent_taxonomy_creation_at_same_derived_uuid_preserves_conflict_without_overwrite() {
+    async fn independent_taxonomy_creation_at_same_derived_uuid_preserves_conflict_without_overwrite(
+    ) {
         let (mesh, outbox) = fixture("taxonomy-conflict-249", None).await;
         let raw_id = "concept-ns--graph-rag-v1";
         let derived_uuid =
@@ -2692,8 +2693,14 @@ mod tests {
         };
         outbox.append(&entry_b).unwrap();
         let rep_b = drain_once(&outbox, &mesh, "node-b").await.unwrap();
-        assert_eq!(rep_b.applied, 0, "must not overwrite existing record: {rep_b:?}");
-        assert_eq!(rep_b.conflicted, 1, "must record export conflict: {rep_b:?}");
+        assert_eq!(
+            rep_b.applied, 0,
+            "must not overwrite existing record: {rep_b:?}"
+        );
+        assert_eq!(
+            rep_b.conflicted, 1,
+            "must record export conflict: {rep_b:?}"
+        );
         assert_eq!(rep_b.conflicted_ids, vec![derived_uuid.to_string()]);
         assert!(
             outbox.pending().unwrap().is_empty(),

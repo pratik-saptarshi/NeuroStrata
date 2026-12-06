@@ -953,7 +953,6 @@ pub trait IntakeStore: Send + Sync {
         &self,
         request: crate::task::intake::ResolveCandidateRequest,
     ) -> Result<crate::task::intake::ResolveCandidateResult, String>;
-
 }
 
 #[cfg(test)]

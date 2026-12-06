@@ -533,16 +533,16 @@ fn reexported_source_names(text: &str) -> std::collections::BTreeSet<String> {
 /// reserved in 2024) that can never name a variant or member in bare
 /// spelling; raw spellings (`r#false`) are distinct identifiers.
 const RUST_KEYWORDS: [&str; 52] = [
-    "as", "async", "await", "break", "const", "continue", "crate", "dyn", "else", "enum",
-    "extern", "false", "fn", "for", "if", "impl", "in", "let", "loop", "match", "mod", "move",
-    "mut", "pub", "ref", "return", "self", "Self", "static", "struct", "super", "trait", "true",
-    "try", "type", "unsafe", "use", "where", "while", "abstract", "become", "box", "do",
-    "final", "macro", "override", "priv", "typeof", "unsized", "virtual", "yield", "gen",
+    "as", "async", "await", "break", "const", "continue", "crate", "dyn", "else", "enum", "extern",
+    "false", "fn", "for", "if", "impl", "in", "let", "loop", "match", "mod", "move", "mut", "pub",
+    "ref", "return", "self", "Self", "static", "struct", "super", "trait", "true", "try", "type",
+    "unsafe", "use", "where", "while", "abstract", "become", "box", "do", "final", "macro",
+    "override", "priv", "typeof", "unsized", "virtual", "yield", "gen",
 ];
 
 const PRIMITIVE_TYPES: [&str; 18] = [
-    "bool", "char", "str", "i8", "i16", "i32", "i64", "i128", "isize", "u8", "u16", "u32",
-    "u64", "u128", "usize", "f32", "f64", "Self",
+    "bool", "char", "str", "i8", "i16", "i32", "i64", "i128", "isize", "u8", "u16", "u32", "u64",
+    "u128", "usize", "f32", "f64", "Self",
 ];
 
 /// Parses an ASCII identifier at the start of `text`, honouring a raw
@@ -588,7 +588,10 @@ fn normalized_line(text: &str) -> String {
 }
 
 fn strip_trailing_comma(text: &str) -> &str {
-    text.trim_end().strip_suffix(',').unwrap_or(text.trim_end()).trim_end()
+    text.trim_end()
+        .strip_suffix(',')
+        .unwrap_or(text.trim_end())
+        .trim_end()
 }
 
 /// The type-start test for a parameter / typed member type: an
@@ -782,9 +785,7 @@ fn reference_type_passes(text: &str) -> bool {
             rest = after.trim_start();
             continue;
         }
-        if rest.starts_with("mut")
-            && rest[3..].starts_with(char::is_whitespace)
-        {
+        if rest.starts_with("mut") && rest[3..].starts_with(char::is_whitespace) {
             rest = rest[3..].trim_start();
             continue;
         }
@@ -807,8 +808,17 @@ fn reference_type_passes(text: &str) -> bool {
 /// The TypeScript primitive / keyword types a typed member may use
 /// where the Rust type test expects Rust spellings.
 const TS_PRIMITIVE_TYPES: [&str; 11] = [
-    "string", "number", "boolean", "null", "undefined", "any", "unknown", "object", "bigint",
-    "symbol", "void",
+    "string",
+    "number",
+    "boolean",
+    "null",
+    "undefined",
+    "any",
+    "unknown",
+    "object",
+    "bigint",
+    "symbol",
+    "void",
 ];
 
 /// Whether `text` is a TypeScript type expression for pattern 3b:
@@ -1136,10 +1146,7 @@ fn function_body_brace_index(text: &str) -> Option<usize> {
 /// variant / bare member token), returning (name, key, signature).
 /// Indentation is the enclosing-declaration signal: top-level items
 /// sit at column 0, interior lines are indented.
-fn parse_member_declaration(
-    line: &str,
-    original_line: &str,
-) -> Option<(String, String, String)> {
+fn parse_member_declaration(line: &str, original_line: &str) -> Option<(String, String, String)> {
     if line == line.trim_start() {
         return None;
     }
@@ -1209,9 +1216,7 @@ fn parse_member_declaration(
     // Pattern 3: parameter / typed member — `<name>: <Type>`.
     {
         let first_token = trimmed.split_whitespace().next().unwrap_or_default();
-        if !["let", "return", "if", "for", "while", "match", "use"]
-            .contains(&first_token)
-        {
+        if !["let", "return", "if", "for", "while", "match", "use"].contains(&first_token) {
             if let Some((name, len)) = leading_identifier(trimmed) {
                 let after_name = &trimmed[len..];
                 if after_name.starts_with(':') && !after_name.starts_with("::") {
@@ -1254,19 +1259,16 @@ fn parse_member_declaration(
                     if let Some(sep) = typescript_default_separator(type_part, false) {
                         let type_only = type_part[..sep].trim();
                         if typescript_type_passes(type_only) {
-                            let signature = typescript_defaulted_signature(
-                                original_line,
-                                &name,
-                                optional,
-                            )
-                            .unwrap_or_else(|| {
-                                format!(
-                                    "{name}{}: {} = {}",
-                                    if optional { "?" } else { "" },
-                                    normalized_line(type_only),
-                                    normalize_typescript_default(&type_part[sep + 1..])
-                                )
-                            });
+                            let signature =
+                                typescript_defaulted_signature(original_line, &name, optional)
+                                    .unwrap_or_else(|| {
+                                        format!(
+                                            "{name}{}: {} = {}",
+                                            if optional { "?" } else { "" },
+                                            normalized_line(type_only),
+                                            normalize_typescript_default(&type_part[sep + 1..])
+                                        )
+                                    });
                             return Some((name.clone(), format!("member:{name}"), signature));
                         }
                     } else if typescript_type_passes(type_part) {
@@ -1276,9 +1278,8 @@ fn parse_member_declaration(
                 }
                 if after_name.starts_with('(') && trimmed.ends_with(';') {
                     if let Some(group_end) = balanced_group_end(after_name) {
-                        if let Some(type_part) = after_name[group_end..]
-                            .trim_start()
-                            .strip_prefix(':')
+                        if let Some(type_part) =
+                            after_name[group_end..].trim_start().strip_prefix(':')
                         {
                             let type_part = strip_trailing_comma(type_part.trim())
                                 .trim_end_matches(';')
@@ -1287,8 +1288,7 @@ fn parse_member_declaration(
                                 && (typescript_type_passes(type_part)
                                     || type_start_passes(type_part))
                             {
-                                let signature =
-                                    strip_trailing_comma(&normalized).to_string();
+                                let signature = strip_trailing_comma(&normalized).to_string();
                                 return Some((name.clone(), format!("fn:{name}"), signature));
                             }
                         }
@@ -1657,12 +1657,8 @@ fn raw_string_open(bytes: &[u8], start: usize) -> Option<(usize, usize)> {
 /// the signature carries) stays precise.
 fn typescript_signature(kind: &str, line: &str) -> String {
     let normalized = normalized_line(line);
-    let strip_trailing_semicolon = |text: &str| {
-        text.trim_end()
-            .trim_end_matches(';')
-            .trim_end()
-            .to_string()
-    };
+    let strip_trailing_semicolon =
+        |text: &str| text.trim_end().trim_end_matches(';').trim_end().to_string();
     match kind {
         "function" => {
             // The body-brace cut is parenthesis-aware (W8-2): a
@@ -1768,8 +1764,7 @@ fn multiline_typescript_const_signatures(
         let Some(preserved_line) = preserved_lines.get(idx) else {
             continue;
         };
-        if parse_typescript_exports(blanked_line, preserved_line)
-            .map(|pairs| pairs.len())
+        if parse_typescript_exports(blanked_line, preserved_line).map(|pairs| pairs.len())
             != Some(1)
         {
             continue;
@@ -1867,7 +1862,11 @@ fn multiline_typescript_const_signatures(
                     }
                 }
                 ScanState::Single | ScanState::Double => {
-                    let quote = if state == ScanState::Single { b'\'' } else { b'"' };
+                    let quote = if state == ScanState::Single {
+                        b'\''
+                    } else {
+                        b'"'
+                    };
                     if b == b'\\' && bytes.get(pos + 1).map(|n| *n != b'\n').unwrap_or(false) {
                         pos += 1;
                     } else if b == quote {
@@ -1921,7 +1920,15 @@ fn parse_typescript_exports(
     original_line: &str,
 ) -> Option<Vec<(String, String)>> {
     const TS_KINDS: [&str; 9] = [
-        "function", "class", "interface", "type", "const", "let", "var", "enum", "namespace",
+        "function",
+        "class",
+        "interface",
+        "type",
+        "const",
+        "let",
+        "var",
+        "enum",
+        "namespace",
     ];
     let trimmed = blanked_line.trim();
     let rest = trimmed.strip_prefix("export")?;
@@ -1930,9 +1937,7 @@ fn parse_typescript_exports(
     }
     let tokens: Vec<&str> = trimmed.split_whitespace().collect();
     let mut idx = 1;
-    while idx < tokens.len()
-        && ["default", "declare", "abstract", "async"].contains(&tokens[idx])
-    {
+    while idx < tokens.len() && ["default", "declare", "abstract", "async"].contains(&tokens[idx]) {
         idx += 1;
     }
     let Some(next) = tokens.get(idx) else {
@@ -2053,8 +2058,7 @@ fn parse_http_route_registration(line: &str) -> Option<(String, String)> {
             while i < bytes.len() {
                 if bytes[i].is_ascii_alphabetic() || bytes[i] == b'_' {
                     let start = i;
-                    while i < bytes.len()
-                        && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_')
+                    while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_')
                     {
                         i += 1;
                     }
@@ -2065,8 +2069,7 @@ fn parse_http_route_registration(line: &str) -> Option<(String, String)> {
                     );
                     let followed_by_paren = bytes.get(i) == Some(&b'(');
                     let preceded_by_dot = start > 0 && bytes[start - 1] == b'.';
-                    if is_method && followed_by_paren && (preceded_by_dot || methods.is_empty())
-                    {
+                    if is_method && followed_by_paren && (preceded_by_dot || methods.is_empty()) {
                         methods.insert(token);
                     }
                 } else {
@@ -2122,10 +2125,7 @@ fn parse_http_route_registration(line: &str) -> Option<(String, String)> {
 /// while sharing one instance across passes would couple the
 /// passes' iteration order and leave later passes with whatever
 /// state earlier passes happened to end in.
-fn test_scope_gated_identifiers(
-    text: &str,
-    cleaned: &str,
-) -> std::collections::BTreeSet<String> {
+fn test_scope_gated_identifiers(text: &str, cleaned: &str) -> std::collections::BTreeSet<String> {
     let mut idents = std::collections::BTreeSet::new();
     let mut test_scope = TestScopeTracker::new();
     for (line, blanked) in text.lines().zip(cleaned.lines()) {
@@ -2281,12 +2281,8 @@ fn with_default_impl_marker(
 
 fn declaration_signature(kind: &str, line: &str) -> String {
     let normalized = line.split_whitespace().collect::<Vec<_>>().join(" ");
-    let strip_trailing_semicolon = |text: &str| {
-        text.trim_end()
-            .trim_end_matches(';')
-            .trim_end()
-            .to_string()
-    };
+    let strip_trailing_semicolon =
+        |text: &str| text.trim_end().trim_end_matches(';').trim_end().to_string();
     match kind {
         "const" | "static" | "type" | "use" => strip_trailing_semicolon(&normalized),
         "fn" => {
@@ -2829,9 +2825,7 @@ fn is_test_module_header(trimmed: &str) -> bool {
         .unwrap_or(trimmed);
     ["mod tests", "mod test"].iter().any(|prefix| {
         rest.strip_prefix(prefix)
-            .map(|after| {
-                after.starts_with(|c: char| c.is_whitespace() || c == '{' || c == ';')
-            })
+            .map(|after| after.starts_with(|c: char| c.is_whitespace() || c == '{' || c == ';'))
             .unwrap_or(false)
     })
 }
@@ -3232,9 +3226,7 @@ fn extract_public_surface_signatures(
             fn_body_indent = None;
         }
         // Same end rule for a struct-literal scope inside a fn body.
-        if !line.trim().is_empty()
-            && literal_scope_indent.map(|i| indent <= i).unwrap_or(false)
-        {
+        if !line.trim().is_empty() && literal_scope_indent.map(|i| indent <= i).unwrap_or(false) {
             literal_scope_indent = None;
         }
         // A closing brace at column 0 ends the enclosing container.
@@ -3351,8 +3343,7 @@ fn extract_public_surface_signatures(
             // recognize it in an enum context only, so the same
             // shape inside a fn body or a struct literal stays a
             // body/literal fragment (the W1 class).
-            if enclosing_kind_at_line_start.as_deref() == Some("enum")
-                && !in_fn_body_at_line_start
+            if enclosing_kind_at_line_start.as_deref() == Some("enum") && !in_fn_body_at_line_start
             {
                 parse_multiline_variant_header(line)
             } else {
@@ -3397,11 +3388,10 @@ fn extract_public_surface_signatures(
             // Outside a literal scope — a real container's fields, a
             // local declaration's fields inside a fn body, the
             // contextless -U0 shape — they record as before.
-            let is_typed_member = !is_variant_token
-                && (key.starts_with("field:") || key.starts_with("member:"));
-            let typed_member_allowed = !(is_typed_member
-                && in_fn_body_at_line_start
-                && in_literal_scope_at_line_start);
+            let is_typed_member =
+                !is_variant_token && (key.starts_with("field:") || key.starts_with("member:"));
+            let typed_member_allowed =
+                !(is_typed_member && in_fn_body_at_line_start && in_literal_scope_at_line_start);
             if variant_allowed && typed_member_allowed {
                 // The owner path composes like the clap-arg owner
                 // path below: when a struct-variant scope is active
@@ -3435,9 +3425,7 @@ fn extract_public_surface_signatures(
         // for the fields that follow (a tuple variant's payload is
         // types, not fields, so only `{` opens a scope).
         if enclosing_kind_at_line_start.as_deref() == Some("enum") {
-            if let Some((variant_name, _key, _signature)) =
-                parse_multiline_variant_header(line)
-            {
+            if let Some((variant_name, _key, _signature)) = parse_multiline_variant_header(line) {
                 let trimmed = line.trim();
                 if trimmed[variant_name.len()..].trim_start().starts_with('{') {
                     variant_scope = Some((variant_name, indent));
@@ -3446,9 +3434,7 @@ fn extract_public_surface_signatures(
         }
         // A fn header whose body brace opens unclosed on its line
         // puts the following, deeper lines inside the fn body.
-        if line_is_fn
-            && line.matches('{').count() > line.matches('}').count()
-        {
+        if line_is_fn && line.matches('{').count() > line.matches('}').count() {
             fn_body_indent = Some(indent);
         }
         // End-of-line literal-scope bookkeeping (see the
@@ -4478,9 +4464,8 @@ struct PrivateStruct {}
 
     #[test]
     fn extract_public_surface_declarations_parses_grouped_use_with_aliases_and_nesting() {
-        let decls = extract_public_surface_declarations(
-            "pub use a::{b::{C, D}, E as RenamedE, self};",
-        );
+        let decls =
+            extract_public_surface_declarations("pub use a::{b::{C, D}, E as RenamedE, self};");
         let expected: std::collections::BTreeSet<String> = ["C", "D", "RenamedE", "a"]
             .iter()
             .map(|name| name.to_string())
@@ -4561,8 +4546,7 @@ export async function postTurnCandidates(
             assert!(decls.contains(expected), "missing {expected}: {decls:?}");
         }
         assert!(!decls.contains("Beta"), "{decls:?}");
-        let star_as =
-            extract_public_surface_declarations("export * as ns from \"./x\";");
+        let star_as = extract_public_surface_declarations("export * as ns from \"./x\";");
         assert!(star_as.contains("ns"), "{star_as:?}");
         let star = extract_public_surface_declarations("export * from \"./module\";");
         assert!(star.contains("module"), "{star:?}");
@@ -4589,10 +4573,8 @@ function helper() {}
             "body-only function edit must be signature-identical: {before:?} vs {after:?}"
         );
         assert!(before.contains_key("ts:f"), "{before:?}");
-        let before_const =
-            extract_public_surface_signatures("export const DEFAULT_ENDPOINT = 'a'");
-        let after_const =
-            extract_public_surface_signatures("export const DEFAULT_ENDPOINT = 'b'");
+        let before_const = extract_public_surface_signatures("export const DEFAULT_ENDPOINT = 'a'");
+        let after_const = extract_public_surface_signatures("export const DEFAULT_ENDPOINT = 'b'");
         assert_ne!(
             before_const.get("ts:DEFAULT_ENDPOINT"),
             after_const.get("ts:DEFAULT_ENDPOINT"),
@@ -4638,10 +4620,7 @@ function helper() {}
     fn typescript_export_change_blocks_without_doc_update() {
         let tmp_dir = tempfile::tempdir().unwrap();
         let root = tmp_dir.path();
-        setup_git_typescript_repo(
-            root,
-            "export function buildHeaders(token: string) {}\n",
-        );
+        setup_git_typescript_repo(root, "export function buildHeaders(token: string) {}\n");
         std::fs::write(
             root.join("plugins").join("core").join("index.ts"),
             "export function buildRequestHeaders(token: string) {}\nexport interface NewSurface {}\n",
@@ -4720,8 +4699,7 @@ pub struct RealExample {}
 
     #[test]
     fn blank_comments_and_strings_preserves_code_around_strings_with_comment_markers() {
-        let decls =
-            extract_public_surface_declarations("pub const URL: &str = \"http://x/*y*/\";");
+        let decls = extract_public_surface_declarations("pub const URL: &str = \"http://x/*y*/\";");
         assert!(decls.contains("URL"), "{decls:?}");
     }
 
@@ -4895,12 +4873,18 @@ pub struct AfterAll {}
         let after_decls = extract_public_surface_declarations(&renamed);
         assert_eq!(before_decls, after_decls);
         assert!(!before_decls.contains("route:/dummy"), "{before_decls:?}");
-        assert!(!before_decls.contains("route:/dummy-v2"), "{before_decls:?}");
+        assert!(
+            !before_decls.contains("route:/dummy-v2"),
+            "{before_decls:?}"
+        );
         let before_sigs = extract_public_surface_signatures(&real);
         let after_sigs = extract_public_surface_signatures(&renamed);
         assert_eq!(before_sigs, after_sigs);
         assert!(!before_sigs.contains_key("route:/dummy"), "{before_sigs:?}");
-        assert!(!before_sigs.contains_key("route:/dummy-v2"), "{before_sigs:?}");
+        assert!(
+            !before_sigs.contains_key("route:/dummy-v2"),
+            "{before_sigs:?}"
+        );
         // Pin: the production routes of the same file still register.
         assert!(before_decls.contains("route:/health"), "{before_decls:?}");
         assert!(before_sigs.contains_key("route:/health"), "{before_sigs:?}");
@@ -4950,14 +4934,8 @@ pub struct AfterAll {}
         // registered under the mcp-schema / clap-arg keys.
         let text = "pub struct Args {\n    #[arg(long)]\n    pub prod_flag: bool,\n}\nconst PROD_SCHEMA: &str = r#\"{\n    \"name\": \"neurostrata_prod_tool\",\n    \"inputSchema\": {\n        \"properties\": {\n            \"prodquery\": { \"type\": \"string\" }\n        }\n    }\n}\"#;\n#[cfg(test)]\nmod tests {\n    struct FakeArgs {\n        #[arg(short)]\n        test_flag: bool,\n    }\n    const TEST_SCHEMA: &str = r#\"{\n        \"name\": \"neurostrata_test_tool\",\n        \"inputSchema\": {\n            \"properties\": {\n                \"testquery\": { \"type\": \"integer\" }\n            }\n        }\n    }\"#;\n}\n";
         let sigs = extract_public_surface_signatures(text);
-        assert!(
-            sigs.keys().any(|k| k.contains("prodquery")),
-            "{sigs:?}"
-        );
-        assert!(
-            !sigs.keys().any(|k| k.contains("testquery")),
-            "{sigs:?}"
-        );
+        assert!(sigs.keys().any(|k| k.contains("prodquery")), "{sigs:?}");
+        assert!(!sigs.keys().any(|k| k.contains("testquery")), "{sigs:?}");
         let clap_arg = sigs.get("clap-arg").cloned().unwrap_or_default();
         assert!(clap_arg.iter().any(|s| s.contains("long")), "{sigs:?}");
         assert!(!clap_arg.iter().any(|s| s.contains("short")), "{sigs:?}");
@@ -4976,9 +4954,7 @@ pub struct AfterAll {}
         assert!(!sigs.contains_key("internal_op"), "{sigs:?}");
         // Pin: a production re-export still promotes it.
         let prod = "pub(crate) fn internal_op(x: u32) {}\npub use crate::m::internal_op;\n";
-        assert!(
-            extract_public_surface_declarations(prod).contains("internal_op")
-        );
+        assert!(extract_public_surface_declarations(prod).contains("internal_op"));
         assert!(extract_public_surface_signatures(prod).contains_key("internal_op"));
     }
 
@@ -5031,10 +5007,7 @@ pub struct AfterAll {}
     fn http_route_addition_blocks_without_doc_update() {
         let tmp_dir = tempfile::tempdir().unwrap();
         let root = tmp_dir.path();
-        setup_git_daemon_repo(
-            root,
-            "        .route(\"/health\", get(handle_health))\n",
-        );
+        setup_git_daemon_repo(root, "        .route(\"/health\", get(handle_health))\n");
         std::fs::write(
             root.join("src").join("daemon.rs"),
             "        .route(\"/health\", get(handle_health))\n        .route(\"/new-endpoint\", post(handle_new))\n",
@@ -5057,10 +5030,7 @@ pub struct AfterAll {}
     fn http_handler_only_change_passes_without_doc_update() {
         let tmp_dir = tempfile::tempdir().unwrap();
         let root = tmp_dir.path();
-        setup_git_daemon_repo(
-            root,
-            "        .route(\"/health\", get(handle_a))\n",
-        );
+        setup_git_daemon_repo(root, "        .route(\"/health\", get(handle_a))\n");
         std::fs::write(
             root.join("src").join("daemon.rs"),
             "        .route(\"/health\", get(handle_b))\n",
@@ -6046,7 +6016,10 @@ pub struct AfterAll {}
         let root = tmp_dir.path();
         setup_git_surface_repo(root, "fn helper() -> i32 { 1 }\n");
         run_git(root, &["rm", "-q", "src/server.rs"]);
-        run_git(root, &["commit", "-q", "-m", "delete internal watched file"]);
+        run_git(
+            root,
+            &["commit", "-q", "-m", "delete internal watched file"],
+        );
 
         let report = evaluate_doc_gate(root, None);
         assert!(
@@ -6231,13 +6204,16 @@ pub struct AfterAll {}
 
     #[test]
     fn mcp_schema_property_and_required_changes_differ() {
-        let before =
-            extract_public_surface_signatures("                                \"query\": { \"type\": \"string\" },");
-        let after =
-            extract_public_surface_signatures("                                \"query\": { \"type\": \"integer\" },");
+        let before = extract_public_surface_signatures(
+            "                                \"query\": { \"type\": \"string\" },",
+        );
+        let after = extract_public_surface_signatures(
+            "                                \"query\": { \"type\": \"integer\" },",
+        );
         assert_ne!(before, after, "before={before:?} after={after:?}");
-        let before_req =
-            extract_public_surface_signatures("                            \"required\": [\"content\"]");
+        let before_req = extract_public_surface_signatures(
+            "                            \"required\": [\"content\"]",
+        );
         let after_req = extract_public_surface_signatures(
             "                            \"required\": [\"content\", \"namespace\"]",
         );
@@ -6487,10 +6463,8 @@ pub struct AfterAll {}
         // The attribute line alone (the -U0 diff shape for an
         // alias-only edit, where the annotated variant line itself
         // is unchanged context) must already register.
-        let before_line =
-            extract_public_surface_signatures("#[command(alias = \"mesh\")]");
-        let after_line =
-            extract_public_surface_signatures("#[command(alias = \"connector\")]");
+        let before_line = extract_public_surface_signatures("#[command(alias = \"mesh\")]");
+        let after_line = extract_public_surface_signatures("#[command(alias = \"connector\")]");
         assert_ne!(
             before_line, after_line,
             "before={before_line:?} after={after_line:?}"
@@ -6565,17 +6539,13 @@ pub struct AfterAll {}
     fn test_attribute_fn_outside_a_module_is_identical() {
         // A #[test] fn at file scope (no enclosing test module) is
         // test-only too, as is a #[cfg(test)] helper item.
-        let before =
-            extract_public_surface_signatures("#[test]\nfn it_works() {\n}");
-        let after =
-            extract_public_surface_signatures("#[test]\nfn it_passes() {\n}");
+        let before = extract_public_surface_signatures("#[test]\nfn it_works() {\n}");
+        let after = extract_public_surface_signatures("#[test]\nfn it_passes() {\n}");
         assert_eq!(before, after, "before={before:?} after={after:?}");
-        let before = extract_public_surface_signatures(
-            "#[cfg(test)]\npub fn test_helper(x: u32) {}",
-        );
-        let after = extract_public_surface_signatures(
-            "#[cfg(test)]\npub fn test_helper(x: String) {}",
-        );
+        let before =
+            extract_public_surface_signatures("#[cfg(test)]\npub fn test_helper(x: u32) {}");
+        let after =
+            extract_public_surface_signatures("#[cfg(test)]\npub fn test_helper(x: String) {}");
         assert_eq!(before, after, "before={before:?} after={after:?}");
     }
 
@@ -6658,9 +6628,7 @@ pub struct AfterAll {}
         ));
         assert_ne!(before, after, "before={before:?} after={after:?}");
         assert!(
-            before.contains_key(
-                "mcp-schema:neurostrata_task_create:candidates.items.required"
-            ),
+            before.contains_key("mcp-schema:neurostrata_task_create:candidates.items.required"),
             "{before:?}"
         );
     }
@@ -6936,8 +6904,14 @@ pub struct AfterAll {}
         let body_changed = extract_public_surface_signatures(
             "pub struct S {\n    pub count: u64,\n}\npub fn run(x: u32) -> u32 { x + 1 }\n",
         );
-        assert_ne!(before, type_changed, "before={before:?} after={type_changed:?}");
-        assert_eq!(before, body_changed, "before={before:?} after={body_changed:?}");
+        assert_ne!(
+            before, type_changed,
+            "before={before:?} after={type_changed:?}"
+        );
+        assert_eq!(
+            before, body_changed,
+            "before={before:?} after={body_changed:?}"
+        );
     }
 
     #[test]
@@ -6964,8 +6938,7 @@ pub struct AfterAll {}
         assert!(!decls.contains("ScopedEnum"), "{decls:?}");
         let sigs = extract_public_surface_signatures("pub(crate) fn internal_op() {}");
         assert!(sigs.is_empty(), "{sigs:?}");
-        let sigs_field =
-            extract_public_surface_signatures("    pub(crate) count: u64,");
+        let sigs_field = extract_public_surface_signatures("    pub(crate) count: u64,");
         assert!(sigs_field.is_empty(), "{sigs_field:?}");
     }
 
@@ -7241,8 +7214,7 @@ pub struct AfterAll {}
         // input contract was invisible to the gate.
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
         let real = std::fs::read_to_string(root.join("src/server.rs")).unwrap();
-        let needle =
-            "\"related_to\": { \"type\": \"array\", \"items\": { \"type\": \"string\" }";
+        let needle = "\"related_to\": { \"type\": \"array\", \"items\": { \"type\": \"string\" }";
         assert!(real.contains(needle), "real shape missing");
         let mutated = real.replacen(
             needle,
@@ -7307,8 +7279,7 @@ pub struct AfterAll {}
             )
         };
         let before = extract_public_surface_signatures(&schema("integer", "string"));
-        let after_priority =
-            extract_public_surface_signatures(&schema("string", "string"));
+        let after_priority = extract_public_surface_signatures(&schema("string", "string"));
         assert_ne!(
             before, after_priority,
             "before={before:?} after={after_priority:?}"
@@ -7403,8 +7374,7 @@ pub struct AfterAll {}
             before.contains_key("mcp-schema:tool_a:mode.enum"),
             "{before:?}"
         );
-        let before =
-            extract_public_surface_signatures(&schema("\"default\": \"hybrid\""));
+        let before = extract_public_surface_signatures(&schema("\"default\": \"hybrid\""));
         assert!(
             before.contains_key("mcp-schema:tool_a:mode.default"),
             "{before:?}"
@@ -7550,8 +7520,7 @@ pub struct AfterAll {}
             )
         };
         let before = extract_public_surface_signatures(&method_literal("Vec::new()"));
-        let after =
-            extract_public_surface_signatures(&method_literal("Vec::with_capacity(0)"));
+        let after = extract_public_surface_signatures(&method_literal("Vec::with_capacity(0)"));
         assert_eq!(before, after, "before={before:?} after={after:?}");
         assert!(!after.contains_key("member:Embedder.warnings"), "{after:?}");
 
@@ -7561,8 +7530,7 @@ pub struct AfterAll {}
             )
         };
         let before = extract_public_surface_signatures(&bare_header("Vec::new()"));
-        let after =
-            extract_public_surface_signatures(&bare_header("Vec::with_capacity(0)"));
+        let after = extract_public_surface_signatures(&bare_header("Vec::with_capacity(0)"));
         assert_eq!(before, after, "before={before:?} after={after:?}");
 
         let argument = |init: &str| {
@@ -7691,11 +7659,10 @@ pub struct AfterAll {}
         let sigs = extract_public_surface_signatures(
             "impl Foo {\n    fn build(&self) -> Result<Foo> {\n        Ok(foo)\n    }\n}",
         );
-        let expected: std::collections::BTreeSet<String> =
-            ["fn build(&self) -> Result<Foo>"]
-                .into_iter()
-                .map(str::to_string)
-                .collect();
+        let expected: std::collections::BTreeSet<String> = ["fn build(&self) -> Result<Foo>"]
+            .into_iter()
+            .map(str::to_string)
+            .collect();
         assert_eq!(sigs.get("fn:Foo.build"), Some(&expected), "{sigs:?}");
     }
 
@@ -7747,12 +7714,10 @@ pub struct AfterAll {}
     fn typescript_multiline_exported_const_array_later_line_change_differs() {
         // W9-1: a change to a later line of a multiline exported
         // array constant registers.
-        let before = extract_public_surface_signatures(
-            "export const TOOLS = [\n  'alpha',\n  'beta'\n]\n",
-        );
-        let after = extract_public_surface_signatures(
-            "export const TOOLS = [\n  'alpha',\n  'gamma'\n]\n",
-        );
+        let before =
+            extract_public_surface_signatures("export const TOOLS = [\n  'alpha',\n  'beta'\n]\n");
+        let after =
+            extract_public_surface_signatures("export const TOOLS = [\n  'alpha',\n  'gamma'\n]\n");
         assert_ne!(before, after, "before={before:?} after={after:?}");
         assert!(after.contains_key("ts:TOOLS"), "{after:?}");
     }
@@ -7776,12 +7741,10 @@ pub struct AfterAll {}
         // W9-1: bracket-depth tracking must not stop at the first
         // inner close — a change inside a nested group on a later
         // line registers.
-        let before = extract_public_surface_signatures(
-            "export const MATRIX = [\n  [1, 2],\n  [3, 4]\n]\n",
-        );
-        let after = extract_public_surface_signatures(
-            "export const MATRIX = [\n  [1, 2],\n  [3, 9]\n]\n",
-        );
+        let before =
+            extract_public_surface_signatures("export const MATRIX = [\n  [1, 2],\n  [3, 4]\n]\n");
+        let after =
+            extract_public_surface_signatures("export const MATRIX = [\n  [1, 2],\n  [3, 9]\n]\n");
         assert_ne!(before, after, "before={before:?} after={after:?}");
     }
 
@@ -7790,12 +7753,10 @@ pub struct AfterAll {}
         // W9-1: a bracket inside a string element must not close
         // the initializer early — the element after it still
         // registers when changed.
-        let before = extract_public_surface_signatures(
-            "export const PATTERNS = [\n  'a]b',\n  'c'\n]\n",
-        );
-        let after = extract_public_surface_signatures(
-            "export const PATTERNS = [\n  'a]b',\n  'd'\n]\n",
-        );
+        let before =
+            extract_public_surface_signatures("export const PATTERNS = [\n  'a]b',\n  'c'\n]\n");
+        let after =
+            extract_public_surface_signatures("export const PATTERNS = [\n  'a]b',\n  'd'\n]\n");
         assert_ne!(before, after, "before={before:?} after={after:?}");
     }
 
@@ -7811,23 +7772,17 @@ pub struct AfterAll {}
                 .into_iter()
                 .map(|s| s.to_string())
                 .collect();
-        assert_eq!(
-            sigs.get("ts:DEFAULT_ENDPOINT"),
-            Some(&expected),
-            "{sigs:?}"
-        );
+        assert_eq!(sigs.get("ts:DEFAULT_ENDPOINT"), Some(&expected), "{sigs:?}");
     }
 
     #[test]
     fn typescript_non_exported_multiline_const_change_is_identical() {
         // W9-1 pin: a non-exported multiline constant is not public
         // surface today and stays unrecorded.
-        let before = extract_public_surface_signatures(
-            "const LOCAL_TOOLS = [\n  'alpha',\n  'beta'\n]\n",
-        );
-        let after = extract_public_surface_signatures(
-            "const LOCAL_TOOLS = [\n  'alpha',\n  'gamma'\n]\n",
-        );
+        let before =
+            extract_public_surface_signatures("const LOCAL_TOOLS = [\n  'alpha',\n  'beta'\n]\n");
+        let after =
+            extract_public_surface_signatures("const LOCAL_TOOLS = [\n  'alpha',\n  'gamma'\n]\n");
         assert_eq!(before, after, "before={before:?} after={after:?}");
         assert!(!before.contains_key("ts:LOCAL_TOOLS"), "{before:?}");
     }
@@ -7837,12 +7792,10 @@ pub struct AfterAll {}
         // W9-1 pin: an exported arrow-function value keeps the
         // legacy body-cut behaviour — a body-only edit on a later
         // line does not register.
-        let before = extract_public_surface_signatures(
-            "export const handler = () => {\n  return 'a'\n}\n",
-        );
-        let after = extract_public_surface_signatures(
-            "export const handler = () => {\n  return 'b'\n}\n",
-        );
+        let before =
+            extract_public_surface_signatures("export const handler = () => {\n  return 'a'\n}\n");
+        let after =
+            extract_public_surface_signatures("export const handler = () => {\n  return 'b'\n}\n");
         assert_eq!(before, after, "before={before:?} after={after:?}");
     }
 
@@ -7866,10 +7819,8 @@ pub struct AfterAll {}
         // (truncated text) fails soft to the legacy first-line
         // behaviour — the entry is kept, later lines unrecorded,
         // and nothing panics.
-        let before =
-            extract_public_surface_signatures("export const BROKEN = [\n  'alpha',\n");
-        let after =
-            extract_public_surface_signatures("export const BROKEN = [\n  'gamma',\n");
+        let before = extract_public_surface_signatures("export const BROKEN = [\n  'alpha',\n");
+        let after = extract_public_surface_signatures("export const BROKEN = [\n  'gamma',\n");
         assert_eq!(before, after, "before={before:?} after={after:?}");
         assert!(before.contains_key("ts:BROKEN"), "{before:?}");
     }
@@ -7888,10 +7839,7 @@ pub struct AfterAll {}
         assert_ne!(real, mutated);
         let before = extract_public_surface_signatures(&real);
         let after = extract_public_surface_signatures(&mutated);
-        assert_ne!(
-            before, after,
-            "editing a MARKERS element must register"
-        );
+        assert_ne!(before, after, "editing a MARKERS element must register");
         assert!(
             before
                 .keys()
@@ -7907,7 +7855,9 @@ pub struct AfterAll {}
         // to its last element.
         let markers = before.get("ts:MARKERS").expect("ts:MARKERS recorded");
         assert!(
-            markers.iter().any(|s| s.contains("['deferred ', 'deferred']")),
+            markers
+                .iter()
+                .any(|s| s.contains("['deferred ', 'deferred']")),
             "ts:MARKERS signature must cover the full initializer: {markers:?}"
         );
     }
@@ -8055,7 +8005,8 @@ pub struct AfterAll {}
         // ambient annotation (`export declare const W: string;`) —
         // nothing on the declaration line opens a bracket, yet the
         // scan still ran into the following const's initializer.
-        let text = "export declare const W: string;\nexport const AFTER = [\n  'alpha',\n  'beta'\n]\n";
+        let text =
+            "export declare const W: string;\nexport const AFTER = [\n  'alpha',\n  'beta'\n]\n";
         let before = extract_public_surface_signatures(text);
         let legacy = extract_public_surface_signatures("export declare const W: string;");
         assert_eq!(

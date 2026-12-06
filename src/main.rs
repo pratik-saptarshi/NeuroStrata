@@ -63,16 +63,14 @@ mod streaming;
 mod synaptic_mesh;
 mod task;
 
-
+mod telemetry;
 #[cfg(test)]
 mod test_support;
-mod telemetry;
 mod time_series;
 mod tools;
 mod traits;
 mod vault_ld;
 mod workflow;
-
 
 mod util;
 
@@ -2491,8 +2489,6 @@ fn record_final_checkpoint(outcome: &anyhow::Result<()>) {
     }
 }
 
-
-
 /// Writes the final-checkpoint report as the lock file's whole content.
 ///
 /// `shutdown` compares the file against FINAL_CHECKPOINT_OK verbatim, so
@@ -2990,19 +2986,13 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-
-
     static STRICT_WAL_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-
 
     struct StrictWalTestEnvironment {
         strict: Option<std::ffi::OsString>,
         allow: Option<std::ffi::OsString>,
         _lock: std::sync::MutexGuard<'static, ()>,
     }
-
-
 
     impl StrictWalTestEnvironment {
         fn force_strict() -> Self {
@@ -3019,8 +3009,6 @@ mod tests {
         }
     }
 
-
-
     impl Drop for StrictWalTestEnvironment {
         fn drop(&mut self) {
             if let Some(value) = &self.strict {
@@ -3036,15 +3024,11 @@ mod tests {
         }
     }
 
-
-
     fn release_test_barrier(path: &std::path::Path) {
         let mut release = path.as_os_str().to_os_string();
         release.push(".release");
         std::fs::write(std::path::PathBuf::from(release), "continue").unwrap();
     }
-
-
 
     async fn verify_wal_snapshot_restore(
         snapshot: &std::path::Path,
@@ -3199,8 +3183,6 @@ mod tests {
         drop(restored);
     }
 
-
-
     #[tokio::test]
     async fn restore_holds_target_open_lock_until_database_and_provenance_are_installed() {
         use crate::traits::MemoryPayload;
@@ -3330,8 +3312,6 @@ mod tests {
             "a typo must never reach std::process::Command"
         );
     }
-
-
 
     #[tokio::test]
     async fn snapshot_restore_preserves_stage_provenance_and_legacy_lookalikes() {
@@ -3918,8 +3898,6 @@ mod tests {
             "the lock is free once its holder is gone"
         );
     }
-
-
 
     #[test]
     fn a_final_checkpoint_report_is_the_lock_files_whole_content() {
@@ -4665,7 +4643,8 @@ mod tests {
 
     #[test]
     fn the_namespace_resolve_command_parses() {
-        let cli = Cli::try_parse_from(["neurostrata-mcp", "namespace", "resolve"]).expect("parses bare");
+        let cli =
+            Cli::try_parse_from(["neurostrata-mcp", "namespace", "resolve"]).expect("parses bare");
         match cli.command {
             Some(Commands::Namespace { action }) => {
                 assert_eq!(action, NamespaceCommands::Resolve { dir: None })
@@ -4676,7 +4655,12 @@ mod tests {
             .expect("parses with a dir");
         match cli.command {
             Some(Commands::Namespace { action }) => {
-                assert_eq!(action, NamespaceCommands::Resolve { dir: Some("some/dir".into()) })
+                assert_eq!(
+                    action,
+                    NamespaceCommands::Resolve {
+                        dir: Some("some/dir".into())
+                    }
+                )
             }
             other => panic!("expected Namespace/Resolve, got {:?}", other),
         }
@@ -5147,15 +5131,11 @@ mod tests {
         assert!(matches!(skew_verdict(Some(&info), (6, 8)), Skew::Stale(_)));
     }
 
-
-
     impl CapturedLog {
         fn text(&self) -> String {
             String::from_utf8_lossy(&self.0.lock().unwrap()).into_owned()
         }
     }
-
-
 
     impl std::io::Write for CapturedLog {
         fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
@@ -5167,8 +5147,6 @@ mod tests {
             Ok(())
         }
     }
-
-
 
     #[derive(Clone, Default)]
     struct CapturedLog(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
@@ -5194,8 +5172,6 @@ mod tests {
         }
     }
 
-
-
     impl Drop for RustLogRestore {
         fn drop(&mut self) {
             match &self.prior {
@@ -5204,8 +5180,6 @@ mod tests {
             }
         }
     }
-
-
 
     #[test]
     fn tracing_output_reaches_stderr() {
@@ -5232,8 +5206,6 @@ mod tests {
             "the default filter admits info, formatted with its level: {text}"
         );
     }
-
-
 
     #[test]
     fn stdout_carries_no_log_output() {
@@ -5263,8 +5235,6 @@ mod tests {
         );
     }
 
-
-
     #[test]
     fn rust_log_filter_is_honored() {
         let _env = RustLogRestore::set(Some("error"));
@@ -5285,8 +5255,6 @@ mod tests {
             "the info event is suppressed by RUST_LOG=error: {text}"
         );
     }
-
-
 
     #[test]
     fn unparsable_rust_log_falls_back_to_info() {
@@ -7075,8 +7043,6 @@ async fn run_bus_metrics(
     Ok(0)
 }
 
-
-
 async fn restore_snapshot_bundle(
     snapshot_dir: &std::path::Path,
     target: &std::path::Path,
@@ -7242,14 +7208,10 @@ async fn restore_snapshot_bundle(
     outcome
 }
 
-
-
 #[cfg(test)]
 static TEST_RESTORE_TARGET_LOCK_BARRIER: std::sync::OnceLock<
     std::sync::Mutex<Option<(std::path::PathBuf, std::path::PathBuf)>>,
 > = std::sync::OnceLock::new();
-
-
 
 #[cfg(test)]
 fn set_test_restore_target_lock_barrier(target: std::path::PathBuf, barrier: std::path::PathBuf) {
@@ -7258,8 +7220,6 @@ fn set_test_restore_target_lock_barrier(target: std::path::PathBuf, barrier: std
         .lock()
         .unwrap() = Some((target, barrier));
 }
-
-
 
 #[cfg(test)]
 fn test_restore_target_lock_barrier(target: &std::path::Path) {
@@ -7287,15 +7247,11 @@ fn test_restore_target_lock_barrier(target: &std::path::Path) {
     }
 }
 
-
-
 fn appended_path(path: &std::path::Path, suffix: &str) -> std::path::PathBuf {
     let mut value = path.as_os_str().to_os_string();
     value.push(suffix);
     std::path::PathBuf::from(value)
 }
-
-
 
 /// Install the process-wide `tracing` subscriber — until this existed,
 /// the crate's ~50 `tracing::` call sites emitted into the void (J26):
@@ -7314,8 +7270,6 @@ fn init_tracing() {
     let _ = tracing::subscriber::set_global_default(subscriber);
 }
 
-
-
 /// The filter for the startup subscriber: `RUST_LOG` when it is set and
 /// parses, the `info` default otherwise. An unparsable `RUST_LOG`
 /// falls back to the default rather than bricking startup on a typo.
@@ -7323,8 +7277,6 @@ fn tracing_env_filter() -> tracing_subscriber::EnvFilter {
     tracing_subscriber::EnvFilter::try_from_env("RUST_LOG")
         .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"))
 }
-
-
 
 /// The fmt subscriber over an arbitrary writer: production passes
 /// `std::io::stderr`; the tests pass a capture buffer in the same
@@ -7692,8 +7644,6 @@ fn main() -> anyhow::Result<()> {
     runtime.block_on(run())
 }
 
-
-
 /// The elected daemon log path for a given home (T19, Gate 0 Home β):
 /// `<home>/.local/share/neurostrata/daemon.log`.
 fn daemon_log_path_for(home: &std::path::Path) -> std::path::PathBuf {
@@ -7702,8 +7652,6 @@ fn daemon_log_path_for(home: &std::path::Path) -> std::path::PathBuf {
         .join("neurostrata")
         .join("daemon.log")
 }
-
-
 
 /// Where an auto-spawned daemon child's stderr is sent (T19).
 ///
@@ -7722,8 +7670,6 @@ fn daemon_log_path() -> Option<std::path::PathBuf> {
     dirs::home_dir().map(|home| daemon_log_path_for(&home))
 }
 
-
-
 /// Where the auto-spawned daemon child's stderr goes: the daemon log
 /// file, or nowhere. The decision is an enum (not a `Stdio`) because
 /// `std::process::Stdio` offers no introspection for tests to match on.
@@ -7731,8 +7677,6 @@ enum DaemonStderr {
     Log(std::fs::File),
     Null,
 }
-
-
 
 /// Resolve the daemon child's stderr target (T19, DD-3′/DD-4′).
 fn daemon_stderr() -> DaemonStderr {
@@ -7747,8 +7691,6 @@ fn daemon_stderr() -> DaemonStderr {
         }
     }
 }
-
-
 
 /// Open `path` (append + create, parent directories created) as the
 /// daemon child's stderr target.
@@ -7819,8 +7761,10 @@ async fn run() -> anyhow::Result<()> {
                 };
                 let configs = &resolved.configs;
                 if configs.iter().any(|(_, ns)| *ns != configs[0].1) {
-                    let listed: Vec<String> =
-                        configs.iter().map(|(harness, ns)| format!("{harness}={ns}")).collect();
+                    let listed: Vec<String> = configs
+                        .iter()
+                        .map(|(harness, ns)| format!("{harness}={ns}"))
+                        .collect();
                     eprintln!(
                         "warning: harness configs name different namespaces ({}); using {}",
                         listed.join(", "),
@@ -9029,16 +8973,15 @@ async fn run() -> anyhow::Result<()> {
                             // explicit source (a harness config or
                             // NEUROSTRATA_NAMESPACE), never the ledger or the
                             // folder name; each config keeps its own.
-                            let explicit =
-                                match crate::task::harness_plugins::namespace_for_refresh(
-                                    &root, true,
-                                ) {
-                                    Ok(ns) => ns,
-                                    Err(e) => {
-                                        eprintln!("warning: harness configs left as they are: {e}");
-                                        None
-                                    }
-                                };
+                            let explicit = match crate::task::harness_plugins::namespace_for_refresh(
+                                &root, true,
+                            ) {
+                                Ok(ns) => ns,
+                                Err(e) => {
+                                    eprintln!("warning: harness configs left as they are: {e}");
+                                    None
+                                }
+                            };
                             let _ = crate::task::harness_plugins::auto_install_detected_plugins(
                                 &root,
                                 crate::task::harness_plugins::ConfigNamespace::Keep(
