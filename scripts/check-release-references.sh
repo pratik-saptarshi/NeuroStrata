@@ -159,20 +159,55 @@ if [ -z "$TOOLS" ] || [ -z "$ROUTES" ] || [ -z "$CLIS" ]; then
 fi
 
 # Exempt document paths from docs/manifest.json (the doc_gate manifest).
-# A missing manifest means no exemptions.
+# A missing manifest means no exemptions. The manifest is hand-maintained
+# JSON, so its formatting is not part of the contract: the extraction is
+# structural -- it locates the "exempt_files" key, starts collecting at
+# the "[" that follows it, scans character by character tracking string
+# state and bracket depth, and stops at the matching "]". A line-based
+# scan would collect every quoted string sharing the array's lines and
+# exempt documents that were never listed whenever the layout changes.
 # shellcheck disable=SC2016  # awk program: $0 is an awk field, not a shell expansion
 EXEMPT_PATHS="$(
   if [ -f docs/manifest.json ]; then
     awk '
-      /"exempt_files"[[:space:]]*:/ { inarr = 1 }
-      inarr {
+      {
         line = $0
-        while (match(line, /"[^"]+"/)) {
-          token = substr(line, RSTART + 1, RLENGTH - 2)
-          if (token != "exempt_files") print token
-          line = substr(line, RSTART + RLENGTH)
+        for (i = 1; i <= length(line); i++) {
+          c = substr(line, i, 1)
+          if (instr) {
+            if (esc) {
+              esc = 0
+              token = token c
+            } else if (c == "\\") {
+              esc = 1
+              token = token c
+            } else if (c == "\"") {
+              instr = 0
+              if (inarr) print token
+              else if (token == "exempt_files") key = 1
+              token = ""
+            } else {
+              token = token c
+            }
+          } else if (c == "\"") {
+            instr = 1
+            token = ""
+          } else if (inarr) {
+            if (c == "[") depth++
+            else if (c == "]") {
+              depth--
+              if (depth == 0) inarr = 0
+            }
+          } else if (key) {
+            if (c == "[") {
+              inarr = 1
+              depth = 1
+              key = 0
+            } else if (c != ":" && c != " " && c != "\t") {
+              key = 0
+            }
+          }
         }
-        if ($0 ~ /\]/) inarr = 0
       }
     ' docs/manifest.json
   fi

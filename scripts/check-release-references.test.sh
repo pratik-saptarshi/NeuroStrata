@@ -335,5 +335,45 @@ EOF
 write_narrative "$TREE" 'Fixture names `docs/designs/../designs/not-listed.md`.'
 expect_exit "missing non-exempt path named with .. components still fails" "$TREE" 1 "unresolved path reference: docs/designs/../designs/not-listed.md"
 
+# --- 9. the exemption list is read structurally -------------------------------
+
+# The manifest is hand-maintained JSON: its formatting is not part of the
+# contract. The exemption extraction must yield exactly the exempt_files
+# array's elements however the document is laid out -- a minified or
+# partially compacted manifest must not exempt strings that merely appear
+# elsewhere in the document, and must not lose the listed entries either.
+
+TREE="$WORK/manifest-minified-nonexempt"
+make_tree "$TREE"
+cat >"$TREE/docs/manifest.json" <<'EOF'
+{"schema_version": 1, "exempt_files": ["docs/recall.md"], "surface_rules": [{"id": "vision", "target_doc": "docs/vision/product-vision.md"}]}
+EOF
+# shellcheck disable=SC2016  # literal fixture: backtick names never expand
+write_narrative "$TREE" 'Fixture names `docs/vision/product-vision.md`.'
+expect_exit "missing non-exempt document still fails with a minified manifest" "$TREE" 1 "unresolved path reference: docs/vision/product-vision.md"
+
+TREE="$WORK/manifest-minified-exempt"
+make_tree "$TREE"
+cat >"$TREE/docs/manifest.json" <<'EOF'
+{"schema_version": 1, "exempt_files": ["docs/recall.md"], "surface_rules": [{"id": "vision", "target_doc": "docs/vision/product-vision.md"}]}
+EOF
+# shellcheck disable=SC2016  # literal fixture: backtick names never expand
+write_narrative "$TREE" 'Fixture names `docs/recall.md`.'
+expect_exit "missing exempt document is advisory with a minified manifest" "$TREE" 0 "advisory path reference: docs/recall.md"
+
+TREE="$WORK/manifest-partial-compact"
+make_tree "$TREE"
+cat >"$TREE/docs/manifest.json" <<'EOF'
+{
+  "schema_version": 1,
+  "exempt_files": [
+    "docs/restored-record.md"
+  ], "support_dirs": ["docs/assets", "docs/releases"]
+}
+EOF
+# shellcheck disable=SC2016  # literal fixture: backtick names never expand
+write_narrative "$TREE" 'Fixture names `docs/assets`.'
+expect_exit "missing support-dir path still fails when the array shares a line" "$TREE" 1 "unresolved path reference: docs/assets"
+
 printf '\nrelease reference self-test: %d passed, %d failed\n' "$passed" "$failed"
 [ "$failed" -eq 0 ]
