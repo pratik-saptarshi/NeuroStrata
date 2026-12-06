@@ -72,8 +72,8 @@ use search::{
 };
 
 use recall_metrics::{
-    acquire_test_lock, domain_filter_snapshot, record_domain_query, record_promotion,
-    record_recall, recall_snapshot,
+    acquire_test_lock, domain_filter_snapshot, recall_snapshot, record_domain_query,
+    record_promotion, record_recall,
 };
 
 /// The recall→promotion join: a promotion of an id that a previous recall in

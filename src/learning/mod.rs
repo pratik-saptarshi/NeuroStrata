@@ -8,12 +8,12 @@ pub mod labels;
 pub mod model_bundle;
 pub mod observation;
 pub mod recorder;
+pub mod reflection;
 pub mod runtime;
 pub mod split;
 pub mod status;
 pub mod trainer;
 pub mod trajectory;
-pub mod reflection;
 
 #[cfg(test)]
 mod tests {

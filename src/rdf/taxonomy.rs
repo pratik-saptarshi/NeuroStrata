@@ -3798,7 +3798,8 @@ pub async fn snapshot_taxonomy_readiness_view(
     namespace: &str,
 ) -> (bool, Vec<(String, String)>) {
     let now_ts = chrono::Utc::now().timestamp();
-    let Ok((active_rows, active_edges)) = load_active_rows_and_edges(store, namespace, now_ts).await
+    let Ok((active_rows, active_edges)) =
+        load_active_rows_and_edges(store, namespace, now_ts).await
     else {
         return (false, Vec::new());
     };
@@ -5543,8 +5544,9 @@ mod tests {
             "both thesis and concept must be queued in outbox.wal"
         );
 
-        let drain_rep =
-            crate::synaptic_mesh::worker::drain_once(&outbox, &mesh, "node-author").await.expect("drain");
+        let drain_rep = crate::synaptic_mesh::worker::drain_once(&outbox, &mesh, "node-author")
+            .await
+            .expect("drain");
         assert_eq!(drain_rep.applied, 2, "drain_rep: {drain_rep:?}");
         assert!(drain_rep.committed);
 
@@ -5616,10 +5618,9 @@ mod tests {
             2,
             "single Superseded pulse must queue exactly 2 outbox entries (OP_SUPERSEDED + OP_CREATED)"
         );
-        let drain_rep_v2 =
-            crate::synaptic_mesh::worker::drain_once(&outbox, &mesh, "node-author")
-                .await
-                .expect("drain v2");
+        let drain_rep_v2 = crate::synaptic_mesh::worker::drain_once(&outbox, &mesh, "node-author")
+            .await
+            .expect("drain v2");
         assert_eq!(drain_rep_v2.applied, 2, "drain_rep_v2: {drain_rep_v2:?}");
         let import_rep_v2 = crate::synaptic_mesh::import::apply_changed(
             &mesh,

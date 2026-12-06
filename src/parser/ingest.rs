@@ -4622,11 +4622,7 @@ mod tests {
         assert_eq!(secs[1].heading, "Second");
     }
 
-
-
     struct CountingEmbedder(std::sync::Arc<std::sync::atomic::AtomicUsize>);
-
-
 
     #[async_trait::async_trait]
     impl Embedder for CountingEmbedder {
@@ -4639,8 +4635,6 @@ mod tests {
             4
         }
     }
-
-
 
     #[tokio::test]
     async fn reserved_ingest_destinations_are_rejected_before_staging_or_embedding() {
@@ -4768,8 +4762,6 @@ mod tests {
         let _ = std::fs::remove_file(db);
     }
 
-
-
     struct RelinkFailingStore {
         inner: Arc<dyn VectorStore>,
         fail_relink: std::sync::atomic::AtomicBool,
@@ -4780,8 +4772,6 @@ mod tests {
             self
         }
     }
-
-
 
     #[async_trait::async_trait]
     impl VectorStore for RelinkFailingStore {
@@ -4950,8 +4940,6 @@ mod tests {
             self.inner.is_dirty()
         }
     }
-
-
 
     #[tokio::test]
     async fn a_failed_relink_rolls_back_to_the_previous_generation() {
@@ -5760,8 +5748,6 @@ use super::x;"#;
             self.inner.init(namespace).await
         }
 
-
-
         fn as_any(&self) -> &dyn std::any::Any {
             self
         }
@@ -5805,13 +5791,9 @@ use super::x;"#;
             self.inner.clear_ingested(namespace).await
         }
 
-
-
         async fn begin_ingest_stage(&self, namespace: &str) -> anyhow::Result<Box<dyn Send>> {
             self.inner.begin_ingest_stage(namespace).await
         }
-
-
 
         async fn publish_ingested(
             &self,
@@ -5959,8 +5941,6 @@ use super::x;"#;
             self.inner.checkpoint().await
         }
 
-
-
         fn is_dirty(&self) -> bool {
             self.inner.is_dirty()
         }
@@ -6072,8 +6052,6 @@ use super::x;"#;
         );
     }
 
-
-
     #[tokio::test]
     async fn a_failed_carry_forward_upsert_aborts_the_ingest() {
         // PR #140 remediation (F4): a failed re-stage upsert used to be
@@ -6087,8 +6065,6 @@ use super::x;"#;
         std::fs::remove_dir_all(&db).ok();
     }
 
-
-
     #[tokio::test]
     async fn a_failed_carry_forward_list_aborts_the_ingest() {
         // Same defect, largest blast radius: a failed list of the
@@ -6101,8 +6077,6 @@ use super::x;"#;
         std::fs::remove_dir_all(&dir).ok();
         std::fs::remove_dir_all(&db).ok();
     }
-
-
 
     #[tokio::test]
     async fn a_failed_carry_forward_get_aborts_the_ingest() {
