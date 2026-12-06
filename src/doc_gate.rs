@@ -52,6 +52,11 @@ pub struct DocManifest {
     pub prohibited_filename_substrings: Vec<String>,
     #[serde(default)]
     pub surface_rules: Vec<SurfaceDocRule>,
+    /// Documents exempt from gating (owner ruling, 2026-12-05): violations
+    /// attributable solely to a listed file are reported as advisories and
+    /// never fail the gate. Paths are repo-relative, e.g. `docs/recall.md`.
+    #[serde(default)]
+    pub exempt_files: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -70,6 +75,76 @@ pub struct DocGateReport {
     pub checked_rules: usize,
     pub changed_paths: Vec<String>,
     pub violations: Vec<DocViolation>,
+    /// Violations attributable solely to `exempt_files` documents. They are
+    /// surfaced for visibility but never affect `passed`.
+    #[serde(default)]
+    pub advisories: Vec<DocViolation>,
+}
+
+/// Repo-relative form of a gate path, for manifest lookups: forward slashes,
+/// the gate root stripped, no leading `./`.
+fn gate_relative_path(root: &Path, path: &str) -> String {
+    let normalized = path.replace('\\', "/");
+    let root_str = root.to_string_lossy().replace('\\', "/");
+    let root_str = root_str.trim_end_matches('/');
+    let stripped = if root_str.is_empty() || root_str == "." {
+        normalized.as_str()
+    } else if let Some(rest) = normalized.strip_prefix(&format!("{root_str}/")) {
+        rest
+    } else {
+        normalized.as_str()
+    };
+    stripped.trim_start_matches("./").to_string()
+}
+
+/// Whether a violation is attributable solely to exempt documents: its path
+/// names an exempt file, or it names a directory whose collected files are
+/// all exempt (a tier-layout directory finding caused only by the exempt
+/// files' location). Violations with no file path stay blocking.
+fn violation_is_exempt(
+    root: &Path,
+    exempt: &std::collections::BTreeSet<String>,
+    doc_file_paths: &[String],
+    violation: &DocViolation,
+) -> bool {
+    if exempt.is_empty() || violation.path.is_empty() {
+        return false;
+    }
+    let rel = gate_relative_path(root, &violation.path);
+    if exempt.contains(&rel) {
+        return true;
+    }
+    let prefix = format!("{rel}/");
+    let mut any_under = false;
+    for file in doc_file_paths {
+        if file.starts_with(&prefix) {
+            if !exempt.contains(file) {
+                return false;
+            }
+            any_under = true;
+        }
+    }
+    any_under
+}
+
+/// Split violations into the blocking set (returned) and advisories
+/// (appended to `advisories`).
+fn partition_exempt_violations(
+    root: &Path,
+    exempt: &std::collections::BTreeSet<String>,
+    doc_file_paths: &[String],
+    violations: Vec<DocViolation>,
+    advisories: &mut Vec<DocViolation>,
+) -> Vec<DocViolation> {
+    let mut blocking = Vec::new();
+    for violation in violations {
+        if violation_is_exempt(root, exempt, doc_file_paths, &violation) {
+            advisories.push(violation);
+        } else {
+            blocking.push(violation);
+        }
+    }
+    blocking
 }
 
 pub fn load_manifest(root: &Path) -> Result<DocManifest> {
@@ -3694,6 +3769,7 @@ pub fn evaluate_doc_gate(
                     path: "docs/manifest.json".to_string(),
                     detail: format!("docs/manifest.json missing or invalid: {e}"),
                 }],
+                advisories: Vec::new(),
             };
         }
     };
@@ -3701,6 +3777,25 @@ pub fn evaluate_doc_gate(
     // 4. Tier layout hygiene: only tier + support subdirectories and
     //    allowed_root_files may live directly under docs/.
     let docs_root = root.join("docs");
+    // Exempt documents (manifest `exempt_files`): violations attributable
+    // solely to them are partitioned into advisories and never fail the gate.
+    let exempt_files: std::collections::BTreeSet<String> = manifest
+        .exempt_files
+        .iter()
+        .map(|p| {
+            p.replace('\\', "/")
+                .trim_start_matches("./")
+                .trim_end_matches('/')
+                .to_string()
+        })
+        .collect();
+    let mut all_doc_files = Vec::new();
+    collect_files_recursive(&docs_root, &mut all_doc_files);
+    let doc_file_paths: Vec<String> = all_doc_files
+        .iter()
+        .map(|p| gate_relative_path(root, &p.to_string_lossy()))
+        .collect();
+    let mut advisories: Vec<DocViolation> = Vec::new();
     let mut hygiene_failed = false;
     for entry in std::fs::read_dir(&docs_root).into_iter().flatten() {
         let Ok(entry) = entry else { continue };
@@ -3734,8 +3829,6 @@ pub fn evaluate_doc_gate(
     }
 
     // 5. Prohibited filename substrings (competitor naming) recursively across docs/.
-    let mut all_doc_files = Vec::new();
-    collect_files_recursive(&docs_root, &mut all_doc_files);
     for path in all_doc_files {
         let Some(fname) = path.file_name() else {
             continue;
@@ -3788,6 +3881,17 @@ pub fn evaluate_doc_gate(
         });
     }
 
+    // Hygiene findings attributable solely to exempt documents downgrade to
+    // advisories; the gate fails (and stops) only on blocking findings.
+    let mut violations = partition_exempt_violations(
+        root,
+        &exempt_files,
+        &doc_file_paths,
+        violations,
+        &mut advisories,
+    );
+    hygiene_failed = !violations.is_empty();
+
     if hygiene_failed {
         return DocGateReport {
             passed: false,
@@ -3796,6 +3900,7 @@ pub fn evaluate_doc_gate(
             checked_rules: 0,
             changed_paths,
             violations,
+            advisories,
         };
     }
 
@@ -3984,6 +4089,13 @@ pub fn evaluate_doc_gate(
         }
     }
 
+    let violations = partition_exempt_violations(
+        root,
+        &exempt_files,
+        &doc_file_paths,
+        violations,
+        &mut advisories,
+    );
     let passed = violations.is_empty();
     DocGateReport {
         passed,
@@ -3992,6 +4104,7 @@ pub fn evaluate_doc_gate(
         checked_rules,
         changed_paths,
         violations,
+        advisories,
     }
 }
 
@@ -4057,6 +4170,38 @@ mod tests {
             "surface_rules": []
         }}"#,
             support_dirs_json
+        );
+        std::fs::write(docs_dir.join("manifest.json"), manifest).unwrap();
+    }
+
+    fn write_manifest_exempt_files(docs_dir: &std::path::Path, exempt_files_json: &str) {
+        let manifest = format!(
+            r#"{{
+            "schema_version": 1,
+            "allowed_root_files": ["README.md", "manifest.json"],
+            "tiers": {{
+                "vision": {{
+                    "dir": "docs/vision",
+                    "description": "Vision tier",
+                    "required_files": []
+                }},
+                "features_api": {{
+                    "dir": "docs/features-api",
+                    "description": "Features API tier",
+                    "required_files": []
+                }},
+                "extend": {{
+                    "dir": "docs/extend",
+                    "description": "Extend tier",
+                    "required_files": []
+                }}
+            }},
+            "support_dirs": ["docs/superpowers"],
+            "prohibited_filename_substrings": [],
+            "surface_rules": [],
+            "exempt_files": {}
+        }}"#,
+            exempt_files_json
         );
         std::fs::write(docs_dir.join("manifest.json"), manifest).unwrap();
     }
@@ -6152,6 +6297,168 @@ pub struct AfterAll {}
                 .any(|v| { v.kind == "maintainer_machine_path" && v.path.contains("leak.md") }),
             "expected maintainer_machine_path violation, got {:?}",
             report.violations
+        );
+    }
+
+    #[test]
+    fn exempt_file_machine_path_is_advisory_not_blocking() {
+        // A machine path inside an exempt document downgrades to an
+        // advisory: the gate passes, runs past the hygiene stage, and the
+        // finding is still surfaced on the report.
+        let tmp_dir = tempfile::tempdir().unwrap();
+        let root = tmp_dir.path();
+        let docs_dir = root.join("docs");
+        std::fs::create_dir_all(docs_dir.join("vision")).unwrap();
+        std::fs::create_dir_all(docs_dir.join("features-api")).unwrap();
+        std::fs::create_dir_all(docs_dir.join("extend")).unwrap();
+        std::fs::create_dir_all(docs_dir.join("superpowers").join("plans")).unwrap();
+        write_manifest_exempt_files(&docs_dir, r#"["docs/superpowers/plans/leak.md"]"#);
+        std::fs::write(
+            docs_dir.join("superpowers").join("plans").join("leak.md"),
+            "See /tmp/opencode/semantic-eval.json for the strict receipt.",
+        )
+        .unwrap();
+
+        let report = evaluate_doc_gate(root, None);
+        assert!(
+            report.passed,
+            "exempt finding must not fail the gate: {:?}",
+            report.violations
+        );
+        assert!(report.violations.is_empty());
+        assert_eq!(report.checked_tiers, 3);
+        assert!(
+            report
+                .advisories
+                .iter()
+                .any(|v| { v.kind == "maintainer_machine_path" && v.path.contains("leak.md") }),
+            "expected the finding as an advisory, got {:?}",
+            report.advisories
+        );
+    }
+
+    #[test]
+    fn machine_path_still_blocks_when_a_different_file_is_exempt() {
+        // Control: the exemption is per-file. A machine path in a document
+        // that is not listed still fails the gate.
+        let tmp_dir = tempfile::tempdir().unwrap();
+        let root = tmp_dir.path();
+        let docs_dir = root.join("docs");
+        std::fs::create_dir_all(docs_dir.join("vision")).unwrap();
+        std::fs::create_dir_all(docs_dir.join("features-api")).unwrap();
+        std::fs::create_dir_all(docs_dir.join("extend")).unwrap();
+        std::fs::create_dir_all(docs_dir.join("superpowers").join("plans")).unwrap();
+        write_manifest_exempt_files(&docs_dir, r#"["docs/superpowers/plans/other.md"]"#);
+        std::fs::write(
+            docs_dir.join("superpowers").join("plans").join("leak.md"),
+            "See /tmp/opencode/semantic-eval.json for the strict receipt.",
+        )
+        .unwrap();
+
+        let report = evaluate_doc_gate(root, None);
+        assert!(!report.passed);
+        assert!(
+            report
+                .violations
+                .iter()
+                .any(|v| { v.kind == "maintainer_machine_path" && v.path.contains("leak.md") }),
+            "expected a blocking machine-path violation, got {:?}",
+            report.violations
+        );
+        assert!(report.advisories.is_empty());
+    }
+
+    #[test]
+    fn exempt_unclassified_root_file_is_advisory() {
+        // A root document outside allowed_root_files is normally a
+        // tier-layout failure; listed in exempt_files it is advisory only.
+        let tmp_dir = tempfile::tempdir().unwrap();
+        let root = tmp_dir.path();
+        let docs_dir = root.join("docs");
+        std::fs::create_dir_all(docs_dir.join("vision")).unwrap();
+        std::fs::create_dir_all(docs_dir.join("features-api")).unwrap();
+        std::fs::create_dir_all(docs_dir.join("extend")).unwrap();
+        write_manifest_exempt_files(&docs_dir, r#"["docs/loose.md"]"#);
+        std::fs::write(docs_dir.join("loose.md"), "# Restored record").unwrap();
+
+        let report = evaluate_doc_gate(root, None);
+        assert!(
+            report.passed,
+            "exempt root file must not fail the gate: {:?}",
+            report.violations
+        );
+        assert!(
+            report
+                .advisories
+                .iter()
+                .any(|v| v.kind == "unclassified_root_file"),
+            "expected an unclassified_root_file advisory, got {:?}",
+            report.advisories
+        );
+    }
+
+    #[test]
+    fn directory_holding_only_exempt_files_is_advisory() {
+        // docs/designs holds only exempt documents, so its tier-layout
+        // directory finding is caused solely by their location.
+        let tmp_dir = tempfile::tempdir().unwrap();
+        let root = tmp_dir.path();
+        let docs_dir = root.join("docs");
+        std::fs::create_dir_all(docs_dir.join("vision")).unwrap();
+        std::fs::create_dir_all(docs_dir.join("features-api")).unwrap();
+        std::fs::create_dir_all(docs_dir.join("extend")).unwrap();
+        std::fs::create_dir_all(docs_dir.join("designs")).unwrap();
+        write_manifest_exempt_files(&docs_dir, r#"["docs/designs/a.md"]"#);
+        std::fs::write(docs_dir.join("designs").join("a.md"), "# Verdict").unwrap();
+
+        let report = evaluate_doc_gate(root, None);
+        assert!(
+            report.passed,
+            "exempt-only directory must not fail the gate: {:?}",
+            report.violations
+        );
+        assert!(
+            report
+                .advisories
+                .iter()
+                .any(|v| v.kind == "unclassified_docs_directory"),
+            "expected an unclassified_docs_directory advisory, got {:?}",
+            report.advisories
+        );
+    }
+
+    #[test]
+    fn directory_holding_exempt_and_other_files_still_blocks() {
+        // Control: a directory that also holds a non-exempt document keeps
+        // its blocking tier-layout finding.
+        let tmp_dir = tempfile::tempdir().unwrap();
+        let root = tmp_dir.path();
+        let docs_dir = root.join("docs");
+        std::fs::create_dir_all(docs_dir.join("vision")).unwrap();
+        std::fs::create_dir_all(docs_dir.join("features-api")).unwrap();
+        std::fs::create_dir_all(docs_dir.join("extend")).unwrap();
+        std::fs::create_dir_all(docs_dir.join("designs")).unwrap();
+        write_manifest_exempt_files(&docs_dir, r#"["docs/designs/a.md"]"#);
+        std::fs::write(docs_dir.join("designs").join("a.md"), "# Verdict").unwrap();
+        std::fs::write(docs_dir.join("designs").join("b.md"), "# Other").unwrap();
+
+        let report = evaluate_doc_gate(root, None);
+        assert!(!report.passed);
+        assert!(
+            report
+                .violations
+                .iter()
+                .any(|v| v.kind == "unclassified_docs_directory"),
+            "expected a blocking directory violation, got {:?}",
+            report.violations
+        );
+        assert!(
+            !report
+                .advisories
+                .iter()
+                .any(|v| v.kind == "unclassified_docs_directory"),
+            "directory finding must not downgrade: {:?}",
+            report.advisories
         );
     }
 

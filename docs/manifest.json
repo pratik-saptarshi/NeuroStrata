@@ -10,6 +10,13 @@
     "COGNITIVE_ARCHITECTURE.md",
     "recall.md"
   ],
+  "exempt_files": [
+    "docs/recall.md",
+    "docs/COGNITIVE_ARCHITECTURE.md",
+    "docs/architecture/MEMORY_AGENTS_VERDICT.md",
+    "docs/designs/2026-10-20-argon-k3-panel-verdicts.md",
+    "docs/designs/2026-10-20-reference-system-review-findings.md"
+  ],
   "tiers": {
     "vision": {
       "dir": "docs/vision",

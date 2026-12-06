@@ -14,6 +14,13 @@
 # docs/archive/ afterwards; rewriting that history is out of scope for a
 # documentation check, and the rest of the docs tree is never scanned.
 #
+# Exempt documents (owner ruling, 2026-12-05): a path reference whose target
+# is listed in the `exempt_files` array of docs/manifest.json -- the same
+# manifest the doc_gate honours, so the two checks share one source of
+# truth -- is reported as an advisory and never fails this check. The
+# exemption covers path references only; MCP tool, daemon route, and CLI
+# references are not document defects and keep failing.
+#
 # Registries are read from the tree itself:
 #   MCP tools        src/server.rs (the tools/list schemas and the dispatch
 #                    arms) plus src/synaptic_mesh/tools.rs (the SynapticMesh
@@ -151,6 +158,94 @@ if [ -z "$TOOLS" ] || [ -z "$ROUTES" ] || [ -z "$CLIS" ]; then
   exit 2
 fi
 
+# Exempt document paths from docs/manifest.json (the doc_gate manifest).
+# A missing manifest means no exemptions. The manifest is hand-maintained
+# JSON, so its formatting is not part of the contract: the extraction is
+# structural -- it scans character by character tracking string state and
+# brace/array depth, and collects only the elements of the top-level
+# "exempt_files" array. A nested key of the same name is not the
+# manifest's list (the doc_gate's typed parser ignores it, and this
+# check must not exempt through it), and a duplicate top-level key --
+# which the typed parser rejects outright, honouring no exemptions --
+# yields no exemptions here either, so the two consumers of the manifest
+# cannot diverge. A line-based scan would collect every quoted string
+# sharing the array's lines and exempt documents that were never listed
+# whenever the layout changes.
+# shellcheck disable=SC2016  # awk program: $0 is an awk field, not a shell expansion
+EXEMPT_PATHS="$(
+  if [ -f docs/manifest.json ]; then
+    awk '
+      {
+        line = $0
+        for (i = 1; i <= length(line); i++) {
+          c = substr(line, i, 1)
+          if (instr) {
+            if (esc) {
+              esc = 0
+              token = token c
+            } else if (c == "\\") {
+              esc = 1
+              token = token c
+            } else if (c == "\"") {
+              instr = 0
+              if (inarr) {
+                found[++count] = token
+              } else {
+                laststr = token
+                strdone = 1
+              }
+              token = ""
+            } else {
+              token = token c
+            }
+          } else if (c == "\"") {
+            instr = 1
+            token = ""
+            strdone = 0
+            wantarr = 0
+          } else if (c == " " || c == "\t" || c == "\r") {
+            # Whitespace decides nothing: a pending key survives it.
+          } else if (inarr) {
+            if (c == "[") arrdepth++
+            else if (c == "]") {
+              arrdepth--
+              if (arrdepth == 0) inarr = 0
+            }
+          } else {
+            consumed = 0
+            if (strdone && c == ":") {
+              if (bdepth == 1 && adepth == 0 && laststr == "exempt_files") {
+                keycount++
+                if (keycount == 1) wantarr = 1
+              }
+              consumed = 1
+            }
+            strdone = 0
+            if (!consumed) {
+              if (wantarr && c == "[") {
+                wantarr = 0
+                inarr = 1
+                arrdepth = 1
+              } else {
+                wantarr = 0
+                if (c == "{") bdepth++
+                else if (c == "}") bdepth--
+                else if (c == "[") adepth++
+                else if (c == "]") adepth--
+              }
+            }
+          }
+        }
+      }
+      END {
+        if (keycount == 1) {
+          for (j = 1; j <= count; j++) print found[j]
+        }
+      }
+    ' docs/manifest.json
+  fi
+)"
+
 failures=0
 
 report() {
@@ -159,9 +254,48 @@ report() {
   failures=$((failures + 1))
 }
 
+advise() {
+  # advise <doc> <line> <kind> <reference> <hint> -- like report, but the
+  # reference names an exempt document, so it never increments failures.
+  printf '%s:%s: advisory %s reference: %s (%s)\n' "$1" "$2" "$3" "$4" "$5" >&2
+}
+
 in_list() {
   # in_list <needle> <newline-separated haystack>
   printf '%s\n' "$2" | grep -qxF -- "$1"
+}
+
+normalize_path() {
+  # normalize_path <path> -- lexically resolve "." and ".." components so a
+  # reference written with them compares equal to the canonical tree path.
+  # The existence check above resolves such references through the
+  # filesystem; the exemption comparison is a string match and must resolve
+  # them the same way. Purely lexical (no filesystem access); a ".." that
+  # would climb past the first component is kept, so it can never match a
+  # canonical entry by accident. A trailing slash is preserved.
+  local path="$1" part out=""
+  local -a parts=() stack=()
+  IFS='/' read -ra parts <<<"$path"
+  for part in "${parts[@]}"; do
+    case "$part" in
+      "" | .) ;;
+      ..)
+        if [ "${#stack[@]}" -gt 0 ] && [ "${stack[-1]}" != ".." ]; then
+          unset 'stack[-1]'
+        else
+          stack+=("..")
+        fi
+        ;;
+      *) stack+=("$part") ;;
+    esac
+  done
+  for part in "${stack[@]}"; do
+    out="${out:+$out/}$part"
+  done
+  case "$path" in
+    */) out="$out/" ;;
+  esac
+  printf '%s' "$out"
 }
 
 # path_tokens <line> -- the candidate tree paths a narrative line names.
@@ -209,7 +343,11 @@ check_line() {
     [ -n "$path" ] || continue
     if printf '%s' "$path" | grep -qE "$PATH_DIR_PATTERN"; then
       if [ ! -e "$path" ]; then
-        report "$doc" "$lineno" "path" "$ref" "not present in the tree"
+        if in_list "$(normalize_path "$path")" "$EXEMPT_PATHS"; then
+          advise "$doc" "$lineno" "path" "$ref" "exempt document in docs/manifest.json"
+        else
+          report "$doc" "$lineno" "path" "$ref" "not present in the tree"
+        fi
       fi
     else
       for manifest in $ROOT_MANIFESTS; do
