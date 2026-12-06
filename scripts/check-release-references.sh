@@ -161,11 +161,16 @@ fi
 # Exempt document paths from docs/manifest.json (the doc_gate manifest).
 # A missing manifest means no exemptions. The manifest is hand-maintained
 # JSON, so its formatting is not part of the contract: the extraction is
-# structural -- it locates the "exempt_files" key, starts collecting at
-# the "[" that follows it, scans character by character tracking string
-# state and bracket depth, and stops at the matching "]". A line-based
-# scan would collect every quoted string sharing the array's lines and
-# exempt documents that were never listed whenever the layout changes.
+# structural -- it scans character by character tracking string state and
+# brace/array depth, and collects only the elements of the top-level
+# "exempt_files" array. A nested key of the same name is not the
+# manifest's list (the doc_gate's typed parser ignores it, and this
+# check must not exempt through it), and a duplicate top-level key --
+# which the typed parser rejects outright, honouring no exemptions --
+# yields no exemptions here either, so the two consumers of the manifest
+# cannot diverge. A line-based scan would collect every quoted string
+# sharing the array's lines and exempt documents that were never listed
+# whenever the layout changes.
 # shellcheck disable=SC2016  # awk program: $0 is an awk field, not a shell expansion
 EXEMPT_PATHS="$(
   if [ -f docs/manifest.json ]; then
@@ -183,8 +188,12 @@ EXEMPT_PATHS="$(
               token = token c
             } else if (c == "\"") {
               instr = 0
-              if (inarr) print token
-              else if (token == "exempt_files") key = 1
+              if (inarr) {
+                found[++count] = token
+              } else {
+                laststr = token
+                strdone = 1
+              }
               token = ""
             } else {
               token = token c
@@ -192,21 +201,45 @@ EXEMPT_PATHS="$(
           } else if (c == "\"") {
             instr = 1
             token = ""
+            strdone = 0
+            wantarr = 0
+          } else if (c == " " || c == "\t" || c == "\r") {
+            # Whitespace decides nothing: a pending key survives it.
           } else if (inarr) {
-            if (c == "[") depth++
+            if (c == "[") arrdepth++
             else if (c == "]") {
-              depth--
-              if (depth == 0) inarr = 0
+              arrdepth--
+              if (arrdepth == 0) inarr = 0
             }
-          } else if (key) {
-            if (c == "[") {
-              inarr = 1
-              depth = 1
-              key = 0
-            } else if (c != ":" && c != " " && c != "\t") {
-              key = 0
+          } else {
+            consumed = 0
+            if (strdone && c == ":") {
+              if (bdepth == 1 && adepth == 0 && laststr == "exempt_files") {
+                keycount++
+                if (keycount == 1) wantarr = 1
+              }
+              consumed = 1
+            }
+            strdone = 0
+            if (!consumed) {
+              if (wantarr && c == "[") {
+                wantarr = 0
+                inarr = 1
+                arrdepth = 1
+              } else {
+                wantarr = 0
+                if (c == "{") bdepth++
+                else if (c == "}") bdepth--
+                else if (c == "[") adepth++
+                else if (c == "]") adepth--
+              }
             }
           }
+        }
+      }
+      END {
+        if (keycount == 1) {
+          for (j = 1; j <= count; j++) print found[j]
         }
       }
     ' docs/manifest.json
