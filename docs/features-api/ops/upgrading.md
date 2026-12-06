@@ -36,23 +36,37 @@ written against, and a store it checkpoints may not stay readable by the
 previous engine, so the upgrade is gated:
 
 1. **Prove on a copy.** Build the new binary, then open a *copy* of the
-   production store with it — never the live store first. Verify: opens
-   cleanly, memory counts exactly match the current binary on an identical
-   copy, `doctor` output unchanged, an add/read/delete smoke passes, and a
-   checkpoint + reopen keeps the counts. One trap: with the daemon running,
-   the CLI proxies reads to it over HTTP regardless of the configured store,
-   so stop the daemon or isolate the proof before trusting copy reads.
+   production store with it — never the live store first. Take the copy
+   from a stopped, checkpointed store (or a coordinated backup) with the
+   WAL and sidecar files included; a file copy of a live, writing store
+   can be torn and proves nothing. Verify: opens cleanly, memory counts
+   exactly match the current binary on an identical copy, `doctor` output
+   unchanged, an add/read/delete smoke passes, and a checkpoint + reopen
+   keeps the counts — then open the copy the new engine checkpointed with
+   the *previous* binary and verify the same counts there, so rollback
+   compatibility is proven before cutover, not discovered during it. One
+   trap governs the whole proof, writes included: with the daemon running,
+   the CLI proxies requests to it over HTTP regardless of the configured
+   store, so a proxied delete can delete a production memory and a proxied
+   read silently answers from the live store. Stop the daemon or isolate
+   the proof before trusting any of it.
 2. **Stage the rollback parts before cutover.** Keep the previous binary
    intact, and snapshot the store while the daemon is stopped and
    checkpointed. Verify the snapshot opens under the previous binary.
-3. **Flip and verify.** Point the launcher at the new binary, then verify
-   `doctor`, live counts against the snapshot baseline, and a write smoke
-   that exercises the embedder (a search returning a vector match).
+3. **Flip and verify.** Stop the daemon, point the launcher at the new
+   binary, and restart it — a running daemon keeps executing the binary it
+   loaded, so a launcher change alone switches nothing. Verify the running
+   build is the new binary, then verify `doctor`, live counts against the
+   snapshot baseline, and a write smoke that exercises the embedder (a
+   search returning a vector match).
 4. **Observe.** Hold an observation window before treating the upgrade as
-   settled. Rollback is re-pointing the launcher at the preserved binary;
-   whether the previous binary can also reopen a store the new engine has
-   checkpointed is engine-specific — prove it during step 1, do not assume
-   it.
+   settled. Rollback is re-pointing the launcher at the preserved binary
+   and restarting the daemon; verify it with a vector-match search under
+   the preserved binary, so a runtime mismatch that leaves the embedder
+   down is caught. If the previous binary cannot reopen the checkpointed
+   store (step 1 proves whether it can), restore the staged pre-cutover
+   snapshot instead — the re-point alone is not the fallback for that
+   case.
 
 ### Record: 0.23.0 → 0.23.1 (2026-12-05)
 

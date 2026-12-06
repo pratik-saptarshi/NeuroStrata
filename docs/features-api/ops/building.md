@@ -195,7 +195,10 @@ library or loads it and cannot initialise the embedder, because the linked
 building for an existing deployment, resolve the staged runtime's version
 first, link against it, and treat the build as installable only after a
 search returns a vector match — store checks alone do not exercise the
-embedder.
+embedder. That search must execute through the newly built binary: stop
+the daemon (and any stdio proxies) or use an isolated instance first,
+because a search proxied to an already-running daemon proves the daemon's
+embedder, not the new build's.
 
 ### Choosing the embedding model at setup
 
