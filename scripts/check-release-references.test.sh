@@ -285,5 +285,55 @@ EOF
 write_narrative "$TREE" 'Fixture names `docs/some-other-record.md`.'
 expect_exit "missing non-exempt path still fails beside an exempt list" "$TREE" 1 "unresolved path reference: docs/some-other-record.md"
 
+# A reference written with "." or ".." components names the same document
+# as the canonical path: the filesystem resolves it, so the exemption
+# comparison must too. The same non-canonical form for a document that is
+# NOT listed keeps failing -- normalization must not widen the exemption.
+
+TREE="$WORK/path-exempt-dotdot"
+make_tree "$TREE"
+mkdir -p "$TREE/docs/designs"
+cat >"$TREE/docs/manifest.json" <<'EOF'
+{
+  "schema_version": 1,
+  "exempt_files": [
+    "docs/designs/restored-record.md"
+  ]
+}
+EOF
+# shellcheck disable=SC2016  # literal fixture: backtick names never expand
+write_narrative "$TREE" 'Fixture names `docs/designs/../designs/restored-record.md`.'
+expect_exit "missing exempt document named with .. components is advisory" "$TREE" 0 "advisory path reference: docs/designs/../designs/restored-record.md"
+
+TREE="$WORK/path-exempt-dot"
+make_tree "$TREE"
+mkdir -p "$TREE/docs/designs"
+cat >"$TREE/docs/manifest.json" <<'EOF'
+{
+  "schema_version": 1,
+  "exempt_files": [
+    "docs/designs/restored-record.md"
+  ]
+}
+EOF
+# shellcheck disable=SC2016  # literal fixture: backtick names never expand
+write_narrative "$TREE" 'Fixture names `docs/./designs/restored-record.md`.'
+expect_exit "missing exempt document named with a . component is advisory" "$TREE" 0 "advisory path reference: docs/./designs/restored-record.md"
+
+TREE="$WORK/path-not-exempt-dotdot"
+make_tree "$TREE"
+mkdir -p "$TREE/docs/designs"
+cat >"$TREE/docs/manifest.json" <<'EOF'
+{
+  "schema_version": 1,
+  "exempt_files": [
+    "docs/designs/restored-record.md"
+  ]
+}
+EOF
+# shellcheck disable=SC2016  # literal fixture: backtick names never expand
+write_narrative "$TREE" 'Fixture names `docs/designs/../designs/not-listed.md`.'
+expect_exit "missing non-exempt path named with .. components still fails" "$TREE" 1 "unresolved path reference: docs/designs/../designs/not-listed.md"
+
 printf '\nrelease reference self-test: %d passed, %d failed\n' "$passed" "$failed"
 [ "$failed" -eq 0 ]

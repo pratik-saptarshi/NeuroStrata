@@ -197,6 +197,39 @@ in_list() {
   printf '%s\n' "$2" | grep -qxF -- "$1"
 }
 
+normalize_path() {
+  # normalize_path <path> -- lexically resolve "." and ".." components so a
+  # reference written with them compares equal to the canonical tree path.
+  # The existence check above resolves such references through the
+  # filesystem; the exemption comparison is a string match and must resolve
+  # them the same way. Purely lexical (no filesystem access); a ".." that
+  # would climb past the first component is kept, so it can never match a
+  # canonical entry by accident. A trailing slash is preserved.
+  local path="$1" part out=""
+  local -a parts=() stack=()
+  IFS='/' read -ra parts <<<"$path"
+  for part in "${parts[@]}"; do
+    case "$part" in
+      "" | .) ;;
+      ..)
+        if [ "${#stack[@]}" -gt 0 ] && [ "${stack[-1]}" != ".." ]; then
+          unset 'stack[-1]'
+        else
+          stack+=("..")
+        fi
+        ;;
+      *) stack+=("$part") ;;
+    esac
+  done
+  for part in "${stack[@]}"; do
+    out="${out:+$out/}$part"
+  done
+  case "$path" in
+    */) out="$out/" ;;
+  esac
+  printf '%s' "$out"
+}
+
 # path_tokens <line> -- the candidate tree paths a narrative line names.
 # Everything that is not a path character separates tokens, so trailing prose
 # punctuation never leaks into a reference.
@@ -242,7 +275,7 @@ check_line() {
     [ -n "$path" ] || continue
     if printf '%s' "$path" | grep -qE "$PATH_DIR_PATTERN"; then
       if [ ! -e "$path" ]; then
-        if in_list "$path" "$EXEMPT_PATHS"; then
+        if in_list "$(normalize_path "$path")" "$EXEMPT_PATHS"; then
           advise "$doc" "$lineno" "path" "$ref" "exempt document in docs/manifest.json"
         else
           report "$doc" "$lineno" "path" "$ref" "not present in the tree"
