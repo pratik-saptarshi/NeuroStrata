@@ -8,6 +8,88 @@
 # directory git actually runs hooks from, core.hooksPath honored — one
 # hook text for both install paths, so they cannot drift.)
 
+# ── Guard 1: upstream-push guard ─────────────────────────────────────
+# Venue rule: work happens on the fork. Nothing is pushed to upstream
+# Cognilogical/NeuroStrata by default; an upstream push needs an
+# explicit, specific directive, recorded as a one-shot consent for that
+# remote by scripts/ns-upstream-consent.sh. Default deny is mechanical:
+# it rejects (exit 1) any push whose remote URL's owner/repo path is
+# Cognilogical/NeuroStrata, in any common form and on any host. The fork
+# (pratik-saptarshi/NeuroStrata) and every other remote pass. It runs
+# before everything below, so it holds whether or not neurostrata-mcp is
+# installed and whether or not the task gate is skipped. There is no
+# skip variable: the only exception is the recorded directive, consumed
+# by the push it authorises.
+_ns_remote_name="${1:-}"
+_ns_remote_url="${2:-}"
+if [ -n "$_ns_remote_url" ]; then
+    _ns_path=$(printf '%s' "$_ns_remote_url" | tr '[:upper:]' '[:lower:]')
+    case "$_ns_path" in
+        *://*) _ns_path="${_ns_path#*://}" ;;
+    esac
+    case "$_ns_path" in
+        *@*) _ns_path="${_ns_path#*@}" ;;
+    esac
+    case "$_ns_path" in
+        *:*/*) _ns_path="${_ns_path%%:*}/${_ns_path#*:}" ;;
+    esac
+    _ns_path="${_ns_path%/}"
+    case "$_ns_path" in
+        *.git) _ns_path="${_ns_path%.git}" ;;
+    esac
+    case "$_ns_path" in
+        */cognilogical/neurostrata|cognilogical/neurostrata)
+            # The one exception: a directive recorded for this remote,
+            # unexpired, and consumed by the push it authorises -- so the
+            # consent is per-action, never standing. Written by
+            # scripts/ns-upstream-consent.sh grant. Absent, expired,
+            # mismatched or unparsable all fall through to default deny.
+            _ns_authorised=0
+            _ns_gitdir=$(git rev-parse --git-dir 2>/dev/null || :)
+            [ -n "$_ns_gitdir" ] || _ns_gitdir=.git
+            _ns_consent="${_ns_gitdir}/ns-upstream-consent"
+            if [ -f "$_ns_consent" ]; then
+                _ns_c_remote=""
+                _ns_c_directive=""
+                _ns_c_expires=""
+                while IFS='=' read -r _ns_k _ns_v; do
+                    case "$_ns_k" in
+                        remote) _ns_c_remote="$_ns_v" ;;
+                        directive) _ns_c_directive="$_ns_v" ;;
+                        expires_epoch) _ns_c_expires="$_ns_v" ;;
+                    esac
+                done < "$_ns_consent"
+                case "$_ns_c_expires" in
+                    '' | *[!0-9]*) _ns_c_expires="" ;;
+                esac
+                # The recorded remote may be the bare owner/repo or the
+                # host-qualified path; accept either spelling of it.
+                _ns_match=0
+                if [ -n "$_ns_c_remote" ]; then
+                    case "$_ns_path" in
+                        "$_ns_c_remote" | *"/$_ns_c_remote") _ns_match=1 ;;
+                    esac
+                fi
+                if [ -n "$_ns_c_expires" ] \
+                    && [ "$_ns_match" -eq 1 ] \
+                    && [ "$(date -u +%s)" -lt "$_ns_c_expires" ]; then
+                    echo "upstream-push guard: authorised for this one push by directive: ${_ns_c_directive:-(unnamed)}" >&2
+                    mv "$_ns_consent" "${_ns_consent}.used-$(date -u +%Y%m%dT%H%M%SZ)" 2>/dev/null || :
+                    _ns_authorised=1
+                fi
+            fi
+            if [ "$_ns_authorised" -ne 1 ]; then
+                echo "Push blocked by upstream-push guard: remote '${_ns_remote_name}' points at upstream Cognilogical/NeuroStrata (${_ns_remote_url})." >&2
+                echo "Venue rule: work on the fork (pratik-saptarshi/NeuroStrata). An upstream push needs a specific directive:" >&2
+                echo "  bash scripts/ns-upstream-consent.sh grant --directive '<what and why>' --ttl 1h" >&2
+                exit 1
+            fi
+            ;;
+    esac
+fi
+unset _ns_remote_name _ns_remote_url _ns_path _ns_authorised _ns_gitdir \
+    _ns_consent _ns_c_remote _ns_c_directive _ns_c_expires _ns_match _ns_k _ns_v
+
 command -v neurostrata-mcp >/dev/null 2>&1 || { echo "error: neurostrata-mcp not found — gate NOT run for this push" >&2; exit 1; }
 if [ "$NEUROSTRATA_SKIP_GATE" = "1" ]; then
     echo "NeuroStrata task gate: skipped (NEUROSTRATA_SKIP_GATE=1) — the gate did NOT run for this push" >&2
@@ -93,4 +175,4 @@ if [ ${#PROJECT_GATES[@]} -gt 0 ]; then
 fi
 
 exit 0   # the gate passed and all project guards passed
-# neurostrata-hook-sha256: e959754763e6e392d7ba87078c4b2bad18f9110daec0b2684c3e194088c65f5c
+# neurostrata-hook-sha256: d1a76ab4319d0b214b38bc0a9b64fa3fcc8a9d500a7b290a62628dbe5e932ac8
