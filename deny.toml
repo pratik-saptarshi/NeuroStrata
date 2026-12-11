@@ -4,7 +4,7 @@
 # Posture: licenses not on the allow list below are rejected (cargo-deny's
 # default once an allow list exists); there is no blanket `default = "allow"`.
 # Every exception to a plain permissive policy is enumerated inline with its
-# rationale: the advisory ignores (the quick-xml pair, six unmaintained
+# rationale: the advisory ignores (six unmaintained
 # crates, and the heapless unsound set — each enumerated inline with its
 # rationale and lift condition) and the r-efi license exception.
 # [bans] and [sources] are left at cargo-deny defaults on purpose.
@@ -22,14 +22,15 @@
 # warn level is not expressible. Per-ID ignores keep every other
 # unmaintained crate fail-closed.
 ignore = [
-    # quick-xml 0.37.5 is capped by the ox stack: oxrdfxml 0.2.5 and
-    # sparesults 0.3.5 both require quick-xml ^0.37, so the patched floor
-    # (>= 0.41.0) is unreachable today (WS0 verdict: BLOCKED-UPSTREAM).
-    # Lift condition: remove this ignore when an ox-stack release lets
-    # quick-xml reach >= 0.41.0.
-    { id = "RUSTSEC-2026-0194", reason = "quick-xml capped at ^0.37 by oxrdfxml/sparesults; lift when the ox stack lets quick-xml reach >= 0.41.0" },
-    # Same cap, same lift condition as RUSTSEC-2026-0194 above.
-    { id = "RUSTSEC-2026-0195", reason = "quick-xml capped at ^0.37 by oxrdfxml/sparesults; lift when the ox stack lets quick-xml reach >= 0.41.0" },
+    # The quick-xml pair (RUSTSEC-2026-0194 / RUSTSEC-2026-0195) stood
+    # here until 2026-12-11: oxrdfxml 0.2.5 and sparesults 0.3.5 both
+    # required quick-xml ^0.37, so the patched floor (>= 0.41.0) was
+    # unreachable (WS0 verdict: BLOCKED-UPSTREAM). The lift condition —
+    # an ox-stack release letting quick-xml reach >= 0.41.0 — was met by
+    # the oxigraph 0.5.14 train (sparesults 0.3.6 and oxrdfxml 0.2.6
+    # require quick-xml ^0.42; the lockfile resolves 0.42.0 only), so
+    # both ignores are removed. The matching cargo-audit exception in
+    # .cargo/audit.toml was closed the same day.
     # Unmaintained advisories: no patched version exists for an
     # unmaintained advisory. paste and proc-macro-error2 are transitive
     # only; chrono is a direct dependency of neurostrata-mcp.
