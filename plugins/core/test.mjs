@@ -1,6 +1,7 @@
 import { describe, it, beforeEach, afterEach } from 'node:test'
 import assert from 'node:assert/strict'
 import http from 'node:http'
+import { createHash } from 'node:crypto'
 import {
   readFileSync,
   mkdirSync,
@@ -8,10 +9,17 @@ import {
   rmSync,
   mkdtempSync,
   existsSync,
-  copyFileSync
+  copyFileSync,
+  symlinkSync,
+  lstatSync,
+  renameSync,
+  statSync,
+  utimesSync,
+  readdirSync,
+  realpathSync
 } from 'node:fs'
 import { tmpdir, homedir } from 'node:os'
-import { join, isAbsolute, resolve, dirname } from 'node:path'
+import { join, isAbsolute, relative, resolve, dirname, sep } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { execFileSync as execFileSyncTop, spawn } from 'node:child_process'
 
@@ -117,12 +125,25 @@ function hookSource() {
   ).replace(/\r\n/g, '\n')
 }
 import {
+  buildLayout,
+  canonicalTempDir,
+  fixtureMismatches,
+  insideGit,
+  under,
+  writeMarker
+} from '../../tests/fixtures/root-marker-layout.mjs'
+import {
   resolveConfig,
+  findRootMarker,
+  readHarnessConfig,
+  resolveHookProjectDir,
   resolveProjectRoot,
   findProjectRoot,
   discoverProjectNamespace,
   inspectCodeModeExecution,
   prefetchMemoriesForFile,
+  confirmPrefetchDelivery,
+  restorePrefetchDelivery,
   formatFileTouchRecallBlock,
   getTrackingState,
   resetClientForTesting,
@@ -142,24 +163,73 @@ import {
   isCodeExecTool,
   adapterStatus,
   pendingRecallBlocks,
-  injectedMemoryIds,
-  prefetchedPaths,
+  pendingRecallByCall,
+  prefetchMemoriesForFiles,
+  formatFileTouchRecallBlocks,
+  pendingPrefetchCountForTesting,
+  extractFilePaths,
   cachedTaskInjection,
   cachedSubagentPromptByTask,
-  PREFETCH_LRU_CAP,
+  PREFETCH_MAX_CHARS,
   sessionContextHandler,
+  sessionOwnParent,
+  readActiveTaskId,
   sessionCompactionHandler,
   extractToolName,
   currentSessionEpoch,
   incrementSessionEpoch,
+  resetSessionEpoch,
   extractTurnCandidates,
   postTurnCandidates,
   extractConceptualBridges,
   persistConceptualBridges,
+  mutateSessionFileLocked,
+  __sessionFileLockTest,
   DAEMON_MEMORY_ADVICE_MARKER,
   resetAdvisoryStateForTesting,
   extractDaemonMemoryAdvisory,
-  daemonTokenPath
+  daemonTokenPath,
+  addSessionWorktree,
+  isSessionScopedTool,
+  stampHarnessSessionId,
+  WORKING_SET_MAX_FRAME_BYTES,
+  WORKING_SET_MAX_IDLE_TURNS,
+  WORKING_SET_STUB_MAX_BYTES,
+  WORKING_SET_MAX_ROOTS,
+  WORKING_SET_MAX_YOUNG_GEN,
+  WORKING_SET_MAX_STUBS,
+  WORKING_SET_MAX_TOOL_STUBS,
+  WORKING_SET_MAX_TOOL_DIGESTS,
+  WORKING_SET_MAX_EVENT_IDS,
+  WORKING_SET_MAX_INJECTION_KEYS,
+  WORKING_SET_MAX_ACTIVE_SESSION_BYTES,
+  TOOL_GC_INLINE_THRESHOLD_BYTES,
+  TOOL_GC_HEAD_BYTES,
+  TOOL_GC_TAIL_BYTES,
+  TOOL_GC_STUB_MAX_BYTES,
+  STARTUP_CAPABILITY_TIMEOUT_MS,
+  WORKING_SET_SUMMARY_MAX_BYTES,
+  WORKING_SET_FRAME_OPEN,
+  WORKING_SET_FRAME_CLOSE,
+  WORKING_SET_STRIDE_MARKER,
+  loadWorkingSet,
+  persistWorkingSet,
+  advanceWorkingSetTurn,
+  sweepWorkingSet,
+  evaluateWorkingSetEviction,
+  dehydrateToolOutput,
+  dehydrateRepeatedReadOutput,
+  renderWorkingSetFrame,
+  renderWorkingSetTier0Prefix,
+  upsertWorkingSetFrame,
+  projectWorkingSetMessages,
+  runWorkingSetToolCycle,
+  runWorkingSetContextCycle,
+  runWorkingSetTurnBoundary,
+  markWorkingSetTouches,
+  wsSyncBridges,
+  wsRecallMemoryIds,
+  canonicalToolName
 } from './dist/index.js'
 
 // ──────────────────────────────────────────────────────────────────────
@@ -174,9 +244,21 @@ function makeMockRpcResponse(id, resultObj, errorObj = null) {
   })
 }
 
+// The daemon's `resolved_path`: project-relative with `/` under a root, the
+// path itself outside every root. `root: null` replies without the field.
+function mockResolvedPath(path, root) {
+  const rel = relative(root, path)
+  return rel !== '' && !rel.startsWith('..') && !isAbsolute(rel)
+    ? rel.split(sep).join('/')
+    : path
+}
+
 function createMockDaemonServer({
   returnTask = null,
-  guardReject = false
+  guardReject = false,
+  root = process.cwd(),
+  ledger = null,
+  oldPlanner = false
 } = {}) {
   const counters = {
     memoriesForFile: 0,
@@ -184,6 +266,7 @@ function createMockDaemonServer({
     guardValidate: 0,
     taskCandidates: 0,
     memoriesForFilePaths: [],
+    contextPlanArgs: [],
     guardArgs: [],
     taskListArgs: []
   }
@@ -224,25 +307,46 @@ function createMockDaemonServer({
             })
             return
           }
-          if (name === 'neurostrata_memories_for_file') {
-            counters.memoriesForFile++
+          if (
+            name === 'neurostrata_memories_for_file' ||
+            name === 'neurostrata_context_plan'
+          ) {
             const args = params.arguments ?? {}
-            if (typeof args.path === 'string')
-              counters.memoriesForFilePaths.push(args.path)
+            if (name === 'neurostrata_context_plan')
+              counters.contextPlanArgs.push(args)
+            const paths =
+              name === 'neurostrata_context_plan'
+                ? (args.files ?? [])
+                : [args.path].filter((p) => typeof p === 'string')
+            counters.memoriesForFile += paths.length
+            counters.memoriesForFilePaths.push(...paths)
+            const bodyFor = (path) => ({
+              ...(root !== null
+                ? { resolved_path: mockResolvedPath(path, root) }
+                : {}),
+              memories: [
+                {
+                  id: 'mem-rule-1',
+                  valid_from: '2026-01-01T00:00:00Z',
+                  memory_type: 'rule',
+                  content: 'Always claim a task before editing files.',
+                  delivery_key: 'mem-rule-1#abc'
+                }
+              ]
+            })
             respond({
               content: [
                 {
                   type: 'text',
-                  text: JSON.stringify({
-                    hits: [
-                      {
-                        id: 'mem-rule-1',
-                        valid_from: '2026-01-01T00:00:00Z',
-                        memory_type: 'rule',
-                        content: 'Always claim a task before editing files.'
-                      }
-                    ]
-                  })
+                  text: JSON.stringify(
+                    name !== 'neurostrata_context_plan'
+                      ? bodyFor(args.path)
+                      : oldPlanner
+                        ? { items: [] }
+                        : ledger
+                          ? mockLedgerReply(ledger, args, bodyFor)
+                          : fileTouchReply(args, bodyFor)
+                  )
                 }
               ]
             })
@@ -330,10 +434,54 @@ function createMockDaemonServer({
   })
 }
 
+/** The daemon's file_touch reply: one entry per file, holding the body
+ *  `bodyFor(path)` neurostrata_memories_for_file would answer it. */
+function fileTouchReply(args, bodyFor) {
+  return {
+    files: (args.files ?? []).map((path) => ({ path, ...bodyFor(path) }))
+  }
+}
+
+/** A file_touch reply as DeliveredLedger shapes it, in `ledger` (a Map by
+ *  session): memories the session holds are left out, forget_request gives
+ *  keys back, and a request given up before its reply records nothing. */
+function mockLedgerReply(ledger, args, bodyFor) {
+  const st = ledger.get(args.session_id) ?? {
+    delivered: new Set(),
+    givenUp: new Set(),
+    recorded: new Map()
+  }
+  ledger.set(args.session_id, st)
+  st.pending ??= new Map()
+  for (const r of [args.forget_request ?? []].flat()) {
+    const keys = st.recorded.get(r)
+    if (keys) for (const k of keys) st.delivered.delete(k)
+    else st.givenUp.add(r)
+    st.pending.delete(r)
+  }
+  // A pending call's keys count once it is settled.
+  for (const r of args.settled ?? []) {
+    for (const k of st.pending.get(r) ?? []) st.delivered.add(k)
+    st.pending.delete(r)
+  }
+  const files = (args.files ?? []).map((path) => {
+    const body = bodyFor(path)
+    const memories = (body.memories ?? []).filter(
+      (m) => !st.delivered.has(m.delivery_key)
+    )
+    return { path, ...body, memories }
+  })
+  const sent = files.flatMap((f) => f.memories.map((m) => m.delivery_key))
+  if (!st.givenUp.has(args.request_id)) {
+    if (args.pending && args.request_id) st.pending.set(args.request_id, sent)
+    else for (const k of sent) st.delivered.add(k)
+    if (args.request_id) st.recorded.set(args.request_id, sent)
+  }
+  return { files }
+}
+
 function resetModuleState() {
   resetClientForTesting()
-  prefetchedPaths.clear()
-  injectedMemoryIds.clear()
   cachedTaskInjection.clear()
   pendingRecallBlocks.length = 0
 }
@@ -371,19 +519,40 @@ afterEach(() => {
 
 describe('resolveConfig namespace priority (never hardcodes NeuroStrata)', () => {
   it('preserves a namespace containing spaces for MCP routing', () => {
-    assert.equal(resolveConfig({ namespace: 'My Project' }).namespace, 'My Project')
+    assert.equal(
+      resolveConfig({ namespace: 'My Project' }, '/tmp/opencode').namespace,
+      'My Project'
+    )
   })
 
   it('pluginConfig.namespace wins', () => {
-    const cfg = resolveConfig({ namespace: 'cfg-ns', strictMode: false })
+    const cfg = resolveConfig(
+      { namespace: 'cfg-ns', strictMode: false },
+      '/tmp/opencode'
+    )
     assert.equal(cfg.namespace, 'cfg-ns')
   })
 
   it('env NEUROSTRATA_NAMESPACE is second priority', () => {
     process.env.NEUROSTRATA_NAMESPACE = 'env-ns'
     try {
-      const cfg = resolveConfig({ strictMode: false })
+      const cfg = resolveConfig({ strictMode: false }, '/tmp/opencode')
       assert.equal(cfg.namespace, 'env-ns')
+    } finally {
+      delete process.env.NEUROSTRATA_NAMESPACE
+    }
+  })
+
+  it('env NEUROSTRATA_NAMESPACE is normalized like the CLI (issue #378 F2)', () => {
+    process.env.NEUROSTRATA_NAMESPACE = '"alpha"'
+    try {
+      assert.equal(resolveConfig({}, '/tmp/opencode').namespace, 'alpha')
+      process.env.NEUROSTRATA_NAMESPACE = "'beta'"
+      assert.equal(resolveConfig({}, '/tmp/opencode').namespace, 'beta')
+      // A value that is not a namespace is ignored, not passed to the daemon.
+      process.env.NEUROSTRATA_NAMESPACE = '$NS; rm -rf /'
+      const cfg = resolveConfig({}, '/tmp/opencode')
+      assert.notEqual(cfg.namespace, '$NS; rm -rf /')
     } finally {
       delete process.env.NEUROSTRATA_NAMESPACE
     }
@@ -413,6 +582,38 @@ describe('resolveConfig namespace priority (never hardcodes NeuroStrata)', () =>
   })
 })
 
+describe('startup capability negotiation timeout', () => {
+  it('probes with STARTUP_CAPABILITY_TIMEOUT_MS, not the full request timeout', async () => {
+    // A server that accepts the request and never answers: only the probe
+    // timeout can end the wait, so the elapsed time proves which was used.
+    const server = http.createServer(() => {})
+    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
+    const { port } = server.address()
+    try {
+      resetClientForTesting()
+      const started = Date.now()
+      await initialize({
+        config: {
+          namespace: 'ns-startup-probe',
+          endpoint: `http://127.0.0.1:${port}/mcp`,
+          bearerToken: 'tok',
+          requestTimeoutMs: 5000
+        },
+        hooks: {}
+      })
+      const elapsed = Date.now() - started
+      assert.ok(
+        elapsed < STARTUP_CAPABILITY_TIMEOUT_MS * 4,
+        `startup probe capped (${elapsed}ms) instead of the 5000ms request timeout`
+      )
+    } finally {
+      resetModuleState()
+      server.closeAllConnections?.()
+      server.close()
+    }
+  })
+})
+
 describe('findProjectRoot / discoverProjectNamespace', () => {
   const tmpRoot = '/tmp/opencode/core-fs-test'
 
@@ -439,6 +640,451 @@ describe('findProjectRoot / discoverProjectNamespace', () => {
     const dir = join(tmpRoot, 'no-ns-dir')
     mkdirSync(join(dir, '.git'), { recursive: true })
     assert.equal(discoverProjectNamespace(dir), 'no-ns-dir')
+  })
+})
+
+describe('project root marker and namespace order', () => {
+  const made = []
+  const tempDir = () => {
+    const dir = canonicalTempDir('ns-core-marker-')
+    made.push(dir)
+    return dir
+  }
+  afterEach(() => {
+    while (made.length) rmSync(made.pop(), { recursive: true, force: true })
+  })
+
+  it('marker fixture cases match', () => {
+    assert.deepEqual(fixtureMismatches(findRootMarker), [])
+  })
+
+  it('findRootMarker finds none for a relative path', () => {
+    assert.equal(findRootMarker('src'), null)
+    assert.equal(findRootMarker('.'), null)
+  })
+
+  it('the main-checkout walk stops at a directory symlink', async (t) => {
+    const base = tempDir()
+    buildLayout(base, [
+      'repo git-dir',
+      'repo marker:example-project',
+      'repo/.git/worktrees/wt commondir:../..',
+      'wt git-file:../repo/.git/worktrees/wt',
+      'wt/pkg/x',
+      'other git-dir',
+      'other/pkg marker:unrelated',
+      'other/pkg/x'
+    ])
+    const { symlinkSync } = await import('node:fs')
+    const link = join(under(base, 'repo'), 'pkg')
+    try {
+      symlinkSync(
+        under(base, 'other/pkg'),
+        link,
+        process.platform === 'win32' ? 'junction' : 'dir'
+      )
+    } catch (err) {
+      t.skip(`symlink creation not permitted: ${err.message}`)
+      return
+    }
+    const from = join(under(base, 'wt/pkg'), 'x')
+    assert.equal(findRootMarker(from)?.namespace, 'example-project')
+    assert.equal(
+      resolveConfig({ namespace: 'cfg-ns' }, from).namespace,
+      'example-project'
+    )
+  })
+
+  it('resolveConfig puts marker first', () => {
+    const base = tempDir()
+    buildLayout(base, ['repo git-dir', 'repo/sub'])
+    const sub = under(base, 'repo/sub')
+    process.env.NEUROSTRATA_NAMESPACE = 'env-ns'
+    try {
+      writeMarker(under(base, 'repo'), 'from-marker')
+      assert.equal(
+        resolveConfig({ namespace: 'cfg-ns' }, sub).namespace,
+        'from-marker'
+      )
+      rmSync(join(under(base, 'repo'), '.NeuroStrata', 'config.json'))
+      assert.equal(
+        resolveConfig({ namespace: 'cfg-ns' }, sub).namespace,
+        'cfg-ns'
+      )
+      assert.equal(resolveConfig({}, sub).namespace, 'env-ns')
+    } finally {
+      delete process.env.NEUROSTRATA_NAMESPACE
+    }
+    assert.equal(resolveConfig({}, sub).namespace, 'repo')
+  })
+
+  it('findProjectRoot pass 2 never accepts the home folder', (t) => {
+    const base = tempDir()
+    if (insideGit(base))
+      return t.skip('the temp folder is inside a git checkout')
+    buildLayout(base, ['home neurostrata-dir', 'home/proj/sub'])
+    const home = under(base, 'home')
+    const found = findProjectRoot(under(base, 'home/proj/sub'), home)
+    assert.notEqual(found, home)
+    // A marker in a folder below home is still a root.
+    writeMarker(under(base, 'home/proj'), 'example-project')
+    assert.equal(
+      findProjectRoot(under(base, 'home/proj/sub'), home),
+      under(base, 'home/proj')
+    )
+  })
+
+  it('findProjectRoot pass 2 keeps nearest .NeuroStrata without a marker', (t) => {
+    const base = tempDir()
+    if (insideGit(base))
+      return t.skip('the temp folder is inside a git checkout')
+    buildLayout(base, ['a neurostrata-dir', 'a/b neurostrata-dir', 'a/b/c'])
+    assert.equal(findProjectRoot(under(base, 'a/b/c')), under(base, 'a/b'))
+    // A valid marker further up is preferred over a nearer bare .NeuroStrata.
+    writeMarker(under(base, 'a'), 'example-project')
+    assert.equal(findProjectRoot(under(base, 'a/b/c')), under(base, 'a'))
+  })
+
+  it('readHarnessConfig reads each harness file, the main checkout last', () => {
+    const base = tempDir()
+    buildLayout(base, [
+      'repo git-dir',
+      'repo/.git/worktrees/wt commondir:../..',
+      'wt git-file:../repo/.git/worktrees/wt'
+    ])
+    const repo = under(base, 'repo')
+    mkdirSync(join(repo, '.NeuroStrata', 'plugins', 'claude'), {
+      recursive: true
+    })
+    writeFileSync(
+      join(repo, '.NeuroStrata', 'plugins', 'claude', 'neurostrata.json'),
+      JSON.stringify({ id: 'neurostrata-claude', namespace: 'example-project' })
+    )
+    mkdirSync(join(repo, '.opencode'), { recursive: true })
+    writeFileSync(
+      join(repo, '.opencode', 'neurostrata-plugin.json'),
+      JSON.stringify({ neurostrata: { namespace: 'from-opencode' } })
+    )
+    assert.deepEqual(readHarnessConfig('claude', repo), {
+      namespace: 'example-project'
+    })
+    assert.deepEqual(readHarnessConfig('opencode', join(repo, 'src')), {
+      namespace: 'from-opencode'
+    })
+    // A linked worktree without configs of its own uses the main checkout's.
+    assert.deepEqual(readHarnessConfig('claude', under(base, 'wt')), {
+      namespace: 'example-project'
+    })
+    assert.deepEqual(readHarnessConfig('codex', repo), {})
+    assert.deepEqual(readHarnessConfig('unknown', repo), {})
+    // The session checkout answers first: a shared runner's install root must
+    // not override this project's config (issue #378 F5).
+    buildLayout(base, ['other git-dir'])
+    const other = under(base, 'other')
+    mkdirSync(join(other, '.NeuroStrata', 'plugins', 'claude'), {
+      recursive: true
+    })
+    writeFileSync(
+      join(other, '.NeuroStrata', 'plugins', 'claude', 'neurostrata.json'),
+      JSON.stringify({ namespace: 'from-other' })
+    )
+    const runnerDir = join(repo, '.NeuroStrata', 'plugins', 'claude')
+    assert.deepEqual(readHarnessConfig('claude', other, runnerDir), {
+      namespace: 'from-other'
+    })
+    // With no config of its own, the session checkout falls back to the
+    // runner's install root (the legitimate use of runnerDir).
+    buildLayout(base, ['bare git-dir'])
+    assert.deepEqual(
+      readHarnessConfig('claude', under(base, 'bare'), runnerDir),
+      {
+        namespace: 'example-project'
+      }
+    )
+    assert.deepEqual(readHarnessConfig('claude', other), {
+      namespace: 'from-other'
+    })
+    // A runner folder that is not an install, or another harness's, is skipped.
+    assert.deepEqual(readHarnessConfig('claude', other, join(repo, 'src')), {
+      namespace: 'from-other'
+    })
+    assert.deepEqual(readHarnessConfig('codex', other, runnerDir), {})
+    writeFileSync(
+      join(repo, '.NeuroStrata', 'plugins', 'claude', 'neurostrata.json'),
+      JSON.stringify({ namespace: '$NS' })
+    )
+    assert.deepEqual(readHarnessConfig('claude', repo), {})
+  })
+
+  it('readHarnessConfig fails closed on an unreadable config (issue #378 F9)', () => {
+    const base = tempDir()
+    buildLayout(base, ['repo git-dir'])
+    const repo = under(base, 'repo')
+    const configDir = join(repo, '.NeuroStrata', 'plugins', 'claude')
+    mkdirSync(configDir, { recursive: true })
+    const config = join(configDir, 'neurostrata.json')
+    writeFileSync(config, '{ broken json')
+    const errors = []
+    const originalError = console.error
+    console.error = (line) => errors.push(String(line))
+    try {
+      assert.throws(
+        () => readHarnessConfig('claude', repo),
+        /could not be read/
+      )
+      assert.ok(
+        errors.some(
+          (line) => line.includes(config) && line.includes('valid JSON')
+        ),
+        `unreadable config must be reported on stderr; saw ${JSON.stringify(errors)}`
+      )
+      // A missing config stays a normal miss, not a fail-closed error.
+      rmSync(config)
+      assert.deepEqual(readHarnessConfig('claude', repo), {})
+    } finally {
+      console.error = originalError
+    }
+  })
+
+  it('resolveHookProjectDir: CLAUDE_PROJECT_DIR, then the SessionStart folder, then cwd', () => {
+    const base = tempDir()
+    buildLayout(base, [
+      'repo git-dir',
+      'repo neurostrata-dir',
+      'repo/packages/api'
+    ])
+    const repo = under(base, 'repo')
+    const api = under(base, 'repo/packages/api')
+    const event = { session_id: 's1', cwd: api, hook_event_name: 'PreToolUse' }
+    assert.equal(
+      resolveHookProjectDir('claude', event, { CLAUDE_PROJECT_DIR: repo }),
+      repo
+    )
+    assert.equal(resolveHookProjectDir('claude', event, {}), api)
+    assert.equal(
+      resolveHookProjectDir(
+        'claude',
+        { ...event, cwd: repo, hook_event_name: 'SessionStart' },
+        {}
+      ),
+      repo
+    )
+    assert.equal(resolveHookProjectDir('claude', event, {}), repo)
+    assert.equal(
+      resolveHookProjectDir('claude', { ...event, session_id: 's2' }, {}),
+      api
+    )
+    // Other harnesses follow the event's folder.
+    assert.equal(
+      resolveHookProjectDir('codex', event, { CLAUDE_PROJECT_DIR: repo }),
+      api
+    )
+  })
+
+  it('resolveHookProjectDir: a session in the home folder writes no session file there', () => {
+    // The stand-in home holds `.git` so the walk stops there: without it the
+    // walk would reach the real home folder above the temp folder.
+    const home = tempDir()
+    mkdirSync(join(home, '.git'), { recursive: true })
+    mkdirSync(join(home, '.NeuroStrata'), { recursive: true })
+    const start = {
+      session_id: 's1',
+      cwd: home,
+      hook_event_name: 'SessionStart'
+    }
+    assert.equal(resolveHookProjectDir('claude', start, {}, home), home)
+    assert.equal(
+      existsSync(join(home, '.NeuroStrata', 'active_session.json')),
+      false
+    )
+    const later = { ...start, hook_event_name: 'PreToolUse' }
+    assert.equal(resolveHookProjectDir('claude', later, {}, home), home)
+  })
+
+  it('resolveHookProjectDir: a later SessionStart keeps the recorded folder', () => {
+    const base = tempDir()
+    buildLayout(base, [
+      'repo git-dir',
+      'repo neurostrata-dir',
+      'repo/packages/api'
+    ])
+    const repo = under(base, 'repo')
+    const api = under(base, 'repo/packages/api')
+    const start = {
+      session_id: 's1',
+      cwd: repo,
+      hook_event_name: 'SessionStart'
+    }
+    assert.equal(resolveHookProjectDir('claude', start, {}), repo)
+    // Resume, clear or compact after a `cd`: the session's folder stays.
+    assert.equal(
+      resolveHookProjectDir('claude', { ...start, cwd: api }, {}),
+      repo
+    )
+    assert.equal(
+      resolveHookProjectDir(
+        'claude',
+        { ...start, cwd: api, hook_event_name: 'PreToolUse' },
+        {}
+      ),
+      repo
+    )
+    const sessionPath = join(repo, '.NeuroStrata', 'active_session.json')
+    const state = JSON.parse(readFileSync(sessionPath, 'utf8'))
+    assert.deepEqual(state.claude_session_dirs, { s1: repo })
+  })
+
+  it('resolveHookProjectDir: a session file that cannot be parsed is left alone', () => {
+    const base = tempDir()
+    buildLayout(base, ['repo git-dir', 'repo neurostrata-dir'])
+    const repo = under(base, 'repo')
+    const sessionPath = join(repo, '.NeuroStrata', 'active_session.json')
+    writeFileSync(sessionPath, '{ half a fi')
+    const start = {
+      session_id: 's1',
+      cwd: repo,
+      hook_event_name: 'SessionStart'
+    }
+    assert.equal(resolveHookProjectDir('claude', start, {}), repo)
+    assert.equal(readFileSync(sessionPath, 'utf8'), '{ half a fi')
+  })
+
+  it('resolveHookProjectDir refuses linked session state (issue #378 F8)', (t) => {
+    const base = tempDir()
+    buildLayout(base, ['repo git-dir', 'repo neurostrata-dir', 'elsewhere'])
+    const repo = under(base, 'repo')
+    const outside = under(base, 'elsewhere')
+    mkdirSync(outside, { recursive: true })
+    const stateDir = join(repo, '.NeuroStrata')
+    const sessionPath = join(stateDir, 'active_session.json')
+    const start = {
+      session_id: 's1',
+      cwd: repo,
+      hook_event_name: 'SessionStart'
+    }
+
+    // A symlinked `.NeuroStrata` can point at another checkout's state.
+    const linkedState = join(outside, 'linked-state')
+    mkdirSync(linkedState, { recursive: true })
+    rmSync(stateDir, { recursive: true, force: true })
+    try {
+      symlinkSync(
+        linkedState,
+        stateDir,
+        process.platform === 'win32' ? 'junction' : 'dir'
+      )
+    } catch (err) {
+      t.skip(`symlink creation not permitted: ${err.message}`)
+      return
+    }
+    assert.equal(resolveHookProjectDir('claude', start, {}), repo)
+    assert.equal(existsSync(join(linkedState, 'active_session.json')), false)
+
+    // A symlinked session file must not be read or replaced either.
+    rmSync(stateDir, { recursive: true, force: true })
+    mkdirSync(stateDir, { recursive: true })
+    const outsideFile = join(outside, 'active_session.json')
+    const originalState = JSON.stringify({
+      claude_session_dirs: { s1: outside }
+    })
+    writeFileSync(outsideFile, originalState)
+    try {
+      symlinkSync(outsideFile, sessionPath, 'file')
+    } catch (err) {
+      t.skip(`file symlink creation not permitted: ${err.message}`)
+      return
+    }
+    assert.equal(
+      resolveHookProjectDir(
+        'claude',
+        { ...start, hook_event_name: 'PreToolUse' },
+        {}
+      ),
+      repo
+    )
+    // Byte-for-byte: a Windows path's backslashes are JSON-escaped, so a
+    // substring check on the raw path would fail even with no rewrite.
+    assert.equal(readFileSync(outsideFile, 'utf8'), originalState)
+  })
+
+  it('an unreadable marker is skipped with one warning naming the file', () => {
+    const base = tempDir()
+    buildLayout(base, [
+      'repo git-dir',
+      'repo marker-text:{"version": 1.0, "namespace": "example-project"}'
+    ])
+    const repo = under(base, 'repo')
+    const lines = []
+    const original = console.error
+    console.error = (...args) => lines.push(args.join(' '))
+    try {
+      assert.equal(findRootMarker(repo), null)
+      assert.equal(findRootMarker(repo), null)
+      assert.equal(
+        resolveConfig({ namespace: 'from-config' }, repo).namespace,
+        'from-config'
+      )
+    } finally {
+      console.error = original
+    }
+    const file = join(repo, '.NeuroStrata', 'config.json')
+    assert.equal(lines.length, 1, JSON.stringify(lines))
+    assert.ok(lines[0].includes(file), lines[0])
+  })
+})
+
+describe('claim scope from a linked worktree', () => {
+  it('recognizes task_claim and get_snapshot in each tool spelling', () => {
+    for (const name of [
+      'neurostrata_task_claim',
+      'mcp__neurostrata__neurostrata_task_claim',
+      'neurostrata_neurostrata_get_snapshot',
+      'neurostrata.neurostrata_get_snapshot'
+    ]) {
+      assert.equal(isSessionScopedTool(name), true, name)
+    }
+    for (const name of [
+      'neurostrata_task_update',
+      'xneurostrata_task_claim',
+      'Read'
+    ]) {
+      assert.equal(isSessionScopedTool(name), false, name)
+    }
+  })
+
+  it('passes the session folder as worktree only when the call names no root', () => {
+    const args = { id: 'example-project-1' }
+    assert.equal(
+      addSessionWorktree('neurostrata_task_claim', args, '/wt'),
+      true
+    )
+    assert.equal(args.worktree, '/wt')
+    for (const key of ['worktree', 'project_root', 'cwd']) {
+      const own = { [key]: '/own' }
+      assert.equal(
+        addSessionWorktree('neurostrata_task_claim', own, '/wt'),
+        false
+      )
+      assert.deepEqual(own, { [key]: '/own' })
+    }
+    const other = {}
+    assert.equal(
+      addSessionWorktree('neurostrata_task_update', other, '/wt'),
+      false
+    )
+    assert.deepEqual(other, {})
+  })
+
+  it('the Claude PreToolUse reply carries the worktree in updatedInput', async () => {
+    const out = await handleHookEvent({
+      hook_event_name: 'PreToolUse',
+      tool_name: 'mcp__neurostrata__neurostrata_task_claim',
+      tool_input: { id: 'example-project-1', namespace: 'example-project' }
+    })
+    const input = out.hookSpecificOutput.updatedInput
+    assert.equal(typeof input.worktree, 'string')
+    assert.notEqual(input.worktree, '')
+    assert.equal(input.id, 'example-project-1')
   })
 })
 
@@ -605,7 +1251,7 @@ describe('handleHookEvent / handleClaudeHookEvent alias', () => {
         tool_input: target
       })
     })
-    assert.equal(out.continue, true)
+    assert.equal(out.continue, undefined) // #368 F3: no continue on PreToolUse
     assert.equal(out.hookSpecificOutput.permissionDecision, 'allow')
     assert.ok(target.prompt.includes('### NeuroStrata Task & Graph Context'))
   })
@@ -631,7 +1277,7 @@ describe('handleHookEvent / handleClaudeHookEvent alias', () => {
         tool_name: 'read',
         tool_input: { file_path: 'src/foo.ts' }
       })
-      assert.equal(out.continue, true)
+      assert.equal(out.continue, undefined) // #368 F3: no continue on PreToolUse
       assert.equal(out.hookSpecificOutput.permissionDecision, 'allow')
       assert.ok(
         out.systemMessage.includes(
@@ -657,7 +1303,7 @@ describe('handleHookEvent / handleClaudeHookEvent alias', () => {
         tool_input: { file_path: 'src/foo.ts' }
       })
     })
-    assert.equal(out.continue, true)
+    assert.equal(out.continue, undefined) // #368 F3: no continue on PreToolUse
     assert.equal(out.hookSpecificOutput.permissionDecision, 'allow')
     assert.equal(out.systemMessage, undefined)
   })
@@ -750,6 +1396,87 @@ describe('resolveActiveTaskFromDaemon', () => {
       )
       // Second call re-queries (function always queries) but cache holds the injection.
       assert.equal(counters.taskList, 1)
+    } finally {
+      server.close()
+      resetModuleState()
+    }
+  })
+
+  it('the pre-edit hook lists tasks without the prompt block; a subagent call still gets the block', async () => {
+    const { server, url, counters } = await createMockDaemonServer()
+    try {
+      await initialize({
+        config: {
+          namespace: 'ns',
+          endpoint: url,
+          bearerToken: 'tok',
+          strictMode: true,
+          requestTimeoutMs: 2000
+        },
+        tool: { hook: async () => {} },
+        hooks: {}
+      })
+      // The daemon builds the block with one search per in-progress task, so
+      // a hook that only needs the active task id must not ask for it.
+      await handleHookEvent({
+        hook_event_name: 'PreToolUse',
+        tool_name: 'Bash',
+        tool_input: { command: 'cargo build' }
+      })
+      assert.equal(counters.taskList, 1)
+      assert.equal(counters.taskListArgs[0].include_prompt_injection, false)
+      assert.equal(counters.guardArgs[0].active_task_id, 'task-d1')
+
+      // The lean answer is not kept as "this task has no block".
+      const out = await handleHookEvent({
+        hook_event_name: 'PreToolUse',
+        tool_name: 'Task',
+        tool_input: { prompt: 'do the work' }
+      })
+      assert.equal(counters.taskList, 2)
+      assert.notEqual(counters.taskListArgs[1].include_prompt_injection, false)
+      assert.ok(
+        out.hookSpecificOutput.updatedInput.prompt.includes(
+          '### Injected daemon context'
+        )
+      )
+    } finally {
+      server.close()
+      resetModuleState()
+    }
+  })
+
+  it('OpenCode execute.before: an edit lists tasks without the block; a later subagent call still gets it', async () => {
+    const { server, url, counters } = await createMockDaemonServer()
+    try {
+      let beforeExecFn = null
+      await initialize({
+        config: {
+          namespace: 'ns',
+          endpoint: url,
+          bearerToken: 'tok',
+          strictMode: true,
+          requestTimeoutMs: 2000
+        },
+        hooks: {
+          beforeToolExec: async (fn) => {
+            beforeExecFn = fn
+          }
+        }
+      })
+      await beforeExecFn({ tool: 'bash', input: { command: 'cargo build' } })
+      assert.equal(counters.taskList, 1)
+      assert.equal(counters.taskListArgs[0].include_prompt_injection, false)
+      assert.equal(counters.guardArgs[0].active_task_id, 'task-d1')
+
+      const subagentInput = { prompt: 'do the work' }
+      await beforeExecFn({ tool: 'task', input: subagentInput })
+      assert.equal(counters.taskList, 2)
+      assert.notEqual(counters.taskListArgs[1].include_prompt_injection, false)
+      assert.ok(
+        subagentInput.prompt.includes('### Injected daemon context'),
+        `subagent prompt must carry the block, got ${subagentInput.prompt}`
+      )
     } finally {
       server.close()
       resetModuleState()
@@ -982,51 +1709,567 @@ describe('formatFileTouchRecallBlock', () => {
   })
 })
 
-describe('prefetchMemoriesForFile LRU + dedup', () => {
-  it('queries once per path, dedupes injected memories across paths, caps LRU', async () => {
-    const { server, url, counters } = await createMockDaemonServer()
+describe('file touch through context_plan', () => {
+  async function touchDaemon(opts, projectDir) {
+    const mock = await createMockDaemonServer(opts)
+    resetClientForTesting()
+    await initialize({
+      config: {
+        namespace: 'pref-ns',
+        endpoint: mock.url,
+        bearerToken: 'tok',
+        strictMode: false,
+        requestTimeoutMs: 2000
+      },
+      ...(projectDir ? { projectDir } : {}),
+      tool: { hook: async () => {} },
+      hooks: {}
+    })
+    return mock
+  }
+
+  it('an older daemon still recalls the first file', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'ns-core-old-'))
+    mkdirSync(join(root, '.NeuroStrata'))
+    const { server, counters } = await touchDaemon({ oldPlanner: true }, root)
     try {
-      const ctx = {
+      const recalls = await prefetchMemoriesForFiles(
+        'pref-ns',
+        ['src/foo.ts', 'src/bar.ts'],
+        { sessionId: 's-old' }
+      )
+      assert.deepEqual(
+        recalls.map((r) => [r.path, r.snippets.length]),
+        [['src/foo.ts', 1]]
+      )
+      assert.equal(counters.contextPlanArgs.length, 1)
+      assert.equal(counters.memoriesForFile, 3, '2 planned + 1 looked up')
+    } finally {
+      server.close()
+      resetModuleState()
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('gives back the keys of a recall the guard denied', async () => {
+    const { server, counters } = await touchDaemon({ ledger: new Map() })
+    try {
+      const [first] = await prefetchMemoriesForFiles(
+        'pref-ns',
+        ['src/foo.ts'],
+        {
+          sessionId: 's1'
+        }
+      )
+      // An overlapping touch of the same path, deduplicated by the daemon,
+      // must not take the first touch's keys.
+      const [second] = await prefetchMemoriesForFiles(
+        'pref-ns',
+        ['src/foo.ts'],
+        {
+          sessionId: 's1'
+        }
+      )
+      await restorePrefetchDelivery('pref-ns', [first])
+      const back = counters.contextPlanArgs[2]
+      assert.deepEqual(back.files, [])
+      assert.equal(back.session_id, 's1')
+      // By request: only what the denied call recorded is taken back.
+      assert.deepEqual(back.forget_request, [first.request])
+      // Already given back: nothing more is sent.
+      await restorePrefetchDelivery('pref-ns', [first])
+      await restorePrefetchDelivery('pref-ns', [second].filter(Boolean))
+      assert.equal(counters.contextPlanArgs.length, 3)
+    } finally {
+      server.close()
+      resetModuleState()
+    }
+  })
+
+  it('drops an unconfirmed pending delivery when the session epoch resets', async () => {
+    const { server } = await touchDaemon({ ledger: new Map() })
+    try {
+      await prefetchMemoriesForFiles('pref-ns', ['src/foo.ts'], {
+        sessionId: 's1'
+      })
+      assert.equal(pendingPrefetchCountForTesting(), 1)
+      // Nothing confirms it: the entry must not outlive its epoch.
+      incrementSessionEpoch('s1')
+      assert.equal(pendingPrefetchCountForTesting(), 0)
+    } finally {
+      server.close()
+      resetModuleState()
+    }
+  })
+
+  it('drops only the resetting session', async () => {
+    const { server, counters } = await touchDaemon({ ledger: new Map() })
+    try {
+      const [a] = await prefetchMemoriesForFiles('pref-ns', ['src/a.ts'], {
+        sessionId: 's1'
+      })
+      const [b] = await prefetchMemoriesForFiles('pref-ns', ['src/b.ts'], {
+        sessionId: 's2'
+      })
+      assert.equal(pendingPrefetchCountForTesting(), 2)
+      incrementSessionEpoch('s1')
+      assert.equal(pendingPrefetchCountForTesting(), 1, 's2 kept')
+      // s1's entry is gone: a denied edit of it has nothing to give back.
+      const calls = counters.contextPlanArgs.length
+      await restorePrefetchDelivery('pref-ns', [a])
+      assert.equal(counters.contextPlanArgs.length, calls)
+      // s2's entry survives: its denied edit still gives the request back.
+      await restorePrefetchDelivery('pref-ns', [b])
+      const back = counters.contextPlanArgs.at(-1)
+      assert.equal(back.session_id, 's2')
+      assert.deepEqual(back.forget_request, [b.request])
+      assert.equal(pendingPrefetchCountForTesting(), 0)
+      // The same scoping holds for an explicit session reset.
+      await prefetchMemoriesForFiles('pref-ns', ['src/c.ts'], {
+        sessionId: 's3'
+      })
+      await prefetchMemoriesForFiles('pref-ns', ['src/d.ts'], {
+        sessionId: 's4'
+      })
+      resetSessionEpoch('s3')
+      assert.equal(pendingPrefetchCountForTesting(), 1)
+      resetSessionEpoch('s4')
+      assert.equal(pendingPrefetchCountForTesting(), 0)
+    } finally {
+      server.close()
+      resetModuleState()
+    }
+  })
+
+  it('sends every touched file in one file_touch call, in the session', async () => {
+    const { server, counters } = await touchDaemon()
+    try {
+      const recalls = await prefetchMemoriesForFiles(
+        'pref-ns',
+        ['src/foo.ts', ' ', 'src/bar.ts', 'src/foo.ts'],
+        { sessionId: 's1', agentId: 'a1', projectRoot: '/work/tree-b' }
+      )
+      assert.equal(counters.contextPlanArgs.length, 1)
+      assert.equal(counters.contextPlanArgs[0].project_root, '/work/tree-b')
+      const args = counters.contextPlanArgs[0]
+      assert.equal(args.trigger, 'file_touch')
+      assert.deepEqual(args.files, ['src/foo.ts', 'src/bar.ts'])
+      assert.equal(args.session_id, 's1')
+      assert.equal(args.agent_id, 'a1')
+      assert.equal(typeof args.request_id, 'string')
+      assert.deepEqual(
+        recalls.map((r) => [r.path, r.snippets.length]),
+        [
+          ['src/foo.ts', 1],
+          ['src/bar.ts', 1]
+        ]
+      )
+      // Without a session no lifecycle report could reset a ledger: the
+      // touch is stateless.
+      await prefetchMemoriesForFile('pref-ns', 'src/foo.ts')
+      assert.equal(counters.contextPlanArgs[1].session_id, undefined)
+      assert.equal(counters.contextPlanArgs[1].stateless, undefined)
+      assert.deepEqual(await prefetchMemoriesForFile('pref-ns', '   '), [])
+      assert.equal(
+        counters.contextPlanArgs.length,
+        2,
+        'a blank path sends nothing'
+      )
+    } finally {
+      server.close()
+      resetModuleState()
+    }
+  })
+
+  it('an older daemon looks up the first file with the whole budget', async () => {
+    const budgets = []
+    const roots = []
+    const server = http.createServer((req, res) => {
+      let raw = ''
+      req.on('data', (c) => (raw += c))
+      req.on('end', () => {
+        const payload = JSON.parse(raw)
+        const args = payload.params?.arguments ?? {}
+        let body = { items: [] }
+        if (payload.params?.name === 'neurostrata_memories_for_file') {
+          budgets.push(args.max_chars)
+          roots.push(args.project_root)
+          // Whole when it fits within max_chars, else a pointer.
+          const m = { id: `m-${args.path}`, memory_type: 'rule' }
+          const content = 'x'.repeat(3000)
+          body =
+            content.length <= args.max_chars
+              ? { memories: [{ ...m, content }] }
+              : { memories: [], not_shown: [m] }
+        }
+        res.writeHead(200, { 'Content-Type': 'application/json' })
+        res.end(
+          JSON.stringify({
+            jsonrpc: '2.0',
+            id: payload.id ?? 0,
+            result: { content: [{ type: 'text', text: JSON.stringify(body) }] }
+          })
+        )
+      })
+    })
+    await new Promise((r) => server.listen(0, '127.0.0.1', r))
+    try {
+      resetClientForTesting()
+      await initialize({
         config: {
           namespace: 'pref-ns',
-          endpoint: url,
+          endpoint: `http://127.0.0.1:${server.address().port}/mcp`,
           bearerToken: 'tok',
           strictMode: false,
           requestTimeoutMs: 2000
         },
         tool: { hook: async () => {} },
         hooks: {}
-      }
-      await initialize(ctx)
-
-      const first = await prefetchMemoriesForFile('pref-ns', 'src/foo.ts')
-      assert.equal(first.length, 1)
-      assert.ok(first[0].includes('mem-rule-1'))
-      assert.equal(counters.memoriesForFile, 1)
-
-      const second = await prefetchMemoriesForFile('pref-ns', 'src/foo.ts')
+      })
+      const files = Array.from({ length: 8 }, (_, i) => `src/f${i}.ts`)
+      const recalls = await prefetchMemoriesForFiles('pref-ns', files, {
+        projectRoot: '/work/tree-b'
+      })
+      assert.deepEqual(budgets, [PREFETCH_MAX_CHARS])
+      assert.deepEqual(roots, ['/work/tree-b'], 'names the caller worktree')
       assert.deepEqual(
-        second,
-        [],
-        'LRU dedup: second touch returns empty, no re-query'
+        recalls.map((r) => r.path),
+        ['src/f0.ts']
       )
-      assert.equal(counters.memoriesForFile, 1, 'LRU dedup must not re-query')
+    } finally {
+      server.close()
+      resetModuleState()
+    }
+  })
 
-      const third = await prefetchMemoriesForFile('pref-ns', 'src/bar.ts')
-      assert.deepEqual(third, [], 'same memories already injected -> empty')
-      assert.equal(counters.memoriesForFile, 2, 'new path queried once')
-      assert.equal(injectedMemoryIds.size, 1, 'one memory key injected')
+  it('keeps nothing for touches that return nothing', async () => {
+    const { server } = await touchDaemon({ ledger: new Map() })
+    try {
+      const touch = () =>
+        prefetchMemoriesForFiles('pref-ns', ['src/foo.ts'], { sessionId: 's1' })
+      const [first] = await touch()
+      confirmPrefetchDelivery('pref-ns', [first])
+      for (let i = 0; i < 20; i++) await touch()
+      // The one-file wrapper (Hermes, OpenClaw) confirms what it returns.
+      const shown = await prefetchMemoriesForFile('pref-ns', 'src/foo.ts', {
+        sessionId: 's2'
+      })
+      assert.ok(shown.length > 0)
+      assert.equal(pendingPrefetchCountForTesting(), 0)
+    } finally {
+      server.close()
+      resetModuleState()
+    }
+  })
 
-      for (let i = 0; i < PREFETCH_LRU_CAP * 2; i++) {
-        await prefetchMemoriesForFile('pref-ns', `file-${i}.ts`)
-      }
-      assert.equal(prefetchedPaths.size, PREFETCH_LRU_CAP)
+  it('gives the request back when the reply never arrives', async () => {
+    const calls = []
+    const server = http.createServer((req, res) => {
+      let raw = ''
+      req.on('data', (c) => (raw += c))
+      req.on('end', () => {
+        const payload = JSON.parse(raw)
+        calls.push(payload.params?.arguments ?? {})
+        res.writeHead(200, { 'Content-Type': 'application/json' })
+        res.end(
+          JSON.stringify({
+            jsonrpc: '2.0',
+            id: payload.id ?? 0,
+            error: { code: -32000, message: 'busy' }
+          })
+        )
+      })
+    })
+    await new Promise((r) => server.listen(0, '127.0.0.1', r))
+    try {
+      resetClientForTesting()
+      await initialize({
+        config: {
+          namespace: 'pref-ns',
+          endpoint: `http://127.0.0.1:${server.address().port}/mcp`,
+          bearerToken: 'tok',
+          strictMode: false,
+          requestTimeoutMs: 2000
+        },
+        tool: { hook: async () => {} },
+        hooks: {}
+      })
+      const touch = calls.length
+      const out = await prefetchMemoriesForFiles('pref-ns', ['src/a.ts'], {
+        sessionId: 's1'
+      })
+      await new Promise((r) => setTimeout(r, 200))
+      assert.deepEqual(out, [])
+      const sent = calls[touch]
+      const back = calls[touch + 1]
+      assert.deepEqual(back.forget_request, [sent.request_id])
+      assert.equal(back.session_id, 's1')
+    } finally {
+      server.close()
+      resetModuleState()
+    }
+  })
 
-      assert.deepEqual(
-        await prefetchMemoriesForFile('pref-ns', '   '),
-        [],
-        'empty path no-op'
+  /** A daemon whose replies `reply(args)` gives; null answers with an error. */
+  async function scriptedDaemon(reply, directory) {
+    const calls = []
+    const server = http.createServer((req, res) => {
+      let raw = ''
+      req.on('data', (c) => (raw += c))
+      req.on('end', () => {
+        if (req.url.endsWith('/session/event')) {
+          res.writeHead(503)
+          res.end()
+          return
+        }
+        const payload = JSON.parse(raw)
+        if (payload.method === 'tools/list') {
+          res.writeHead(200, { 'Content-Type': 'application/json' })
+          res.end(
+            JSON.stringify({
+              jsonrpc: '2.0',
+              id: payload.id ?? 0,
+              result: { tools: [{ name: 'neurostrata_context_plan' }] }
+            })
+          )
+          return
+        }
+        const args = payload.params?.arguments ?? {}
+        calls.push(args)
+        const body = reply(args)
+        res.writeHead(200, { 'Content-Type': 'application/json' })
+        res.end(
+          JSON.stringify(
+            body === null
+              ? {
+                  jsonrpc: '2.0',
+                  id: payload.id ?? 0,
+                  error: { code: -32000, message: 'busy' }
+                }
+              : {
+                  jsonrpc: '2.0',
+                  id: payload.id ?? 0,
+                  result: {
+                    content: [{ type: 'text', text: JSON.stringify(body) }]
+                  }
+                }
+          )
+        )
+      })
+    })
+    await new Promise((r) => server.listen(0, '127.0.0.1', r))
+    resetClientForTesting()
+    await initialize({
+      ...(directory ? { directory } : {}),
+      config: {
+        namespace: 'pref-ns',
+        endpoint: `http://127.0.0.1:${server.address().port}/mcp`,
+        bearerToken: 'tok',
+        strictMode: false,
+        requestTimeoutMs: 2000
+      },
+      tool: { hook: async () => {} },
+      hooks: {}
+    })
+    return { server, calls }
+  }
+
+  it('a re-read sends nothing; a pending edit does not hold back a concurrent read', async () => {
+    const { server, counters } = await touchDaemon({ ledger: new Map() })
+    try {
+      const [read] = await prefetchMemoriesForFiles('pref-ns', ['src/foo.ts'], {
+        sessionId: 's1'
+      })
+      assert.equal(counters.contextPlanArgs[0].pending, undefined)
+      confirmPrefetchDelivery('pref-ns', [read])
+      const [again] = await prefetchMemoriesForFiles(
+        'pref-ns',
+        ['src/foo.ts'],
+        { sessionId: 's1', pending: true }
       )
+      assert.deepEqual(again.snippets, [], 'a read then an edit: sent once')
+      // Another session: a pending edit, and a read before its verdict.
+      const [edit] = await prefetchMemoriesForFiles('pref-ns', ['src/foo.ts'], {
+        sessionId: 's2',
+        pending: true
+      })
+      assert.equal(counters.contextPlanArgs.at(-1).pending, true)
+      assert.ok(edit.snippets.length > 0)
+      const [concurrent] = await prefetchMemoriesForFiles(
+        'pref-ns',
+        ['src/foo.ts'],
+        { sessionId: 's2' }
+      )
+      assert.ok(concurrent.snippets.length > 0, 'the read still gets the rule')
+      confirmPrefetchDelivery('pref-ns', [concurrent])
+      // The edit is allowed: settled with the next touch, then held.
+      confirmPrefetchDelivery('pref-ns', [edit])
+      const [next] = await prefetchMemoriesForFiles('pref-ns', ['src/foo.ts'], {
+        sessionId: 's2'
+      })
+      assert.deepEqual(counters.contextPlanArgs.at(-1).settled, [edit.request])
+      assert.deepEqual(next.snippets, [])
+    } finally {
+      server.close()
+      resetModuleState()
+    }
+  })
+
+  it('resends a give-back the daemon did not take with the next touch', async () => {
+    let up = false
+    const { server, calls } = await scriptedDaemon((args) =>
+      up ? { files: (args.files ?? []).map((path) => ({ path })) } : null
+    )
+    try {
+      await prefetchMemoriesForFiles('pref-ns', ['src/a.ts'], {
+        sessionId: 's1'
+      })
+      const lost = calls[0].request_id
+      assert.ok(lost)
+      up = true
+      await prefetchMemoriesForFiles('pref-ns', ['src/b.ts'], {
+        sessionId: 's1'
+      })
+      const next = calls.at(-1)
+      assert.deepEqual(next.files, ['src/b.ts'])
+      assert.ok(
+        [next.forget_request].flat().includes(lost),
+        JSON.stringify(next)
+      )
+      // Taken: not sent again.
+      await prefetchMemoriesForFiles('pref-ns', ['src/c.ts'], {
+        sessionId: 's1'
+      })
+      assert.equal(calls.at(-1).forget_request, undefined)
+    } finally {
+      server.close()
+      resetModuleState()
+    }
+  })
+
+  it('names a file whose lookup failed', async () => {
+    const { server } = await scriptedDaemon((args) => ({
+      files: (args.files ?? []).map((path) => ({
+        path,
+        memories: [],
+        not_shown: [],
+        error: 'store unavailable'
+      }))
+    }))
+    try {
+      const [recall] = await prefetchMemoriesForFiles('pref-ns', ['src/a.ts'], {
+        sessionId: 's1'
+      })
+      assert.match(
+        formatFileTouchRecallBlocks([recall]),
+        /lookup failed for src\/a\.ts: store unavailable/
+      )
+    } finally {
+      server.close()
+      resetModuleState()
+    }
+  })
+
+  it('sends a touch stateless while a context reset is not reported yet', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'ns-unsure-'))
+    mkdirSync(join(root, '.git'))
+    mkdirSync(join(root, '.NeuroStrata'))
+    // A compaction report the daemon has not taken (it answers 503).
+    queuePendingSessionEvent(root, {
+      namespace: 'pref-ns',
+      session_id: 's1',
+      folder: root,
+      kind: 'compact'
+    })
+    const { server, calls } = await scriptedDaemon(
+      (args) => ({ files: (args.files ?? []).map((path) => ({ path })) }),
+      root
+    )
+    try {
+      await prefetchMemoriesForFiles('pref-ns', ['src/a.ts'], {
+        sessionId: 's1'
+      })
+      const touch = calls.find((a) => (a.files ?? []).length > 0)
+      // Stateless for the ledger, still naming the session for credit.
+      assert.equal(touch.stateless, true, JSON.stringify(touch))
+      assert.equal(touch.session_id, 's1', JSON.stringify(touch))
+    } finally {
+      server.close()
+      resetModuleState()
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('a reply that arrives after the plugin gave up does not hide the rule', async () => {
+    const ledger = new Map()
+    let delayFirst = true
+    const rule = {
+      id: 'mem-rule-1',
+      memory_type: 'rule',
+      content: 'Always claim a task before editing files.',
+      delivery_key: 'mem-rule-1#abc'
+    }
+    const server = http.createServer((req, res) => {
+      let raw = ''
+      req.on('data', (c) => (raw += c))
+      req.on('end', () => {
+        const payload = JSON.parse(raw)
+        const args = payload.params?.arguments ?? {}
+        const answer = () => {
+          res.writeHead(200, { 'Content-Type': 'application/json' })
+          if (payload.params?.name !== 'neurostrata_context_plan') {
+            res.end(
+              JSON.stringify({
+                jsonrpc: '2.0',
+                id: payload.id ?? 0,
+                error: { code: -32601, message: 'Unknown tool' }
+              })
+            )
+            return
+          }
+          // The daemon records when it finishes, after the give-back.
+          const body = mockLedgerReply(ledger, args, () => ({
+            memories: [rule]
+          }))
+          res.end(
+            JSON.stringify({
+              jsonrpc: '2.0',
+              id: payload.id ?? 0,
+              result: {
+                content: [{ type: 'text', text: JSON.stringify(body) }]
+              }
+            })
+          )
+        }
+        if ((args.files ?? []).length > 0 && delayFirst) {
+          delayFirst = false
+          setTimeout(answer, 600)
+        } else answer()
+      })
+    })
+    await new Promise((r) => server.listen(0, '127.0.0.1', r))
+    try {
+      resetClientForTesting()
+      await initialize({
+        config: {
+          namespace: 'pref-ns',
+          endpoint: `http://127.0.0.1:${server.address().port}/mcp`,
+          bearerToken: 'tok',
+          strictMode: false,
+          requestTimeoutMs: 250
+        },
+        tool: { hook: async () => {} },
+        hooks: {}
+      })
+      const late = await prefetchMemoriesForFiles('pref-ns', ['src/a.ts'], {
+        sessionId: 'late'
+      })
+      assert.deepEqual(late, [], 'the plugin gave up waiting')
+      await new Promise((r) => setTimeout(r, 700))
+      const next = await prefetchMemoriesForFiles('pref-ns', ['src/a.ts'], {
+        sessionId: 'late'
+      })
+      assert.equal(next[0]?.snippets.length, 1, 'the next touch gets the rule')
     } finally {
       server.close()
       resetModuleState()
@@ -1037,6 +2280,246 @@ describe('prefetchMemoriesForFile LRU + dedup', () => {
     resetClientForTesting()
     const out = await prefetchMemoriesForFile('ns', 'src/foo.ts')
     assert.deepEqual(out, [])
+  })
+})
+
+describe('prefetchMemoriesForFile whole-or-pointer recall', () => {
+  // A daemon that answers memories_for_file with the body the test gives for
+  // each path and records the arguments it was called with.
+  async function fileRecallDaemon(bodies) {
+    const calls = []
+    const server = http.createServer((req, res) => {
+      let raw = ''
+      req.on('data', (c) => {
+        raw += c
+      })
+      req.on('end', () => {
+        const payload = JSON.parse(raw)
+        const params = payload.params ?? {}
+        res.writeHead(200, { 'Content-Type': 'application/json' })
+        if (params.name === 'neurostrata_context_plan') {
+          calls.push(params.arguments)
+          // Like the daemon, an absolute path resolves to the project-relative
+          // file it names, which comes back as resolved_path.
+          const bodyFor = (path) => {
+            const sent = String(path).replace(/\\/g, '/')
+            const key =
+              sent in bodies
+                ? sent
+                : Object.keys(bodies).find((k) => sent.endsWith(`/${k}`))
+            return key
+              ? { resolved_path: key, ...bodies[key] }
+              : { memories: [] }
+          }
+          const body = fileTouchReply(params.arguments, bodyFor)
+          res.end(
+            JSON.stringify({
+              jsonrpc: '2.0',
+              id: payload.id ?? 0,
+              result: {
+                content: [{ type: 'text', text: JSON.stringify(body) }]
+              }
+            })
+          )
+          return
+        }
+        res.end(
+          JSON.stringify({
+            jsonrpc: '2.0',
+            id: payload.id ?? 0,
+            error: { code: -32601, message: 'Unknown tool' }
+          })
+        )
+      })
+    })
+    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
+    const url = `http://127.0.0.1:${server.address().port}/mcp`
+    resetClientForTesting()
+    await initialize({
+      config: {
+        namespace: 'whole-ns',
+        endpoint: url,
+        bearerToken: 'tok',
+        strictMode: false,
+        requestTimeoutMs: 2000
+      },
+      tool: { hook: async () => {} },
+      hooks: {}
+    })
+    server.url = url
+    return { server, calls }
+  }
+
+  const longRule = `LONG RULE START ${'z'.repeat(5000)} LONG RULE END`
+  const pointer = {
+    id: 'mem-long',
+    memory_type: 'rule',
+    path: 'src/a.ts',
+    note: 'Not shown: it does not fit in this reply. Fetch it with neurostrata_get_memory before relying on it.'
+  }
+
+  it('delivers a memory longer than the old 2,048 cap whole', async () => {
+    const { server, calls } = await fileRecallDaemon({
+      'src/a.ts': {
+        memories: [{ id: 'mem-long', memory_type: 'rule', content: longRule }]
+      }
+    })
+    try {
+      const out = await prefetchMemoriesForFile('whole-ns', 'src/a.ts')
+      assert.equal(calls.length, 1)
+      assert.equal(calls[0].trigger, 'file_touch')
+      assert.deepEqual(out, [`[NeuroStrata rule mem-long] ${longRule}`])
+    } finally {
+      server.close()
+      resetModuleState()
+    }
+  })
+
+  it('renders not_shown as a pointer', async () => {
+    const { server } = await fileRecallDaemon({
+      'src/a.ts': {
+        memories: [
+          { id: 'mem-short', memory_type: 'rule', content: 'Short rule.' }
+        ],
+        not_shown: [pointer]
+      },
+      'src/b.ts': {
+        memories: [{ id: 'mem-long', memory_type: 'rule', content: longRule }]
+      }
+    })
+    try {
+      const first = await prefetchMemoriesForFile('whole-ns', 'src/a.ts')
+      assert.deepEqual(first, [
+        '[NeuroStrata rule mem-short] Short rule.',
+        `[NeuroStrata rule mem-long] ${pointer.note}`
+      ])
+      assert.ok(!first.join('\n').includes('LONG RULE'))
+    } finally {
+      server.close()
+      resetModuleState()
+    }
+  })
+
+  it('OpenCode execute.after forwards every recalled memory and pointer, in order', async () => {
+    const lines = [
+      ['mem-a', 'First rule.'],
+      ['mem-b', 'Second rule.'],
+      ['mem-c', `Third rule ${'q'.repeat(2500)} end of third.`]
+    ]
+    const { server } = await fileRecallDaemon({
+      'src/server.rs': {
+        memories: lines.map(([id, content]) => ({
+          id,
+          memory_type: 'rule',
+          content
+        })),
+        not_shown: [{ ...pointer, path: 'src/server.rs' }]
+      }
+    })
+    const tmpDir = mkdtempSync(join(tmpdir(), 'ns-core-whole-after-'))
+    mkdirSync(join(tmpDir, '.NeuroStrata'), { recursive: true })
+    try {
+      let afterHandler = null
+      resetClientForTesting()
+      await initialize({
+        location: {
+          directory: tmpDir,
+          project: { root: tmpDir, canonical: tmpDir }
+        },
+        session: { hook: () => {} },
+        tool: {
+          hook: (name, cb) => {
+            if (name === 'execute.after') afterHandler = cb
+          }
+        },
+        hooks: {},
+        config: {
+          namespace: 'whole-ns',
+          endpoint: server.url,
+          bearerToken: 'tok',
+          strictMode: false,
+          requestTimeoutMs: 2000,
+          intentDetection: { enabled: false, injectReminder: false }
+        }
+      })
+      const evt = {
+        name: 'read',
+        callID: 'call-whole-after',
+        sessionID: 'ses-whole-after',
+        args: { path: 'src/server.rs' },
+        status: 'completed',
+        result: { content: 'file text', output: 'file text' }
+      }
+      await afterHandler(evt)
+      const expected = [
+        '[NeuroStrata File Context — src/server.rs]',
+        ...lines.map(([id, content]) => `[NeuroStrata rule ${id}] ${content}`),
+        `[NeuroStrata rule mem-long] ${pointer.note}`
+      ].join('\n')
+      assert.ok(evt.result.content.includes(expected), evt.result.content)
+      assert.ok(!evt.result.content.includes('GC Summary'))
+    } finally {
+      server.close()
+      rmSync(tmpDir, { recursive: true, force: true })
+      resetModuleState()
+    }
+  })
+})
+
+describe('extractFilePaths', () => {
+  const patch = (headers) =>
+    `*** Begin Patch\n${headers.map((h) => `${h}\n@@\n+x`).join('\n')}\n*** End Patch`
+  it('reads the one path field of Claude, OpenCode, Codex and notebook tools', () => {
+    for (const key of ['file_path', 'filePath', 'path', 'notebook_path']) {
+      assert.deepEqual(extractFilePaths({ [key]: 'src/a.rs' }), ['src/a.rs'])
+    }
+    assert.deepEqual(extractFilePaths({ file_path: 'my docs\\a.md' }), [
+      'my docs\\a.md'
+    ])
+  })
+  it('returns every file of an apply_patch, once each, in patch order', () => {
+    const text = patch([
+      '*** Update File: src/a.rs',
+      '*** Add File: src/b.rs',
+      '*** Delete File: src/c.rs',
+      '*** Update File: src/from.rs\n*** Move to: src/to.rs',
+      '*** Update File: src/a.rs'
+    ])
+    const want = [
+      'src/a.rs',
+      'src/b.rs',
+      'src/c.rs',
+      'src/from.rs',
+      'src/to.rs'
+    ]
+    assert.deepEqual(extractFilePaths({ command: text }), want)
+    assert.deepEqual(extractFilePaths({ input: text }), want)
+    assert.deepEqual(
+      extractFilePaths({ patch: text.replace(/\n/g, '\r\n') }),
+      want
+    )
+    assert.deepEqual(extractFilePaths({}, undefined, text), want)
+  })
+  it('reads a unified diff by its file headers', () => {
+    const diff = [
+      '--- a/src/a.rs',
+      '+++ b/src/a.rs',
+      '@@ -1 +1 @@',
+      '-a',
+      '+b'
+    ].join('\n')
+    assert.deepEqual(extractFilePaths({ diff }), ['src/a.rs'])
+  })
+  it('prefers a named path over patch text, and finds nothing in a shell command', () => {
+    assert.deepEqual(
+      extractFilePaths({
+        file_path: 'src/a.rs',
+        input: patch(['*** Update File: src/b.rs'])
+      }),
+      ['src/a.rs']
+    )
+    assert.deepEqual(extractFilePaths({ command: 'ls -la' }), [])
+    assert.deepEqual(extractFilePaths({}), [])
   })
 })
 
@@ -1148,6 +2631,165 @@ describe('execute.before / execute.after recall delivery', () => {
       )
     } finally {
       server.close()
+      resetModuleState()
+    }
+  })
+})
+
+describe('OpenCode handlers join a relative tool path onto the ctx folder', () => {
+  // An OpenCode-shaped ctx: the agent works in <root>/sub, the project root
+  // is <root>. `v2` puts both in `location`; otherwise only `directory`.
+  const startOpenCode = async (
+    url,
+    root,
+    { v2 = false, strict = false } = {}
+  ) => {
+    mkdirSync(join(root, '.NeuroStrata'), { recursive: true })
+    mkdirSync(join(root, 'sub'), { recursive: true })
+    const handlers = {}
+    await initialize({
+      ...(v2
+        ? {
+            location: {
+              directory: join(root, 'sub'),
+              project: { root, canonical: root }
+            }
+          }
+        : { directory: join(root, 'sub') }),
+      session: { hook: () => {} },
+      tool: {
+        hook: async (name, cb) => {
+          handlers[name] = cb
+        }
+      },
+      hooks: {},
+      config: {
+        namespace: 'oc-abs-ns',
+        endpoint: url,
+        bearerToken: 'tok',
+        strictMode: strict,
+        requestTimeoutMs: 500,
+        intentDetection: { enabled: false, injectReminder: false }
+      }
+    })
+    return handlers
+  }
+  const afterRead = (path) => ({
+    name: 'read',
+    callID: `call-${path}`,
+    sessionID: 'ses-oc-abs',
+    args: { path },
+    status: 'completed',
+    result: { content: 'file text', output: 'file text' }
+  })
+
+  for (const v2 of [false, true]) {
+    it(`execute.before sends the path joined onto the ctx folder (v2=${v2})`, async () => {
+      const { server, url, counters } = await createMockDaemonServer()
+      const root = mkdtempSync(join(tmpdir(), 'ns-oc-before-'))
+      try {
+        const h = await startOpenCode(url, root, { v2 })
+        await h['execute.before']({ tool: 'read', input: { path: 'lib.rs' } })
+        assert.deepEqual(counters.memoriesForFilePaths, [
+          resolve(root, 'sub', 'lib.rs')
+        ])
+      } finally {
+        server.close()
+        rmSync(root, { recursive: true, force: true })
+        resetModuleState()
+      }
+    })
+
+    it(`execute.after sends the path joined onto the ctx folder (v2=${v2})`, async () => {
+      const { server, url, counters } = await createMockDaemonServer()
+      const root = mkdtempSync(join(tmpdir(), 'ns-oc-after-'))
+      try {
+        const h = await startOpenCode(url, root, { v2 })
+        await h['execute.after'](afterRead('lib.rs'))
+        assert.deepEqual(counters.memoriesForFilePaths, [
+          resolve(root, 'sub', 'lib.rs')
+        ])
+      } finally {
+        server.close()
+        rmSync(root, { recursive: true, force: true })
+        resetModuleState()
+      }
+    })
+  }
+
+  it('execute.after recalls sub/lib.rs and the root lib.rs separately', async () => {
+    const { server, url, counters } = await createMockDaemonServer()
+    const root = mkdtempSync(join(tmpdir(), 'ns-oc-dedup-'))
+    try {
+      const h = await startOpenCode(url, root, { v2: true })
+      await h['execute.after'](afterRead('lib.rs'))
+      await h['execute.after'](afterRead(join(root, 'lib.rs')))
+      assert.deepEqual(counters.memoriesForFilePaths, [
+        resolve(root, 'sub', 'lib.rs'),
+        join(root, 'lib.rs')
+      ])
+    } finally {
+      server.close()
+      rmSync(root, { recursive: true, force: true })
+      resetModuleState()
+    }
+  })
+
+  it('one tool call sends one file touch', async () => {
+    const { server, url, counters } = await createMockDaemonServer()
+    const root = mkdtempSync(join(tmpdir(), 'ns-oc-once-'))
+    try {
+      const h = await startOpenCode(url, root, { v2: true })
+      await h['execute.before']({ tool: 'read', input: { path: 'lib.rs' } })
+      await h['execute.after'](afterRead('lib.rs'))
+      assert.equal(counters.contextPlanArgs.length, 1)
+    } finally {
+      server.close()
+      rmSync(root, { recursive: true, force: true })
+      resetModuleState()
+    }
+  })
+
+  it('execute.after labels sub/lib.rs by the resolved_path', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'ns-oc-label-'))
+    const { server, url } = await createMockDaemonServer({ root })
+    try {
+      const h = await startOpenCode(url, root, { v2: true })
+      const evt = afterRead('lib.rs')
+      await h['execute.after'](evt)
+      assert.ok(
+        evt.result.content.includes('[NeuroStrata File Context — sub/lib.rs]'),
+        `label must be sub/lib.rs, got ${evt.result.content}`
+      )
+    } finally {
+      server.close()
+      rmSync(root, { recursive: true, force: true })
+      resetModuleState()
+    }
+  })
+
+  it('a guard rejection restores the absolute path so the retry recalls', async () => {
+    let reject = true
+    const { server, url, counters } = await createMockDaemonServer({
+      guardReject: () => reject
+    })
+    const root = mkdtempSync(join(tmpdir(), 'ns-oc-deny-'))
+    try {
+      const h = await startOpenCode(url, root, { strict: true })
+      const call = { tool: 'write', input: { path: 'lib.rs', content: 'x' } }
+      await assert.rejects(h['execute.before']({ ...call }))
+      reject = false
+      const retry = await h['execute.before']({ ...call })
+      const abs = resolve(root, 'sub', 'lib.rs')
+      assert.deepEqual(counters.memoriesForFilePaths, [abs, abs])
+      assert.match(
+        String(retry?.additionalContext ?? ''),
+        /Always claim a task before editing files\./,
+        'the retry after a rejection must deliver the recalled rule'
+      )
+    } finally {
+      server.close()
+      rmSync(root, { recursive: true, force: true })
       resetModuleState()
     }
   })
@@ -1654,6 +3296,1063 @@ describe('persistConceptualBridges', () => {
 })
 
 // ──────────────────────────────────────────────────────────────────────
+// Shared session-file lock protocol (create_new/wx, stale-safe)
+// ──────────────────────────────────────────────────────────────────────
+
+describe('session file lock protocol', () => {
+  afterEach(() => {
+    __sessionFileLockTest.setHooks(null)
+  })
+
+  function fixture() {
+    const base = mkdtempSync(join(tmpdir(), 'ns-session-lock-'))
+    const home = join(base, 'home')
+    const root = join(base, 'project')
+    mkdirSync(home, { recursive: true })
+    mkdirSync(join(root, '.NeuroStrata'), { recursive: true })
+    return {
+      base,
+      home,
+      root,
+      nsDir: join(root, '.NeuroStrata'),
+      sessionPath: join(root, '.NeuroStrata', 'active_session.json'),
+      lockPath: join(root, '.NeuroStrata', 'active_session.json.lock'),
+      breakPath: join(root, '.NeuroStrata', 'active_session.json.lock.break')
+    }
+  }
+
+  function lockLeftovers(nsDir) {
+    return readdirSync(nsDir)
+      .filter((name) => name !== 'active_session.json')
+      .sort()
+  }
+
+  function writeLock(lockPath, payload, ageMs = 0) {
+    writeFileSync(lockPath, JSON.stringify(payload))
+    if (ageMs > 0) {
+      const when = new Date(Date.now() - ageMs)
+      utimesSync(lockPath, when, when)
+    }
+  }
+
+  function sessionStart(root, sessionId, home) {
+    return resolveHookProjectDir(
+      'claude',
+      { cwd: root, session_id: sessionId, hook_event_name: 'SessionStart' },
+      {},
+      home
+    )
+  }
+
+  it('recovers an age-stale lock and keeps the other fields', () => {
+    const f = fixture()
+    try {
+      writeFileSync(
+        f.sessionPath,
+        JSON.stringify({ namespace: 'MyProj', task_id: 'task-1' })
+      )
+      writeLock(
+        f.lockPath,
+        { pid: 999999, token: 'old-holder', created_ms: Date.now() - 11000 },
+        11000
+      )
+
+      assert.equal(sessionStart(f.root, 'ses_1', f.home), f.root)
+      const active = JSON.parse(readFileSync(f.sessionPath, 'utf8'))
+      assert.equal(active.namespace, 'MyProj')
+      assert.equal(active.task_id, 'task-1')
+      assert.equal(active.claude_session_dirs.ses_1, f.root)
+      assert.ok(!existsSync(f.lockPath), 'the stale lock is gone')
+      const leftovers = readdirSync(f.nsDir).filter((name) =>
+        name.includes('.stale.')
+      )
+      assert.deepEqual(leftovers, [], 'the renamed lock was deleted')
+    } finally {
+      rmSync(f.base, { recursive: true, force: true })
+    }
+  })
+
+  it('recovers a fresh lock whose PID is provably dead', () => {
+    const f = fixture()
+    try {
+      writeFileSync(f.sessionPath, JSON.stringify({ namespace: 'MyProj' }))
+      writeLock(
+        f.lockPath,
+        { pid: 999999, token: 'dead-holder', created_ms: Date.now() - 1000 },
+        1000
+      )
+      persistConceptualBridges(
+        f.root,
+        [{ source_id: 's1', target_id: 't1', path: 's1 -> t1' }],
+        f.home
+      )
+      const active = JSON.parse(readFileSync(f.sessionPath, 'utf8'))
+      assert.equal(active.namespace, 'MyProj')
+      assert.equal(active.conceptual_bridges[0].target_id, 't1')
+      assert.ok(!existsSync(f.lockPath))
+    } finally {
+      rmSync(f.base, { recursive: true, force: true })
+    }
+  })
+
+  it('never overwrites an unparsable session file', () => {
+    const f = fixture()
+    const text = '{"namespace":"MyProj",'
+    try {
+      writeFileSync(f.sessionPath, text)
+      persistConceptualBridges(
+        f.root,
+        [{ source_id: 's1', target_id: 't1', path: 's1 -> t1' }],
+        f.home
+      )
+      assert.equal(readFileSync(f.sessionPath, 'utf8'), text)
+      assert.ok(!existsSync(f.lockPath), 'the lock is released on bail')
+    } finally {
+      rmSync(f.base, { recursive: true, force: true })
+    }
+  })
+
+  it('refuses a symlinked .NeuroStrata folder', (t) => {
+    const f = fixture()
+    const victim = join(f.base, 'victim')
+    mkdirSync(victim)
+    try {
+      rmSync(f.nsDir, { recursive: true, force: true })
+      try {
+        symlinkSync(
+          victim,
+          f.nsDir,
+          process.platform === 'win32' ? 'junction' : 'dir'
+        )
+      } catch (err) {
+        t.skip(`symlink creation not permitted: ${err.message}`)
+        return
+      }
+      persistConceptualBridges(
+        f.root,
+        [{ source_id: 's1', target_id: 't1', path: 's1 -> t1' }],
+        f.home
+      )
+      assert.ok(!existsSync(join(victim, 'active_session.json')))
+      assert.ok(!existsSync(join(victim, 'active_session.json.lock')))
+    } finally {
+      rmSync(f.base, { recursive: true, force: true })
+    }
+  })
+
+  it('refuses a symlinked session file', (t) => {
+    const f = fixture()
+    const victim = join(f.base, 'victim.json')
+    try {
+      writeFileSync(victim, '{"kept":true}')
+      try {
+        symlinkSync(victim, f.sessionPath, 'file')
+      } catch (err) {
+        t.skip(`file symlink creation not permitted: ${err.message}`)
+        return
+      }
+      persistConceptualBridges(
+        f.root,
+        [{ source_id: 's1', target_id: 't1', path: 's1 -> t1' }],
+        f.home
+      )
+      assert.equal(readFileSync(victim, 'utf8'), '{"kept":true}')
+      assert.ok(!existsSync(f.lockPath))
+    } finally {
+      rmSync(f.base, { recursive: true, force: true })
+    }
+  })
+
+  it('refuses the home folder and its markerless descendants', () => {
+    const f = fixture()
+    try {
+      mkdirSync(join(f.home, '.NeuroStrata'), { recursive: true })
+      persistConceptualBridges(
+        f.home,
+        [{ source_id: 's1', target_id: 't1', path: 's1 -> t1' }],
+        f.home
+      )
+      assert.ok(
+        !existsSync(join(f.home, '.NeuroStrata', 'active_session.json'))
+      )
+
+      const scratch = join(f.home, 'scratch')
+      mkdirSync(scratch)
+      persistConceptualBridges(
+        scratch,
+        [{ source_id: 's1', target_id: 't1', path: 's1 -> t1' }],
+        f.home
+      )
+      assert.ok(!existsSync(join(scratch, '.NeuroStrata')))
+    } finally {
+      rmSync(f.base, { recursive: true, force: true })
+    }
+  })
+
+  it('times out on a live foreign lock without clobbering the file', () => {
+    const f = fixture()
+    try {
+      writeFileSync(f.sessionPath, JSON.stringify({ namespace: 'MyProj' }))
+      writeLock(f.lockPath, {
+        pid: process.pid,
+        token: 'live-holder',
+        created_ms: Date.now()
+      })
+      const before = readFileSync(f.sessionPath, 'utf8')
+      const started = Date.now()
+      assert.equal(sessionStart(f.root, 'ses_1', f.home), f.root)
+      assert.ok(Date.now() - started >= 2000, 'the retry window is bounded')
+      assert.equal(readFileSync(f.sessionPath, 'utf8'), before)
+      const held = JSON.parse(readFileSync(f.lockPath, 'utf8'))
+      assert.equal(held.token, 'live-holder')
+    } finally {
+      rmSync(f.base, { recursive: true, force: true })
+    }
+  })
+
+  it('serializes mixed writers across processes without losing keys', async () => {
+    const f = fixture()
+    try {
+      writeFileSync(
+        f.sessionPath,
+        JSON.stringify({ namespace: 'MyProj', task_id: 'task-1' })
+      )
+      const dist = pathToFileURL(
+        resolve(REPO_ROOT, 'plugins', 'core', 'dist', 'index.js')
+      ).href
+      const script = join(f.base, 'writer.mjs')
+      writeFileSync(
+        script,
+        [
+          'import { resolveHookProjectDir, persistConceptualBridges, mutateSessionFileLocked } from ' +
+            JSON.stringify(dist),
+          "import { join } from 'node:path'",
+          'const [mode, root, start, count] = process.argv.slice(2)',
+          'const home = process.env.NS_FAKE_HOME',
+          'const n = Number(count)',
+          "if (mode === 'sessions') {",
+          '  for (let i = 0; i < n; i++)',
+          "    resolveHookProjectDir('claude', { cwd: root, session_id: `ses_${start}_${i}`, hook_event_name: 'SessionStart' }, {}, home)",
+          "} else if (mode === 'bridges') {",
+          '  for (let i = 0; i < n; i++)',
+          "    persistConceptualBridges(root, [{ source_id: `s_${start}_${i}`, target_id: `t_${start}_${i}`, path: 'p' }], home)",
+          "} else if (mode === 'daemon') {",
+          "  const sessionPath = join(root, '.NeuroStrata', 'active_session.json')",
+          '  for (let i = 0; i < n; i++)',
+          '    mutateSessionFileLocked(root, sessionPath, (current) => ({',
+          '      ...(current ?? {}),',
+          '      [`daemon_${start}_${i}`]: i',
+          '    }))',
+          '}'
+        ].join('\n')
+      )
+
+      const run = (args) =>
+        new Promise((resolveRun, rejectRun) => {
+          const child = spawn(process.execPath, [script, ...args], {
+            env: { ...process.env, NS_FAKE_HOME: f.home }
+          })
+          let stderr = ''
+          child.stderr.on('data', (chunk) => {
+            stderr += String(chunk)
+          })
+          child.on('error', rejectRun)
+          child.on('close', (code) => {
+            if (code === 0) resolveRun()
+            else rejectRun(new Error(`writer ${args.join(' ')}: ${stderr}`))
+          })
+        })
+
+      await Promise.all([
+        run(['sessions', f.root, 'a', '6']),
+        run(['sessions', f.root, 'b', '6']),
+        run(['bridges', f.root, 'a', '5']),
+        run(['bridges', f.root, 'b', '5']),
+        run(['daemon', f.root, 'a', '15']),
+        run(['daemon', f.root, 'b', '15'])
+      ])
+
+      const active = JSON.parse(readFileSync(f.sessionPath, 'utf8'))
+      assert.equal(active.namespace, 'MyProj')
+      assert.equal(active.task_id, 'task-1')
+      for (const side of ['a', 'b']) {
+        for (let i = 0; i < 15; i++) {
+          assert.equal(
+            active[`daemon_${side}_${i}`],
+            i,
+            `daemon key ${side}/${i} survived`
+          )
+        }
+        for (let i = 0; i < 6; i++) {
+          assert.equal(
+            active.claude_session_dirs[`ses_${side}_${i}`],
+            f.root,
+            `session ${side}/${i} survived`
+          )
+        }
+      }
+      assert.equal(active.conceptual_bridges.length, 4)
+      assert.ok(!existsSync(f.lockPath), 'no lock is left behind')
+      const leftovers = readdirSync(f.nsDir).filter(
+        (name) => name.includes('.tmp-') || name.includes('.stale.')
+      )
+      assert.deepEqual(leftovers, [])
+    } finally {
+      rmSync(f.base, { recursive: true, force: true })
+    }
+  })
+
+  it('aborts a break when the stale lock became live', () => {
+    const f = fixture()
+    try {
+      writeFileSync(f.sessionPath, JSON.stringify({ namespace: 'MyProj' }))
+      writeLock(
+        f.lockPath,
+        { pid: 999999, token: 'stale-holder', created_ms: Date.now() - 11000 },
+        11000
+      )
+      let sawBreakMarker = false
+      __sessionFileLockTest.setHooks({
+        afterBreakAcquired: () => {
+          sawBreakMarker = true
+          rmSync(f.lockPath, { force: true })
+          writeLock(f.lockPath, {
+            pid: process.pid,
+            token: 'live-holder',
+            created_ms: Date.now()
+          })
+        }
+      })
+
+      const handle = __sessionFileLockTest.acquire(f.sessionPath, 400)
+      assert.equal(
+        handle,
+        null,
+        'the acquirer must time out behind the live lock'
+      )
+      assert.ok(sawBreakMarker, 'the breaker actually took the break marker')
+      const held = JSON.parse(readFileSync(f.lockPath, 'utf8'))
+      assert.equal(held.token, 'live-holder', 'the live lock must survive')
+      assert.ok(!existsSync(f.breakPath), 'the break marker is released')
+      assert.deepEqual(lockLeftovers(f.nsDir), ['active_session.json.lock'])
+    } finally {
+      rmSync(f.base, { recursive: true, force: true })
+    }
+  })
+
+  it('does not enter or unlink when a breaker renamed the fresh lock', () => {
+    const f = fixture()
+    try {
+      writeFileSync(f.sessionPath, JSON.stringify({ namespace: 'MyProj' }))
+      __sessionFileLockTest.setHooks({
+        afterLockCreated: ({ lockPath }) => {
+          renameSync(lockPath, `${lockPath}.stale.test`)
+          writeLock(lockPath, {
+            pid: process.pid,
+            token: 'newer-holder',
+            created_ms: Date.now()
+          })
+        }
+      })
+
+      const handle = __sessionFileLockTest.acquire(f.sessionPath, 300)
+      assert.equal(handle, null, 'a replaced lock must not be entered')
+      const held = JSON.parse(readFileSync(f.lockPath, 'utf8'))
+      assert.equal(
+        held.token,
+        'newer-holder',
+        'the newer holder keeps its lock'
+      )
+      assert.ok(!existsSync(f.breakPath))
+    } finally {
+      rmSync(f.base, { recursive: true, force: true })
+    }
+  })
+
+  it('waits while a live break exists', () => {
+    const f = fixture()
+    try {
+      writeFileSync(f.sessionPath, JSON.stringify({ namespace: 'MyProj' }))
+      writeLock(f.breakPath, {
+        pid: process.pid,
+        token: 'live-breaker',
+        created_ms: Date.now()
+      })
+      const started = Date.now()
+      const handle = __sessionFileLockTest.acquire(f.sessionPath, 150)
+      assert.equal(handle, null)
+      assert.ok(Date.now() - started >= 120, 'the live break is waited out')
+      assert.ok(!existsSync(f.lockPath), 'no lock is created while breaking')
+      assert.ok(existsSync(f.breakPath), "another process's break is not ours")
+    } finally {
+      rmSync(f.base, { recursive: true, force: true })
+    }
+  })
+
+  it('recovers a dead-PID and an age-stale break with zero leftovers', () => {
+    for (const [label, ageMs, pid] of [
+      ['dead PID', 1000, 999999],
+      ['age stale', 11000, 999999]
+    ]) {
+      const f = fixture()
+      try {
+        writeFileSync(f.sessionPath, JSON.stringify({ namespace: 'MyProj' }))
+        writeLock(
+          f.breakPath,
+          { pid, token: `${label}-breaker`, created_ms: Date.now() - ageMs },
+          ageMs
+        )
+        const handle = __sessionFileLockTest.acquire(f.sessionPath, 800)
+        assert.ok(handle, `${label} break is recovered`)
+        __sessionFileLockTest.release(handle)
+        assert.ok(!existsSync(f.lockPath))
+        assert.ok(!existsSync(f.breakPath))
+        assert.deepEqual(lockLeftovers(f.nsDir), [])
+      } finally {
+        rmSync(f.base, { recursive: true, force: true })
+      }
+    }
+  })
+
+  it('six writers recover one stale lock without losing a key', async () => {
+    const f = fixture()
+    try {
+      writeFileSync(f.sessionPath, JSON.stringify({ namespace: 'MyProj' }))
+      writeLock(
+        f.lockPath,
+        { pid: 999999, token: 'stale-holder', created_ms: Date.now() - 11000 },
+        11000
+      )
+      const dist = pathToFileURL(
+        resolve(REPO_ROOT, 'plugins', 'core', 'dist', 'index.js')
+      ).href
+      const script = join(f.base, 'herd.mjs')
+      writeFileSync(
+        script,
+        [
+          'import { mutateSessionFileLocked } from ' + JSON.stringify(dist),
+          "import { join } from 'node:path'",
+          'const [root, writer, count] = process.argv.slice(2)',
+          "const sessionPath = join(root, '.NeuroStrata', 'active_session.json')",
+          'for (let i = 0; i < Number(count); i++) {',
+          '  const applied = mutateSessionFileLocked(root, sessionPath, (current) => ({',
+          '    ...(current ?? {}),',
+          '    [`writer_${writer}_${i}`]: i',
+          '  }))',
+          '  if (!applied) {',
+          '    console.error(`writer ${writer} iteration ${i} was skipped`)',
+          '    process.exitCode = 1',
+          '  }',
+          '}'
+        ].join('\n')
+      )
+      const run = (writer) =>
+        new Promise((resolveRun, rejectRun) => {
+          const child = spawn(process.execPath, [script, f.root, writer, '5'])
+          let stderr = ''
+          child.stderr.on('data', (chunk) => {
+            stderr += String(chunk)
+          })
+          child.on('error', rejectRun)
+          child.on('close', (code) => {
+            if (code === 0) resolveRun()
+            else rejectRun(new Error(`herd writer ${writer}: ${stderr}`))
+          })
+        })
+      await Promise.all(['a', 'b', 'c', 'd', 'e', 'f'].map(run))
+
+      const active = JSON.parse(readFileSync(f.sessionPath, 'utf8'))
+      assert.equal(active.namespace, 'MyProj')
+      for (const writer of ['a', 'b', 'c', 'd', 'e', 'f']) {
+        for (let i = 0; i < 5; i++) {
+          assert.equal(active[`writer_${writer}_${i}`], i)
+        }
+      }
+      assert.deepEqual(lockLeftovers(f.nsDir), [], 'no lock artifacts survive')
+    } finally {
+      rmSync(f.base, { recursive: true, force: true })
+    }
+  })
+
+  it('refuses symlinked lock and break entries fast', (t) => {
+    const f = fixture()
+    const victim = join(f.base, 'victim.json')
+    try {
+      writeFileSync(f.sessionPath, JSON.stringify({ namespace: 'MyProj' }))
+      writeFileSync(victim, '{"kept":true}')
+      try {
+        symlinkSync(victim, f.lockPath, 'file')
+      } catch (err) {
+        t.skip(`file symlink creation not permitted: ${err.message}`)
+        return
+      }
+
+      assert.equal(
+        mutateSessionFileLocked(f.root, f.sessionPath, () => ({})),
+        false,
+        'the preflight refuses a linked lock before acquisition'
+      )
+      const started = Date.now()
+      const handle = __sessionFileLockTest.acquire(f.sessionPath, 300)
+      assert.equal(handle, null)
+      assert.ok(Date.now() - started < 1000, 'a linked lock is refused fast')
+      assert.equal(readFileSync(victim, 'utf8'), '{"kept":true}')
+      assert.ok(!existsSync(f.breakPath))
+
+      rmSync(f.lockPath)
+      const dangling = join(f.base, 'missing.json')
+      try {
+        symlinkSync(dangling, f.breakPath, 'file')
+      } catch (err) {
+        t.skip(`file symlink creation not permitted: ${err.message}`)
+        return
+      }
+      assert.equal(__sessionFileLockTest.acquire(f.sessionPath, 300), null)
+      assert.ok(!existsSync(f.lockPath), 'no lock past a linked break')
+      assert.ok(!existsSync(dangling), 'a dangling target is never created')
+      assert.ok(
+        lstatSync(f.breakPath).isSymbolicLink(),
+        'the planted break symlink is left untouched'
+      )
+    } finally {
+      rmSync(f.base, { recursive: true, force: true })
+    }
+  })
+
+  it('recovers age-stale tokenless breaks (0-byte and malformed)', () => {
+    for (const [label, body] of [
+      ['0-byte', ''],
+      ['truncated JSON', '{"pid": 999999, "tok'],
+      ['empty token', JSON.stringify({ pid: 999999, token: '' })]
+    ]) {
+      const f = fixture()
+      try {
+        writeFileSync(f.sessionPath, JSON.stringify({ namespace: 'MyProj' }))
+        writeFileSync(f.breakPath, body)
+        const when = new Date(Date.now() - 11000)
+        utimesSync(f.breakPath, when, when)
+
+        const handle = __sessionFileLockTest.acquire(f.sessionPath, 800)
+        assert.ok(handle, `${label} break is recovered`)
+        __sessionFileLockTest.release(handle)
+        assert.ok(!existsSync(f.lockPath), `${label}: lock released`)
+        assert.ok(!existsSync(f.breakPath), `${label}: break recovered`)
+        assert.deepEqual(lockLeftovers(f.nsDir), [], `${label}: zero leftovers`)
+      } finally {
+        rmSync(f.base, { recursive: true, force: true })
+      }
+    }
+  })
+
+  it('recovers age-stale non-UTF-8 locks and breaks', () => {
+    for (const target of ['lock', 'break']) {
+      const f = fixture()
+      try {
+        writeFileSync(f.sessionPath, JSON.stringify({ namespace: 'MyProj' }))
+        const path = target === 'lock' ? f.lockPath : f.breakPath
+        // Invalid UTF-8: the byte reader must degrade to a tokenless payload
+        // instead of throwing on decode.
+        writeFileSync(
+          path,
+          Buffer.from([0xff, 0xfe, 0x7b, 0x22, 0x80, 0x81, 0x00])
+        )
+        const when = new Date(Date.now() - 11000)
+        utimesSync(path, when, when)
+
+        const handle = __sessionFileLockTest.acquire(f.sessionPath, 800)
+        assert.ok(handle, `${target}: non-UTF-8 stale entry is recovered`)
+        __sessionFileLockTest.release(handle)
+        assert.ok(!existsSync(f.lockPath), `${target}: lock released`)
+        assert.ok(!existsSync(f.breakPath), `${target}: break recovered`)
+        assert.deepEqual(lockLeftovers(f.nsDir), [], `${target}: no leftovers`)
+      } finally {
+        rmSync(f.base, { recursive: true, force: true })
+      }
+    }
+  })
+
+  it('retries when the lock vanishes between lstat and open', () => {
+    const f = fixture()
+    try {
+      writeFileSync(f.sessionPath, JSON.stringify({ namespace: 'MyProj' }))
+      writeLock(
+        f.lockPath,
+        {
+          pid: 999999,
+          token: 'vanishing-holder',
+          created_ms: Date.now() - 11000
+        },
+        11000
+      )
+      let fired = false
+      __sessionFileLockTest.setHooks({
+        beforeLockOpen: ({ path }) => {
+          if (path === f.lockPath && !fired) {
+            fired = true
+            rmSync(f.lockPath, { force: true })
+          }
+        }
+      })
+
+      const handle = __sessionFileLockTest.acquire(f.sessionPath, 500)
+      assert.ok(handle, 'a vanished entry must retry, not abort acquisition')
+      __sessionFileLockTest.release(handle)
+      assert.ok(!existsSync(f.lockPath))
+      assert.deepEqual(lockLeftovers(f.nsDir), [])
+    } finally {
+      rmSync(f.base, { recursive: true, force: true })
+    }
+  })
+
+  // Windows reports EPERM both for a lock its holder is deleting while another
+  // handle is open and for a real refusal. The acquirer cannot tell them
+  // apart, so it waits and retries within its deadline: a passing delete is
+  // waited out, a lasting denial ends in the timeout, and neither is read as
+  // an absent lock.
+  const windowsOnly = {
+    skip:
+      process.platform === 'win32'
+        ? false
+        : 'Windows reports these opens as EPERM'
+  }
+  const eperm = (path) =>
+    Object.assign(new Error(`EPERM: operation not permitted, open '${path}'`), {
+      code: 'EPERM'
+    })
+
+  it(
+    'waits out a lock that is being deleted instead of skipping the update',
+    windowsOnly,
+    () => {
+      const f = fixture()
+      try {
+        writeFileSync(f.sessionPath, JSON.stringify({ namespace: 'MyProj' }))
+        writeLock(f.lockPath, {
+          pid: process.pid,
+          token: 'releasing-holder',
+          created_ms: Date.now()
+        })
+        let fired = false
+        __sessionFileLockTest.setHooks({
+          beforeLockOpen: ({ path }) => {
+            if (path === f.lockPath && !fired) {
+              fired = true
+              rmSync(f.lockPath, { force: true })
+              throw eperm(path)
+            }
+          }
+        })
+
+        const updated = mutateSessionFileLocked(
+          f.root,
+          f.sessionPath,
+          (current) => ({
+            ...(current ?? {}),
+            task_id: 'task-2'
+          })
+        )
+        assert.ok(fired, 'the delete-pending open was exercised')
+        assert.equal(updated, true, 'the update is applied, not skipped')
+        const active = JSON.parse(readFileSync(f.sessionPath, 'utf8'))
+        assert.equal(active.task_id, 'task-2')
+        assert.ok(!existsSync(f.lockPath))
+        assert.deepEqual(lockLeftovers(f.nsDir), [])
+      } finally {
+        rmSync(f.base, { recursive: true, force: true })
+      }
+    }
+  )
+
+  it(
+    'times out on a lock whose open stays denied, without touching it',
+    windowsOnly,
+    () => {
+      const f = fixture()
+      try {
+        const holder = {
+          pid: process.pid,
+          token: 'denied-holder',
+          created_ms: Date.now()
+        }
+        writeLock(f.lockPath, holder)
+        let denied = 0
+        __sessionFileLockTest.setHooks({
+          beforeLockOpen: ({ path }) => {
+            if (path === f.lockPath) {
+              denied++
+              throw eperm(path)
+            }
+          }
+        })
+
+        const started = Date.now()
+        const handle = __sessionFileLockTest.acquire(f.sessionPath, 300)
+        const elapsed = Date.now() - started
+        assert.equal(handle, null, 'a lasting denial never yields the lock')
+        // Busy backs off between attempts. Reading the denial as an absent lock
+        // would retry the create at once and spin through many more opens.
+        assert.ok(
+          denied > 1 && denied < 40,
+          `backed off between attempts: ${denied} opens`
+        )
+        assert.ok(
+          elapsed >= 250 && elapsed < 2000,
+          `bounded by the deadline: ${elapsed}ms`
+        )
+        assert.equal(
+          JSON.parse(readFileSync(f.lockPath, 'utf8')).token,
+          'denied-holder'
+        )
+      } finally {
+        rmSync(f.base, { recursive: true, force: true })
+      }
+    }
+  )
+
+  it('does not pass a break marker whose open is denied', windowsOnly, () => {
+    const f = fixture()
+    try {
+      writeLock(f.breakPath, {
+        pid: process.pid,
+        token: 'live-breaker',
+        created_ms: Date.now()
+      })
+      __sessionFileLockTest.setHooks({
+        beforeLockOpen: ({ path }) => {
+          if (path === f.breakPath) throw eperm(path)
+        }
+      })
+
+      const started = Date.now()
+      const handle = __sessionFileLockTest.acquire(f.sessionPath, 300)
+      const elapsed = Date.now() - started
+      assert.equal(
+        handle,
+        null,
+        'a denied break marker is waited on, not read as absent'
+      )
+      assert.ok(
+        elapsed >= 250,
+        `waited until the deadline, not refused at once: ${elapsed}ms`
+      )
+      assert.ok(!existsSync(f.lockPath), 'no lock was taken past the breaker')
+      assert.ok(existsSync(f.breakPath), 'the break marker is untouched')
+    } finally {
+      rmSync(f.base, { recursive: true, force: true })
+    }
+  })
+
+  // A FIFO planted between the lstat and the open must not block the hook:
+  // `O_NONBLOCK` lets the open return so `fstat` can refuse the entry, and
+  // acquisition skips instead of hanging inside `open` forever.
+  it(
+    'refuses a FIFO swapped in for the lock between lstat and open without hanging',
+    { skip: process.platform === 'win32' ? 'POSIX FIFOs only' : false },
+    () => {
+      const f = fixture()
+      try {
+        writeFileSync(f.sessionPath, JSON.stringify({ namespace: 'MyProj' }))
+        writeLock(
+          f.lockPath,
+          {
+            pid: 999999,
+            token: 'fifo-holder',
+            created_ms: Date.now() - 11000
+          },
+          11000
+        )
+        let swapped = false
+        __sessionFileLockTest.setHooks({
+          beforeLockOpen: ({ path }) => {
+            if (path !== f.lockPath || swapped) return
+            swapped = true
+            rmSync(f.lockPath, { force: true })
+            execFileSyncTop('mkfifo', [f.lockPath])
+          }
+        })
+
+        const started = Date.now()
+        const handle = __sessionFileLockTest.acquire(f.sessionPath, 500)
+        const elapsed = Date.now() - started
+        assert.equal(handle, null, 'a FIFO lock is refused, not waited on')
+        assert.ok(swapped, 'the test actually swapped in a FIFO')
+        assert.ok(
+          elapsed < 2000,
+          `acquisition must not block inside open (took ${elapsed}ms)`
+        )
+        assert.ok(
+          lstatSync(f.lockPath).isFIFO(),
+          'the planted FIFO is left untouched'
+        )
+        assert.deepEqual(lockLeftovers(f.nsDir), ['active_session.json.lock'])
+      } finally {
+        rmSync(f.base, { recursive: true, force: true })
+      }
+    }
+  )
+
+  it('refuses a stale tokenless break rewritten as a fresh live marker', () => {
+    const f = fixture()
+    try {
+      writeFileSync(f.breakPath, '')
+      const when = new Date(Date.now() - 11000)
+      utimesSync(f.breakPath, when, when)
+      __sessionFileLockTest.setHooks({
+        beforeBreakRecheck: ({ breakPath }) => {
+          writeFileSync(
+            breakPath,
+            JSON.stringify({
+              pid: process.pid,
+              token: 'fresh-live-breaker',
+              created_ms: Date.now()
+            })
+          )
+        }
+      })
+
+      assert.equal(__sessionFileLockTest.recoverStaleBreak(f.breakPath), false)
+      const held = JSON.parse(readFileSync(f.breakPath, 'utf8'))
+      assert.equal(
+        held.token,
+        'fresh-live-breaker',
+        'a fresh live marker survives'
+      )
+    } finally {
+      rmSync(f.base, { recursive: true, force: true })
+    }
+  })
+
+  it('refuses a fresh tokenless break rewrite at the recheck', () => {
+    const f = fixture()
+    try {
+      writeFileSync(f.breakPath, '')
+      const when = new Date(Date.now() - 11000)
+      utimesSync(f.breakPath, when, when)
+      __sessionFileLockTest.setHooks({
+        beforeBreakRecheck: ({ breakPath }) => {
+          // Same inode, new mtime: no longer stale.
+          writeFileSync(breakPath, '')
+        }
+      })
+
+      assert.equal(__sessionFileLockTest.recoverStaleBreak(f.breakPath), false)
+      assert.ok(existsSync(f.breakPath), 'the fresh marker is kept')
+    } finally {
+      rmSync(f.base, { recursive: true, force: true })
+    }
+  })
+
+  it('refuses a stale tokenless break replaced by a different inode', () => {
+    const f = fixture()
+    try {
+      writeFileSync(f.breakPath, '')
+      const when = new Date(Date.now() - 11000)
+      utimesSync(f.breakPath, when, when)
+      __sessionFileLockTest.setHooks({
+        beforeBreakRecheck: ({ breakPath }) => {
+          // Build the sibling while the original still exists so the inode is
+          // guaranteed distinct: removing first lets ext4 reuse the inode and
+          // silently turn this into a same-inode rewrite.
+          const replacement = join(
+            dirname(breakPath),
+            'active_session.json.lock.break.next'
+          )
+          writeFileSync(replacement, '')
+          utimesSync(replacement, when, when)
+          const original = statSync(breakPath)
+          const next = statSync(replacement)
+          assert.equal(
+            next.mtimeMs,
+            original.mtimeMs,
+            'the replacement must carry the exact observed mtime'
+          )
+          assert.notEqual(
+            `${next.dev}:${next.ino}`,
+            `${original.dev}:${original.ino}`,
+            'the replacement must be a different inode'
+          )
+          renameSync(replacement, breakPath)
+        }
+      })
+
+      assert.equal(__sessionFileLockTest.recoverStaleBreak(f.breakPath), false)
+      assert.equal(
+        readFileSync(f.breakPath, 'utf8'),
+        '',
+        'the replacement is left intact'
+      )
+      assert.deepEqual(
+        lockLeftovers(f.nsDir),
+        ['active_session.json.lock.break'],
+        'no .stale rename or temp artifact is left behind'
+      )
+    } finally {
+      rmSync(f.base, { recursive: true, force: true })
+    }
+  })
+
+  it('refuses a symlink swapped in immediately before the break rename', (t) => {
+    const f = fixture()
+    const victim = join(f.base, 'victim.json')
+    try {
+      writeFileSync(victim, '{"kept":true}')
+      writeFileSync(f.breakPath, '')
+      const when = new Date(Date.now() - 11000)
+      utimesSync(f.breakPath, when, when)
+      const probe = join(f.base, 'symlink-probe')
+      try {
+        symlinkSync(victim, probe, 'file')
+        rmSync(probe)
+      } catch (err) {
+        t.skip(`file symlink creation not permitted: ${err.message}`)
+        return
+      }
+      __sessionFileLockTest.setHooks({
+        beforeBreakRename: ({ breakPath }) => {
+          rmSync(breakPath, { force: true })
+          symlinkSync(victim, breakPath)
+        }
+      })
+
+      assert.equal(__sessionFileLockTest.recoverStaleBreak(f.breakPath), false)
+      assert.ok(
+        lstatSync(f.breakPath).isSymbolicLink(),
+        'the swapped link survives'
+      )
+      assert.equal(readFileSync(victim, 'utf8'), '{"kept":true}')
+    } finally {
+      rmSync(f.base, { recursive: true, force: true })
+    }
+  })
+
+  it('caps lock payload reads at 4096 bytes like Rust', () => {
+    const f = fixture()
+    try {
+      writeFileSync(f.sessionPath, JSON.stringify({ namespace: 'MyProj' }))
+      // Valid JSON past the cap: the reader must treat this as a tokenless
+      // payload, so a dead PID inside it cannot authorize an early break.
+      writeFileSync(
+        f.breakPath,
+        `${' '.repeat(4100)}${JSON.stringify({
+          pid: 999999,
+          token: 'past-the-cap',
+          created_ms: Date.now() - 1000
+        })}`
+      )
+      const when = new Date(Date.now() - 1000)
+      utimesSync(f.breakPath, when, when)
+
+      assert.equal(__sessionFileLockTest.acquire(f.sessionPath, 300), null)
+      assert.ok(existsSync(f.breakPath), 'a fresh tokenless break is kept')
+      assert.deepEqual(lockLeftovers(f.nsDir), [
+        'active_session.json.lock.break'
+      ])
+    } finally {
+      rmSync(f.base, { recursive: true, force: true })
+    }
+  })
+
+  it('refuses an unsafe break at the barrier with a warning, not a timeout', (t) => {
+    const f = fixture()
+    const victim = join(f.base, 'victim.json')
+    const errors = []
+    const originalError = console.error
+    try {
+      writeFileSync(f.sessionPath, JSON.stringify({ namespace: 'MyProj' }))
+      writeFileSync(victim, '{"kept":true}')
+      const probe = join(f.base, 'symlink-probe')
+      try {
+        symlinkSync(victim, probe, 'file')
+        rmSync(probe)
+      } catch (err) {
+        t.skip(`file symlink creation not permitted: ${err.message}`)
+        return
+      }
+      __sessionFileLockTest.setHooks({
+        afterLockCreated: ({ breakPath }) => {
+          symlinkSync(victim, breakPath)
+        }
+      })
+      console.error = (...args) => {
+        errors.push(args.join(' '))
+      }
+      const started = Date.now()
+      const handle = __sessionFileLockTest.acquire(f.sessionPath, 400)
+      console.error = originalError
+
+      assert.equal(handle, null)
+      assert.ok(Date.now() - started < 1000, 'an unsafe entry is refused fast')
+      const text = errors.join('\n')
+      assert.match(text, /refusing the session lock break marker/)
+      assert.match(text, /is a symlink/)
+      assert.doesNotMatch(text, /timed out/)
+      assert.equal(readFileSync(victim, 'utf8'), '{"kept":true}')
+      assert.ok(
+        lstatSync(f.breakPath).isSymbolicLink(),
+        'the planted break symlink is left untouched'
+      )
+      assert.ok(!existsSync(f.lockPath), 'our lock is released')
+    } finally {
+      console.error = originalError
+      rmSync(f.base, { recursive: true, force: true })
+    }
+  })
+
+  it('SessionStart keeps a folder a concurrent same-session write recorded', () => {
+    const f = fixture()
+    try {
+      const otherRoot = join(f.base, 'other-project')
+      mkdirSync(join(otherRoot, '.NeuroStrata'), { recursive: true })
+      __sessionFileLockTest.setHooks({
+        afterLockCreated: () => {
+          writeFileSync(
+            f.sessionPath,
+            JSON.stringify({ claude_session_dirs: { ses_race: otherRoot } })
+          )
+        }
+      })
+
+      assert.equal(sessionStart(f.root, 'ses_race', f.home), f.root)
+      const active = JSON.parse(readFileSync(f.sessionPath, 'utf8'))
+      assert.equal(
+        active.claude_session_dirs.ses_race,
+        otherRoot,
+        'first writer wins for the same session'
+      )
+    } finally {
+      rmSync(f.base, { recursive: true, force: true })
+    }
+  })
+
+  it('release leaves a swapped symlink and its target intact', (t) => {
+    const f = fixture()
+    const victim = join(f.base, 'victim.json')
+    try {
+      writeFileSync(f.sessionPath, JSON.stringify({ namespace: 'MyProj' }))
+      writeFileSync(victim, '{"kept":true}')
+      const handle = __sessionFileLockTest.acquire(f.sessionPath)
+      assert.ok(handle)
+      rmSync(f.lockPath)
+      try {
+        symlinkSync(victim, f.lockPath, 'file')
+      } catch (err) {
+        __sessionFileLockTest.release(handle)
+        t.skip(`file symlink creation not permitted: ${err.message}`)
+        return
+      }
+      __sessionFileLockTest.release(handle)
+      assert.ok(
+        lstatSync(f.lockPath).isSymbolicLink(),
+        'the swapped symlink must survive'
+      )
+      assert.equal(readFileSync(victim, 'utf8'), '{"kept":true}')
+    } finally {
+      rmSync(f.base, { recursive: true, force: true })
+    }
+  })
+})
+
+// ──────────────────────────────────────────────────────────────────────
 // Adapter factory + ESM-only (no require)
 // ──────────────────────────────────────────────────────────────────────
 
@@ -1768,6 +4467,117 @@ describe('native task tool tracking + hook registration + pre-commit awk fallbac
         null,
         'native task_complete clears activeTaskId'
       )
+    } finally {
+      server.close()
+      resetClientForTesting()
+    }
+  })
+
+  it('tracks mutations_since_note per (session_id, task_id, worktree) scope without cross-worktree bleed (#572)', async () => {
+    const { server, url: endpoint, counters } = await createMockDaemonServer()
+    try {
+      resetClientForTesting()
+      let beforeHook = null
+      await initialize({
+        config: {
+          namespace: 'scoped-mutations-ns',
+          endpoint,
+          bearerToken: 'tok',
+          strictMode: true,
+          requestTimeoutMs: 1000
+        },
+        tool: {
+          hook: async (name, fn) => {
+            if (name === 'execute.before') beforeHook = fn
+          }
+        }
+      })
+
+      await beforeHook({
+        tool: 'neurostrata_task_claim',
+        args: { id: 'task-alpha', session_id: 'ses-1', worktree: '/wt/one' }
+      })
+
+      await beforeHook({
+        tool: 'edit',
+        args: { path: 'src/a.rs', worktree: '/wt/one' },
+        session_id: 'ses-1'
+      })
+      await beforeHook({
+        tool: 'edit',
+        args: { path: 'src/b.rs', worktree: '/wt/one' },
+        session_id: 'ses-1'
+      })
+      // Second worktree under same session/task starts at 0, not 2
+      await beforeHook({
+        tool: 'edit',
+        args: { path: 'src/c.rs', worktree: '/wt/two' },
+        session_id: 'ses-1'
+      })
+
+      const guards = counters.guardArgs
+      assert.equal(guards.length, 3)
+      assert.equal(guards[0].mutations_since_note, 0)
+      assert.equal(guards[0].worktree, '/wt/one')
+      assert.equal(guards[1].mutations_since_note, 1)
+      assert.equal(guards[1].worktree, '/wt/one')
+      assert.equal(
+        guards[2].mutations_since_note,
+        0,
+        'distinct worktree starts its own Breath mutation counter at 0'
+      )
+      assert.equal(guards[2].worktree, '/wt/two')
+
+      // task_update(note) resets the session+task counters across both worktrees
+      await beforeHook({
+        tool: 'neurostrata_task_update',
+        args: { id: 'task-alpha', note: 'Breath across worktrees' },
+        session_id: 'ses-1'
+      })
+      await beforeHook({
+        tool: 'edit',
+        args: { path: 'src/d.rs', worktree: '/wt/one' },
+        session_id: 'ses-1'
+      })
+      assert.equal(counters.guardArgs.length, 4)
+      assert.equal(
+        counters.guardArgs[3].mutations_since_note,
+        0,
+        'task_update(note) resets the scoped counter back to 0'
+      )
+
+      // #572: omitted worktree and cwd derive from the edited path's checkout
+      // or the host event's cwd, never from the plugin's configured root.
+      const repo = mkdtempSync(join(tmpdir(), 'ns-wt-derive-'))
+      try {
+        mkdirSync(join(repo, '.git'))
+        mkdirSync(join(repo, 'src'))
+        writeFileSync(join(repo, 'src', 'e.rs'), '')
+        writeFileSync(join(repo, 'src', 'f.rs'), '')
+        await beforeHook({
+          tool: 'edit',
+          cwd: repo,
+          args: { path: 'src/e.rs' },
+          session_id: 'ses-1'
+        })
+        await beforeHook({
+          tool: 'edit',
+          cwd: repo,
+          args: { path: 'src/f.rs' },
+          session_id: 'ses-1'
+        })
+        const derived = realpathSync.native(repo)
+        assert.equal(counters.guardArgs[4].worktree, derived)
+        assert.equal(counters.guardArgs[4].mutations_since_note, 0)
+        assert.equal(counters.guardArgs[5].worktree, derived)
+        assert.equal(
+          counters.guardArgs[5].mutations_since_note,
+          1,
+          'the derived worktree keeps its own Breath counter'
+        )
+      } finally {
+        rmSync(repo, { recursive: true, force: true })
+      }
     } finally {
       server.close()
       resetClientForTesting()
@@ -2150,6 +4960,24 @@ describe('native task tool tracking + hook registration + pre-commit awk fallbac
         'note-less PreToolUse Code Mode task_update preserves mutationsSinceNote'
       )
 
+      // A Code Mode file lookup is not recorded as delivered before it runs:
+      // neither handler sends a lookup of its own for the file.
+      const lookupsBefore = counters.memoriesForFilePaths.length
+      const lookup =
+        'neurostrata_memories_for_file({ namespace: "round5-ns", path: "src/cm.ts" })'
+      await beforeHandler({ tool: 'execute', input: { code: lookup } })
+      await handleHookEvent({
+        hook_event_name: 'PreToolUse',
+        tool_name: 'execute',
+        tool_input: { code: lookup }
+      })
+      assert.ok(
+        !counters.memoriesForFilePaths
+          .slice(lookupsBefore)
+          .includes('src/cm.ts'),
+        'Code Mode lookup must not be pre-recorded as delivered'
+      )
+
       // 3. Call-correlated recall: read A queues recall, shell B finishes first without stealing A's recall
       const readBefore = await beforeHandler({
         tool: 'read',
@@ -2462,7 +5290,7 @@ describe('round-6: task_update title invalidation, AST summary formatting, dev s
     }
   })
 
-  it('prefetchMemoriesForFile formats callers, importers, blast_radius_count into [NeuroStrata AST ...] snippet', async () => {
+  it('memories_for_file AST data from an older daemon is formatted into a [NeuroStrata AST ...] snippet', async () => {
     const { server, url } = await createMockDaemonServer()
     try {
       const ctx = {
@@ -2496,35 +5324,40 @@ describe('round-6: task_update title invalidation, AST summary formatting, dev s
             const id = payload.id ?? 0
             const params = payload.params ?? {}
             const name = params.name ?? params.arguments?.name
-            if (name === 'neurostrata_memories_for_file') {
+            // A daemon older than file_touch answers context_plan as the
+            // old planner; the plugin then looks the file up with
+            // memories_for_file, which still carries the AST summary.
+            if (
+              name === 'neurostrata_context_plan' ||
+              name === 'neurostrata_memories_for_file'
+            ) {
+              const reply =
+                name === 'neurostrata_context_plan'
+                  ? { items: [] }
+                  : {
+                      hits: [
+                        {
+                          id: 'mem-rule-1',
+                          valid_from: '2026-01-01T00:00:00Z',
+                          memory_type: 'rule',
+                          content: 'Always claim a task before editing.'
+                        }
+                      ],
+                      ast_summary: {
+                        callers: ['fnA@src/a.rs', 'fnB@src/b.rs'],
+                        importers: ['modC@src/c.rs'],
+                        blast_radius_count: 42,
+                        blast_radius: ['fnX@src/x.rs'],
+                        symbols: ['symbol1', 'symbol2'],
+                        callees: ['callee1'],
+                        imports: ['import1']
+                      }
+                    }
               const astResponse = {
                 jsonrpc: '2.0',
                 id,
                 result: {
-                  content: [
-                    {
-                      type: 'text',
-                      text: JSON.stringify({
-                        hits: [
-                          {
-                            id: 'mem-rule-1',
-                            valid_from: '2026-01-01T00:00:00Z',
-                            memory_type: 'rule',
-                            content: 'Always claim a task before editing.'
-                          }
-                        ],
-                        ast_summary: {
-                          callers: ['fnA@src/a.rs', 'fnB@src/b.rs'],
-                          importers: ['modC@src/c.rs'],
-                          blast_radius_count: 42,
-                          blast_radius: ['fnX@src/x.rs'],
-                          symbols: ['symbol1', 'symbol2'],
-                          callees: ['callee1'],
-                          imports: ['import1']
-                        }
-                      })
-                    }
-                  ]
+                  content: [{ type: 'text', text: JSON.stringify(reply) }]
                 }
               }
               res.writeHead(200, { 'Content-Type': 'application/json' })
@@ -2789,7 +5622,9 @@ describe('round-8: Codex apply_patch extraction, decoded ledger matching, and ba
         'memories_for_file must run for the patched file'
       )
       assert.ok(
-        counters.memoriesForFilePaths.includes('src/codex.rs'),
+        counters.memoriesForFilePaths.includes(
+          `${process.cwd()}${sep}src/codex.rs`
+        ),
         `patched path must be queried, got ${JSON.stringify(counters.memoriesForFilePaths)}`
       )
       const blob = JSON.stringify(result ?? {})
@@ -2827,7 +5662,9 @@ describe('round-8: Codex apply_patch extraction, decoded ledger matching, and ba
         'memories_for_file must run for the added file'
       )
       assert.ok(
-        counters.memoriesForFilePaths.includes('src/new.rs'),
+        counters.memoriesForFilePaths.includes(
+          `${process.cwd()}${sep}src/new.rs`
+        ),
         `added path must be queried, got ${JSON.stringify(counters.memoriesForFilePaths)}`
       )
       const blob = JSON.stringify(result ?? {})
@@ -2905,7 +5742,9 @@ describe('round-8: Codex apply_patch extraction, decoded ledger matching, and ba
         `the cell body must reach guard_validate, got ${counters.guardArgs[0].payload}`
       )
       assert.ok(
-        counters.memoriesForFilePaths.includes('notebooks/analysis.ipynb'),
+        counters.memoriesForFilePaths.includes(
+          `${process.cwd()}${sep}notebooks/analysis.ipynb`
+        ),
         `the notebook path must be recalled, got ${JSON.stringify(counters.memoriesForFilePaths)}`
       )
     } finally {
@@ -2970,7 +5809,9 @@ describe('round-8: Codex apply_patch extraction, decoded ledger matching, and ba
         tool_input: { command: patch }
       })
       assert.ok(
-        counters.memoriesForFilePaths.includes('src/run.rs'),
+        counters.memoriesForFilePaths.includes(
+          `${process.cwd()}${sep}src/run.rs`
+        ),
         `the patched path must be recalled, got ${JSON.stringify(counters.memoriesForFilePaths)}`
       )
       assert.equal(counters.guardValidate, 1)
@@ -2982,6 +5823,192 @@ describe('round-8: Codex apply_patch extraction, decoded ledger matching, and ba
       server.close()
       resetModuleState()
     }
+  })
+
+  describe('relative tool paths are joined onto the agent folder', () => {
+    const start = async (url) =>
+      initialize({
+        config: {
+          namespace: 'abs-ns',
+          endpoint: url,
+          bearerToken: 'tok',
+          strictMode: false,
+          requestTimeoutMs: 500
+        },
+        tool: { hook: async () => {} },
+        hooks: {}
+      })
+    const readFrom = (cwd, toolInput) =>
+      handleHookEvent({
+        hook_event_name: 'PreToolUse',
+        tool_name: 'read',
+        cwd,
+        tool_input: toolInput
+      })
+
+    it('a relative file_path is sent joined onto event.cwd', async () => {
+      const { server, url, counters } = await createMockDaemonServer()
+      const root = mkdtempSync(join(tmpdir(), 'ns-abs-cwd-'))
+      try {
+        await start(url)
+        await readFrom(join(root, 'src'), { file_path: 'lib.rs' })
+        assert.deepEqual(counters.memoriesForFilePaths, [
+          resolve(root, 'src', 'lib.rs')
+        ])
+      } finally {
+        server.close()
+        rmSync(root, { recursive: true, force: true })
+        resetModuleState()
+      }
+    })
+
+    // A CLI-hook event without `cwd` falls back to the hook process's folder,
+    // which for these harnesses is the session's folder (ruled on in #519).
+    it('a relative file_path on an event without cwd is joined onto the hook process folder', async () => {
+      const { server, url, counters } = await createMockDaemonServer()
+      try {
+        await start(url)
+        await handleHookEvent({
+          hook_event_name: 'PreToolUse',
+          tool_name: 'read',
+          tool_input: { file_path: 'lib.rs' }
+        })
+        assert.deepEqual(counters.memoriesForFilePaths, [
+          resolve(process.cwd(), 'lib.rs')
+        ])
+      } finally {
+        server.close()
+        resetModuleState()
+      }
+    })
+
+    it('absolute POSIX and Windows paths pass through unchanged', async () => {
+      const { server, url, counters } = await createMockDaemonServer()
+      try {
+        await start(url)
+        await readFrom('/elsewhere', { file_path: '/repo/src/a.rs' })
+        await readFrom('/elsewhere', { file_path: 'C:\\repo\\src\\b.rs' })
+        await readFrom('/elsewhere', { file_path: 'D:/repo/src/c.rs' })
+        assert.deepEqual(counters.memoriesForFilePaths, [
+          '/repo/src/a.rs',
+          'C:\\repo\\src\\b.rs',
+          'D:/repo/src/c.rs'
+        ])
+      } finally {
+        server.close()
+        resetModuleState()
+      }
+    })
+
+    it('a Codex apply_patch header is joined onto event.cwd', async () => {
+      const { server, url, counters } = await createMockDaemonServer()
+      const root = mkdtempSync(join(tmpdir(), 'ns-abs-patch-'))
+      try {
+        await start(url)
+        await handleHookEvent({
+          hook_event_name: 'PreToolUse',
+          tool_name: 'apply_patch',
+          cwd: join(root, 'crate'),
+          tool_input: {
+            command:
+              '*** Begin Patch\n*** Update File: a.rs\n@@\n-x\n+y\n*** End Patch'
+          }
+        })
+        assert.deepEqual(counters.memoriesForFilePaths, [
+          resolve(root, 'crate', 'a.rs')
+        ])
+      } finally {
+        server.close()
+        rmSync(root, { recursive: true, force: true })
+        resetModuleState()
+      }
+    })
+
+    it('one relative name from two folders is recalled twice', async () => {
+      const { server, url, counters } = await createMockDaemonServer()
+      const root = mkdtempSync(join(tmpdir(), 'ns-abs-two-'))
+      try {
+        await start(url)
+        await readFrom(join(root, 'one'), { file_path: 'lib.rs' })
+        await readFrom(join(root, 'two'), { file_path: 'lib.rs' })
+        assert.deepEqual(counters.memoriesForFilePaths, [
+          resolve(root, 'one', 'lib.rs'),
+          resolve(root, 'two', 'lib.rs')
+        ])
+      } finally {
+        server.close()
+        rmSync(root, { recursive: true, force: true })
+        resetModuleState()
+      }
+    })
+
+    // `..` after a symlink names a different file than the lexical collapse,
+    // so the daemon resolves it, not the plugin.
+    it('a relative path keeps its .. parts', async () => {
+      const { server, url, counters } = await createMockDaemonServer()
+      const root = mkdtempSync(join(tmpdir(), 'ns-abs-dotdot-'))
+      try {
+        await start(url)
+        await readFrom(root, { file_path: 'sub/../x.rs' })
+        assert.deepEqual(counters.memoriesForFilePaths, [
+          `${root}${sep}sub/../x.rs`
+        ])
+      } finally {
+        server.close()
+        rmSync(root, { recursive: true, force: true })
+        resetModuleState()
+      }
+    })
+
+    // The recall label is the daemon's resolved_path, so an agent in a
+    // subfolder sees which file the rules govern.
+    const startAt = async (url, directory) =>
+      initialize({
+        directory,
+        config: {
+          namespace: 'abs-ns',
+          endpoint: url,
+          bearerToken: 'tok',
+          strictMode: false,
+          requestTimeoutMs: 500
+        },
+        tool: { hook: async () => {} },
+        hooks: {}
+      })
+    const labelOf = (out) => {
+      const m = /\[NeuroStrata Governing Memories for ([^\]]*)\]/.exec(
+        String(out?.systemMessage ?? '')
+      )
+      return m ? m[1] : null
+    }
+
+    it('the label is the resolved_path from a subfolder', async () => {
+      const root = mkdtempSync(join(tmpdir(), 'ns-abs-label-'))
+      const { server, url } = await createMockDaemonServer({ root })
+      try {
+        await startAt(url, root)
+        const out = await readFrom(join(root, 'sub'), { file_path: 'lib.rs' })
+        assert.equal(labelOf(out), 'sub/lib.rs')
+      } finally {
+        server.close()
+        rmSync(root, { recursive: true, force: true })
+        resetModuleState()
+      }
+    })
+
+    it('a reply without resolved_path labels the path as sent', async () => {
+      const root = mkdtempSync(join(tmpdir(), 'ns-abs-nolabel-'))
+      const { server, url } = await createMockDaemonServer({ root: null })
+      try {
+        await startAt(url, root)
+        const out = await readFrom(join(root, 'sub'), { file_path: 'lib.rs' })
+        assert.equal(labelOf(out), resolve(root, 'sub', 'lib.rs'))
+      } finally {
+        server.close()
+        rmSync(root, { recursive: true, force: true })
+        resetModuleState()
+      }
+    })
   })
 
   it('hook runners keep the disk namespace when NEUROSTRATA_NAMESPACE is unset', async () => {
@@ -3261,8 +6288,11 @@ describe('round-9: governed_prefixes records the queried path verbatim', () => {
 describe('round-9: denied edit restores prefetch dedup state', () => {
   it('the allowed retry still receives the governing memories', async () => {
     let reject = true
+    // The mock leaves out what the session already got, as the daemon does,
+    // so only the give-back lets the retry see the rule again.
     const { server, url, counters } = await createMockDaemonServer({
-      guardReject: () => reject
+      guardReject: () => reject,
+      ledger: new Map()
     })
     try {
       resetClientForTesting()
@@ -3280,6 +6310,7 @@ describe('round-9: denied edit restores prefetch dedup state', () => {
 
       const denied = await handleHookEvent({
         hook_event_name: 'PreToolUse',
+        session_id: 'r9-session',
         tool_name: 'write',
         tool_input: { file_path: 'src/foo.ts', content: 'x' }
       })
@@ -3294,6 +6325,7 @@ describe('round-9: denied edit restores prefetch dedup state', () => {
       reject = false
       const allowed = await handleHookEvent({
         hook_event_name: 'PreToolUse',
+        session_id: 'r9-session',
         tool_name: 'write',
         tool_input: { file_path: 'src/foo.ts', content: 'x' }
       })
@@ -3326,17 +6358,12 @@ describe('round-9: CLI hook runners flush stdout before exiting', () => {
     ]
     for (const rel of sources) {
       const src = readFileSync(new URL(rel, import.meta.url), 'utf8')
-      const marker = 'await writeStdout(JSON.stringify(out));'
+      const marker = 'await writeStdout(JSON.stringify(out))'
       const idx = src.indexOf(marker)
       assert.ok(idx !== -1, `${rel}: missing awaited stdout write`)
       assert.ok(
         !src.includes('process.stdout.write(JSON.stringify(out))'),
         `${rel}: un-awaited stdout write still present`
-      )
-      const after = src.slice(idx + marker.length)
-      assert.ok(
-        /^\s*return;/.test(after),
-        `${rel}: the runner must return directly after the awaited write`
       )
       // process.exit while a daemon socket is open crashes node on Windows,
       // and the host then treats the hook as failed.
@@ -3348,6 +6375,346 @@ describe('round-9: CLI hook runners flush stdout before exiting', () => {
         src.includes('const writeStdout = (text) =>'),
         `${rel}: writeStdout helper missing`
       )
+    }
+  })
+
+  it('runner catches fail closed only for pre-tool events and await stdout', () => {
+    for (const name of ['claude', 'codex', 'github-cli', 'opencode']) {
+      const rel = `../${name}/cli-hook.mjs`
+      const src = readFileSync(new URL(rel, import.meta.url), 'utf8')
+      const tail = src.slice(src.indexOf('main().catch'))
+      // A failed Stop blocks the turn with exit code 2; elsewhere only
+      // PreToolUse takes a deny decision (#425).
+      assert.match(
+        tail,
+        /failed !== ['"]pretooluse['"]/,
+        `${rel}: fail-closed behavior must be limited to PreToolUse`
+      )
+      assert.match(
+        tail,
+        /permissionDecision:\s*['"]deny['"]/,
+        `${rel}: pre-tool failures must emit a deny decision`
+      )
+      assert.ok(
+        tail.includes('await writeStdout('),
+        `${rel}: the catch response must be awaited on stdout`
+      )
+    }
+  })
+
+  // The installer's CLI_HOOK_RUNNER_MJS and each package's cli-hook.mjs keep
+  // their own structure but must behave the same; both run here against one
+  // stand-in bundle. HANDLERS exports every handler a newer bundle has, THROW
+  // fails the handler, THROW_EARLY fails the project folder lookup.
+  it('both runners gate unhandled events and reply to a failure by event', async () => {
+    const embedded = readFileSync(
+      new URL('../../src/task/harness_plugins.rs', import.meta.url),
+      'utf8'
+    ).match(/const CLI_HOOK_RUNNER_MJS: &str = r#"([\s\S]*?)"#;/)
+    assert.ok(embedded, 'CLI_HOOK_RUNNER_MJS must be extractable')
+    const bundle = `const on = (name) => Boolean(process.env[name]);
+const marker = on("HANDLERS") ? async () => ({}) : undefined;
+export const handleSessionStartEvent = marker;
+export const writeSessionHandoff = marker;
+export const handlePostToolUseEvent = marker;
+export function resolveHookProjectDir(harness, event) {
+  if (on("THROW_EARLY")) throw new Error("early");
+  return event.cwd;
+}
+export const readHarnessConfig = () => ({});
+export const usableNamespace = () => undefined;
+export async function initialize() {}
+export async function onTurnEnd() {}
+export async function handleHookEvent() {
+  if (on("THROW")) throw new Error("boom");
+  return { ran: "handleHookEvent" };
+}
+export default { handleHookEvent };
+`
+    const base = mkdtempSync(join(tmpdir(), 'ns-runner-sync-'))
+    const runners = []
+    for (const harness of ['claude', 'codex', 'github-cli', 'opencode']) {
+      const copy = readFileSync(
+        new URL(`../${harness}/cli-hook.mjs`, import.meta.url),
+        'utf8'
+      )
+      runners.push({
+        label: `plugins/${harness}/cli-hook.mjs`,
+        harness,
+        source: copy
+      })
+    }
+    for (const harness of ['claude', 'github-cli']) {
+      runners.push({
+        label: `installer runner as ${harness}`,
+        harness,
+        source: embedded[1]
+      })
+    }
+    const run = (dir, { named, copilot, flags = [] }) =>
+      new Promise((resolveRun, rejectRun) => {
+        const env = { ...process.env }
+        for (const name of [
+          'NEUROSTRATA_HOOK_EVENT',
+          'NEUROSTRATA_NAMESPACE',
+          'CLAUDE_PROJECT_DIR',
+          'HANDLERS',
+          'THROW',
+          'THROW_EARLY'
+        ]) {
+          delete env[name]
+        }
+        // Copilot names its event only in NEUROSTRATA_HOOK_EVENT.
+        if (copilot) env.NEUROSTRATA_HOOK_EVENT = copilot
+        for (const flag of flags) env[flag] = '1'
+        const input = { cwd: dir, toolName: 'bash', toolArgs: '{}' }
+        if (named) input.hook_event_name = named
+        const child = spawn(process.execPath, [join(dir, 'cli-hook.mjs')], {
+          cwd: dir,
+          env,
+          stdio: ['pipe', 'pipe', 'ignore']
+        })
+        let stdout = ''
+        child.stdout.on('data', (chunk) => {
+          stdout += chunk
+        })
+        child.on('error', rejectRun)
+        child.on('close', (code) => resolveRun({ stdout, code }))
+        child.stdin.end(JSON.stringify(input))
+      })
+    const ran = { ran: 'handleHookEvent' }
+    // Claude's SessionStart always goes to the plugin.
+    const sessionStart = (harness) => (harness === 'claude' ? ran : {})
+    // [input, expected reply (or the deny shape), exit code]
+    const cases = [
+      [{ copilot: 'postToolUse' }, {}, 0],
+      [{ copilot: 'postToolUse', flags: ['HANDLERS'] }, ran, 0],
+      [{ copilot: 'postToolUse', flags: ['HANDLERS', 'THROW'] }, {}, 0],
+      [{ copilot: 'postToolUse', flags: ['HANDLERS', 'THROW_EARLY'] }, {}, 0],
+      [{ copilot: 'preToolUse' }, ran, 0],
+      [{ copilot: 'sessionStart' }, sessionStart, 0],
+      [{ copilot: 'sessionEnd', flags: ['HANDLERS', 'THROW_EARLY'] }, {}, 0],
+      [{ copilot: 'sessionEnd', flags: ['HANDLERS'] }, ran, 0],
+      [{ named: 'SessionStart' }, sessionStart, 0],
+      [{ named: 'SessionStart', flags: ['HANDLERS'] }, ran, 0],
+      [{ named: 'PreCompact', flags: ['HANDLERS'] }, ran, 0],
+      [{ named: 'SessionStart', flags: ['THROW'] }, {}, 0],
+      [{ named: 'PreCompact' }, {}, 0],
+      [{ named: 'PreCompact', flags: ['HANDLERS', 'THROW'] }, {}, 0],
+      [{ named: 'PostToolUse' }, {}, 0],
+      [{ named: 'SubagentStop', flags: ['THROW'] }, {}, 0],
+      // The Claude runner enforces Stop's reply shape even on the stand-in
+      // path; the other runners pass the handler reply through.
+      [
+        { named: 'Stop' },
+        (harness) => (harness === 'claude' ? { continue: true } : ran),
+        0
+      ],
+      [{ named: 'Stop', flags: ['THROW'] }, {}, 2],
+      [{ copilot: 'preToolUse', flags: ['THROW'] }, 'top-level deny', 0],
+      [{ named: 'PreToolUse', flags: ['THROW'] }, 'deny', 0],
+      [{ flags: ['THROW'] }, 'deny', 0]
+    ]
+    try {
+      for (const [index, runner] of runners.entries()) {
+        const dir = join(base, String(index), runner.harness)
+        mkdirSync(join(dir, 'dist'), { recursive: true })
+        writeFileSync(join(dir, 'cli-hook.mjs'), runner.source)
+        writeFileSync(
+          join(dir, 'package.json'),
+          JSON.stringify({ type: 'module' })
+        )
+        writeFileSync(join(dir, 'dist', 'index.js'), bundle)
+        const results = await Promise.all(
+          cases.map(([input]) => run(dir, input))
+        )
+        for (const [i, [input, expected, code]] of cases.entries()) {
+          const what = `${runner.label} ${JSON.stringify(input)}`
+          const { stdout, code: status } = results[i]
+          assert.equal(status, code, `${what}: exit code`)
+          const reply = JSON.parse(stdout)
+          // A deny carries exactly these fields: Codex rejects any other
+          // (such as `continue`) on PreToolUse.
+          if (expected === 'top-level deny') {
+            assert.deepEqual(
+              Object.keys(reply).sort(),
+              ['permissionDecision', 'permissionDecisionReason'],
+              what
+            )
+            assert.equal(reply.permissionDecision, 'deny', what)
+            assert.match(
+              reply.permissionDecisionReason,
+              /^NeuroStrata hook runner failed: /,
+              what
+            )
+          } else if (expected === 'deny') {
+            assert.deepEqual(Object.keys(reply), ['hookSpecificOutput'], what)
+            assert.deepEqual(
+              Object.keys(reply.hookSpecificOutput).sort(),
+              [
+                'hookEventName',
+                'permissionDecision',
+                'permissionDecisionReason'
+              ],
+              what
+            )
+            assert.equal(
+              reply.hookSpecificOutput.hookEventName,
+              'PreToolUse',
+              what
+            )
+            assert.equal(
+              reply.hookSpecificOutput.permissionDecision,
+              'deny',
+              what
+            )
+          } else {
+            const want =
+              typeof expected === 'function'
+                ? expected(runner.harness)
+                : expected
+            assert.deepEqual(reply, want, what)
+          }
+        }
+      }
+    } finally {
+      rmSync(base, { recursive: true, force: true })
+    }
+  })
+
+  it('opencode PostToolUse bounds output, has a deterministic fallback id, and rejects empty content (J-17/J-20/J-22)', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'ns-opencode-post-'))
+    const capture = join(dir, 'calls.jsonl')
+    try {
+      mkdirSync(join(dir, 'dist'), { recursive: true })
+      writeFileSync(
+        join(dir, 'cli-hook.mjs'),
+        readFileSync(
+          new URL('../opencode/cli-hook.mjs', import.meta.url),
+          'utf8'
+        )
+      )
+      writeFileSync(
+        join(dir, 'package.json'),
+        JSON.stringify({ type: 'module' })
+      )
+      writeFileSync(
+        join(dir, 'dist', 'index.js'),
+        `import { appendFileSync } from 'node:fs'
+export const WORKING_SET_FRAME_OPEN = '<frame>'
+export function adapterStatus() { return { namespace: 'cap-ns' } }
+export function currentSessionEpoch() { return 0 }
+export async function runWorkingSetContextCycle() { return { changed: false } }
+export async function runWorkingSetPromptCycle() { return { changed: false } }
+export async function runWorkingSetToolCycle(args) {
+  appendFileSync(process.env.NS_CAPTURE, JSON.stringify(args) + '\\n')
+  return { replacementText: null, changed: false }
+}
+export function resolveHookProjectDir(_harness, event) { return event.cwd ?? process.cwd() }
+export function readHarnessConfig() { return {} }
+export function usableNamespace() { return undefined }
+export async function initialize() {}
+export async function onTurnEnd() {}
+export default {}
+`
+      )
+      const runPost = (event) =>
+        new Promise((resolveRun, rejectRun) => {
+          const child = spawn(process.execPath, [join(dir, 'cli-hook.mjs')], {
+            cwd: dir,
+            env: { ...process.env, NS_CAPTURE: capture },
+            stdio: ['pipe', 'pipe', 'ignore']
+          })
+          let stdout = ''
+          child.stdout.on('data', (chunk) => {
+            stdout += chunk
+          })
+          child.on('error', rejectRun)
+          child.on('close', () => resolveRun(stdout))
+          child.stdin.end(
+            JSON.stringify({
+              hook_event_name: 'PostToolUse',
+              session_id: 'ses_1',
+              cwd: dir,
+              tool_name: 'bash',
+              tool_input: { cmd: 'x' },
+              ...event
+            })
+          )
+        })
+      const calls = () =>
+        readFileSync(capture, 'utf8')
+          .trim()
+          .split('\n')
+          .filter(Boolean)
+          .map((line) => JSON.parse(line))
+
+      // J-17: oversized tool output is bounded before it reaches the working set.
+      await runPost({
+        tool_response: 'z'.repeat(20000),
+        tool_use_id: 'toolu_1'
+      })
+      let [call] = calls()
+      assert.equal(call.eventId, 'opencode:PostToolUse:toolu_1')
+      assert.equal(call.outputIsText, true)
+      const marker = '\n[truncated by NeuroStrata hook]'
+      assert.equal(call.rawText.length, 16384 + marker.length)
+      assert.ok(call.rawText.endsWith(marker))
+
+      // J-22: an empty content[] is not successful text output.
+      rmSync(capture, { force: true })
+      await runPost({ tool_response: { content: [] } })
+      ;[call] = calls()
+      assert.equal(call.rawText, null)
+      assert.equal(call.outputIsText, false)
+
+      // J-22: all-empty text parts are not successful text output either.
+      rmSync(capture, { force: true })
+      await runPost({ tool_response: { content: [{ type: 'text', text: '' }] } })
+      ;[call] = calls()
+      assert.equal(call.rawText, null)
+      assert.equal(call.outputIsText, false)
+
+      // J-20: with no aliased id, the fallback id is deterministic per event.
+      rmSync(capture, { force: true })
+      await runPost({ tool_response: 'small' })
+      await runPost({ tool_response: 'small' })
+      await runPost({ tool_response: 'small', tool_input: { cmd: 'y' } })
+      const ids = calls().map((c) => c.eventId)
+      assert.equal(ids[0], ids[1], 'the same event yields the same fallback id')
+      assert.notEqual(ids[0], ids[2], 'different events yield different ids')
+      assert.match(ids[0], /^opencode:PostToolUse:fallback:[0-9a-f]{16}$/)
+
+      // J-17: the cap is a UTF-8 BYTE budget, so multibyte text is measured
+      // honestly and an astral character that fits is kept whole.
+      rmSync(capture, { force: true })
+      await runPost({
+        tool_response: 'a'.repeat(16380) + '🧠tail',
+        tool_use_id: 'toolu_2'
+      })
+      ;[call] = calls()
+      assert.equal(call.outputIsText, true)
+      assert.ok(Buffer.byteLength(call.rawText) <= 16384 + marker.length)
+      assert.ok(
+        call.rawText.startsWith('a'.repeat(16380) + '🧠'),
+        'the astral character that fits the byte budget survives whole'
+      )
+      assert.ok(
+        !/[\uD800-\uDBFF](?![\uDC00-\uDFFF])/u.test(call.rawText),
+        'truncation never leaves a lone surrogate'
+      )
+      rmSync(capture, { force: true })
+      await runPost({
+        tool_response: '🧠'.repeat(5000),
+        tool_use_id: 'toolu_3'
+      })
+      ;[call] = calls()
+      assert.ok(
+        Buffer.byteLength(call.rawText) <= 16384 + marker.length,
+        'the byte cap holds for 4-byte code points'
+      )
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
     }
   })
 })
@@ -3501,24 +6868,22 @@ describe('sessionContextHandler bridge formatting (no [object Object])', () => {
       await sessionContextHandler(ev, config)
       const ctx = ev.additionalContext ?? ''
       assert.ok(
-        ctx.includes('[NeuroStrata Conceptual Bridges]'),
-        'bridges section present'
+        ctx.includes('[Young] bridge:t1 | always claim first'),
+        'object bridge projected into YoungGen'
+      )
+      assert.ok(
+        ctx.includes('[Young] bridge:t3 | gate blocks'),
+        'object with source_id falls back to target_type'
+      )
+      assert.ok(
+        ctx.includes(
+          '[Young] bridge:a plain string bridge | a plain string bridge'
+        ),
+        'string bridge passed through'
       )
       assert.ok(
         !ctx.includes('[object Object]'),
         'no [object Object] in bridge formatting'
-      )
-      assert.ok(
-        ctx.includes('[rule] t1: always claim first (src/a.rs)'),
-        'object bridge formatted cleanly'
-      )
-      assert.ok(
-        ctx.includes('a plain string bridge'),
-        'string bridge passed through'
-      )
-      assert.ok(
-        ctx.includes('[fact] t3: gate blocks'),
-        'object with source_id falls back to target_type'
       )
     } finally {
       rmSync(tmpDir, { recursive: true, force: true })
@@ -3619,7 +6984,9 @@ describe('Task 1.1: execute.after V2 result mutation (via hook registration)', (
     const tmpDir = mkdtempSync(join(tmpdir(), 'ns-core-exec-'))
     const nsDir = join(tmpDir, '.NeuroStrata')
     mkdirSync(nsDir, { recursive: true })
-    const { server, url, counters } = await createMockDaemonServer()
+    const { server, url, counters } = await createMockDaemonServer({
+      root: tmpDir
+    })
     let afterHandler = null
     try {
       const ctx = {
@@ -3682,7 +7049,9 @@ describe('Task 1.1: execute.after V2 result mutation (via hook registration)', (
     const tmpDir = mkdtempSync(join(tmpdir(), 'ns-core-dedup-'))
     const nsDir = join(tmpDir, '.NeuroStrata')
     mkdirSync(nsDir, { recursive: true })
-    const { server, url, counters } = await createMockDaemonServer()
+    const { server, url, counters } = await createMockDaemonServer({
+      root: tmpDir
+    })
     let afterHandler = null
     try {
       const ctx = {
@@ -3863,7 +7232,8 @@ describe('daemon memory advisory (#140)', () => {
     const first = extractDaemonMemoryAdvisory(text, showAt)
     assert.notEqual(first, null, 'a marked error channel yields the advisory')
     assert.match(first, /DAEMON MEMORY ADVISORY/)
-    assert.match(first, /NEUROSTRATA_BUFFER_POOL_MB/)
+    assert.match(first, /NEUROSTRATA_BUFFER_POOL_BYTES/)
+    assert.match(first, /store\.buffer_pool_bytes/)
 
     const withinWindow = extractDaemonMemoryAdvisory(
       text,
@@ -4381,7 +7751,20 @@ describe('guard_validate cwd/worktree propagation + shell mutation exemption', (
       )
       const guard2 = counters.guardArgs.at(-1)
       assert.equal(guard2.cwd, process.cwd(), 'cwd defaults to project root')
-      assert.equal(guard2.worktree, process.cwd(), 'worktree defaults to cwd')
+      // The worktree is the checkout holding cwd, so the test passes from the
+      // repo root (CI) and from plugins/core (`npm test`) alike.
+      // Independent oracle: git names the checkout holding cwd. A silent
+      // fallback to cwd would let the assertion pass without testing the walk.
+      const { execFileSync } = await import('node:child_process')
+      const checkout = execFileSync('git', ['rev-parse', '--show-toplevel'], {
+        cwd: process.cwd(),
+        encoding: 'utf8'
+      }).trim()
+      assert.equal(
+        guard2.worktree,
+        realpathSync.native(checkout),
+        'worktree defaults to the checkout holding cwd'
+      )
     } finally {
       server.close()
       resetModuleState()
@@ -5133,6 +8516,5084 @@ describe('audit W4: two-argument Code Mode intent intake (#311)', () => {
     } finally {
       server.close()
       resetModuleState()
+    }
+  })
+
+  it('a NeuroStrata tool under a harness prefix gets no reminder', async () => {
+    const { server, afterHandler } = await setupAfterHandler()
+    try {
+      // Real harnesses prefix MCP tools; a task's stored notes are data.
+      for (const name of [
+        'mcp__neurostrata__neurostrata_task_get',
+        'neurostrata_neurostrata_task_get',
+        'neurostrata_task_get'
+      ]) {
+        const event = {
+          name,
+          sessionID: 'ses-w4',
+          args: {},
+          status: 'completed',
+          result: {
+            content: 'next step: TODO: wire the hook',
+            output: 'next step: TODO: wire the hook'
+          }
+        }
+        await afterHandler(event)
+        assert.ok(
+          !JSON.stringify(event).includes('TASK INTENT DETECTED'),
+          `${name} must not carry the intent reminder`
+        )
+      }
+      // Positive control: another server's tool with the same text still nudges.
+      const other = {
+        name: 'mcp__other__search',
+        sessionID: 'ses-w4',
+        args: {},
+        status: 'completed',
+        result: {
+          content: 'next step: TODO: wire the hook',
+          output: 'next step: TODO: wire the hook'
+        }
+      }
+      await afterHandler(other)
+      assert.ok(
+        JSON.stringify(other).includes('TASK INTENT DETECTED'),
+        'a non-NeuroStrata tool result still receives the reminder'
+      )
+    } finally {
+      server.close()
+      resetModuleState()
+    }
+  })
+})
+
+describe('canonicalToolName', () => {
+  it('strips each harness prefix from a NeuroStrata tool and nothing else', () => {
+    for (const [raw, bare] of [
+      ['neurostrata_task_claim', 'neurostrata_task_claim'],
+      ['mcp__neurostrata__neurostrata_task_claim', 'neurostrata_task_claim'],
+      ['neurostrata_neurostrata_get_snapshot', 'neurostrata_get_snapshot'],
+      ['neurostrata.neurostrata_add_memory', 'neurostrata_add_memory'],
+      ['xneurostrata_task_claim', 'xneurostrata_task_claim'],
+      ['Read', 'Read'],
+      ['mcp__other__search', 'mcp__other__search'],
+      ['', '']
+    ]) {
+      assert.equal(canonicalToolName(raw), bare, raw)
+    }
+  })
+})
+
+// Code-scanning polynomial-redos regression (alerts 25-27): quote stripping
+// must be linear and preserve the original match semantics.
+describe('usableNamespace — linear quote stripping (code-scanning 25-27)', () => {
+  async function usable() {
+    const mod = await import('./dist/index.js')
+    assert.equal(
+      typeof mod.usableNamespace,
+      'function',
+      'helper exported from dist'
+    )
+    return mod.usableNamespace
+  }
+
+  it('strips leading/trailing single and double quotes', async () => {
+    const f = await usable()
+    assert.equal(f('"ns"'), 'ns')
+    assert.equal(f("'ns'"), 'ns')
+    assert.equal(f("\"'ns'"), 'ns')
+    assert.equal(f('  "ns"  '), 'ns')
+    assert.equal(f('project:core'), 'project:core')
+    assert.equal(f('"unterminated'), 'unterminated')
+    assert.equal(f('""""'), undefined)
+  })
+
+  it('handles long quote runs without superlinear backtracking', async () => {
+    const f = await usable()
+    const adversarial =
+      Array.from({ length: 200 }, () => '"'.repeat(50) + 'x').join('') +
+      "'".repeat(50)
+    assert.equal(f(adversarial), undefined)
+    assert.equal(f('"'.repeat(20000) + 'ns' + "'".repeat(20000)), 'ns')
+  })
+})
+
+// ── PR #400 review regressions ──────────────────────────────────────────
+describe('PR #400 namespace resolution regressions', () => {
+  const made = []
+  const tmp = () => {
+    const d = mkdtempSync(join(tmpdir(), 'ns-400-core-'))
+    made.push(d)
+    return d
+  }
+  afterEach(() => {
+    while (made.length) rmSync(made.pop(), { recursive: true, force: true })
+  })
+
+  it('stops at a session config whose namespace is unusable', () => {
+    const session = tmp()
+    const runnerRoot = tmp()
+    const sessionCfg = join(
+      session,
+      '.NeuroStrata',
+      'plugins',
+      'claude',
+      'neurostrata.json'
+    )
+    mkdirSync(dirname(sessionCfg), { recursive: true })
+    writeFileSync(sessionCfg, JSON.stringify({ namespace: '$INVALID' }))
+    const runnerCfg = join(
+      runnerRoot,
+      '.NeuroStrata',
+      'plugins',
+      'claude',
+      'neurostrata.json'
+    )
+    mkdirSync(dirname(runnerCfg), { recursive: true })
+    writeFileSync(runnerCfg, JSON.stringify({ namespace: 'runner-project' }))
+    const runnerDir = dirname(runnerCfg)
+    assert.deepEqual(readHarnessConfig('claude', session, runnerDir), {})
+    rmSync(sessionCfg)
+    assert.deepEqual(readHarnessConfig('claude', session, runnerDir), {
+      namespace: 'runner-project'
+    })
+  })
+
+  it('ignores an invalid env namespace copied into config.namespace', () => {
+    const cwd = tmp()
+    const invalid = '$NS; rm -rf /'
+    process.env.NEUROSTRATA_NAMESPACE = invalid
+    try {
+      const cfg = resolveConfig({ namespace: invalid }, cwd)
+      assert.notEqual(cfg.namespace, invalid)
+    } finally {
+      delete process.env.NEUROSTRATA_NAMESPACE
+    }
+  })
+})
+
+const wsHash = (value) => createHash('sha256').update(value).digest('hex')
+const wsCanonicalRoot = (root) => {
+  const normalized = realpathSync.native(root).replace(/\\/g, '/')
+  return normalized.length > 1 ? normalized.replace(/\/+$/u, '') : normalized
+}
+const wsScope = (root, overrides = {}) => ({
+  projectRoot: root,
+  projectId: wsHash(wsCanonicalRoot(root)),
+  namespace: 'NeuroStrata',
+  sessionId: 'session-ws',
+  epoch: 0,
+  ...overrides
+})
+const wsNode = (id, kind, overrides = {}) => {
+  const value = {
+    id,
+    kind,
+    label: id,
+    summary: `summary:${id}`,
+    governing_ids: [],
+    byte_cost: 64,
+    last_touched_turn: 0,
+    expand_tool:
+      kind === 'golden_rule'
+        ? 'neurostrata_get_snapshot'
+        : kind === 'file' || kind === 'symbol'
+          ? 'neurostrata_memories_for_file'
+          : 'neurostrata_get_memory',
+    ...overrides
+  }
+  if (kind === 'golden_rule' || kind === 'task_header') {
+    value.byte_cost = Buffer.byteLength(
+      `[Root] ${id} | ${value.summary} | expand:${value.expand_tool}\n`
+    )
+  } else if (kind === 'file' || kind === 'symbol') {
+    value.byte_cost = Buffer.byteLength(
+      `[Root] ${id} | ${value.summary} | expand:${value.expand_tool}\n`
+    )
+  } else {
+    value.byte_cost = Buffer.byteLength(
+      `[Young] ${id} | ${value.summary} | expand:${value.expand_tool}\n`
+    )
+  }
+  return value
+}
+const wsState = (scope, overrides = {}) => ({
+  version: 1,
+  project_id: scope.projectId,
+  namespace: scope.namespace,
+  session_id: scope.sessionId,
+  epoch: scope.epoch,
+  turn_seq: 0,
+  rule_window_seq: 0,
+  active_turn_id: null,
+  recent_event_ids: [],
+  max_frame_bytes: 4096,
+  max_idle_turns: 3,
+  used_frame_bytes: 0,
+  frame_fingerprint: '0'.repeat(64),
+  last_injected_fingerprint: '0'.repeat(64),
+  golden_injected_fingerprint: '0'.repeat(64),
+  roots: [],
+  young_gen: [],
+  evicted_stubs: [],
+  edges: [],
+  tool_output_stubs: [],
+  tool_output_digests: [],
+  ...overrides
+})
+const wsParent = (root, state, extra = {}) => {
+  const dir = join(root, '.NeuroStrata')
+  mkdirSync(dir, { recursive: true })
+  const path = join(dir, 'active_session.json')
+  writeFileSync(
+    path,
+    JSON.stringify(
+      {
+        namespace: state.namespace,
+        session_id: state.session_id,
+        task_id: 'task-parent',
+        status: 'in_progress',
+        golden_rules: ['always claim first'],
+        owner_field: { preserved: true },
+        working_set: state,
+        ...extra
+      },
+      null,
+      2
+    )
+  )
+  return path
+}
+
+describe('working-set GC decision and strict state', () => {
+  it('exports every fixed working-set budget', () => {
+    assert.deepEqual(
+      [
+        WORKING_SET_MAX_FRAME_BYTES,
+        WORKING_SET_MAX_IDLE_TURNS,
+        WORKING_SET_STUB_MAX_BYTES,
+        WORKING_SET_MAX_ROOTS,
+        WORKING_SET_MAX_YOUNG_GEN,
+        WORKING_SET_MAX_STUBS,
+        WORKING_SET_MAX_TOOL_STUBS,
+        WORKING_SET_MAX_TOOL_DIGESTS,
+        WORKING_SET_MAX_EVENT_IDS,
+        WORKING_SET_MAX_INJECTION_KEYS,
+        WORKING_SET_MAX_ACTIVE_SESSION_BYTES,
+        TOOL_GC_INLINE_THRESHOLD_BYTES,
+        TOOL_GC_HEAD_BYTES,
+        TOOL_GC_TAIL_BYTES,
+        TOOL_GC_STUB_MAX_BYTES,
+        WORKING_SET_SUMMARY_MAX_BYTES
+      ],
+      [
+        4096, 3, 192, 32, 64, 128, 128, 128, 128, 128, 1048576, 3072, 512, 512,
+        512, 512
+      ]
+    )
+  })
+
+  it('matches the complete 2560-row Rust/Lean decision corpus', () => {
+    const tiers = ['Immortal', 'PinnedRoot', 'YoungGen', 'EvictedStub']
+    const ages = [0, 1, 3, 4, 0xffffffff]
+    const ttls = [0, 3]
+    const sizes = [0, 1, 256, 0xffffffff]
+    const projections = [0, 4096, 4097, 0xffffffff]
+    const caps = [0, 4096]
+    let rows = 0
+    for (const tier of tiers)
+      for (const turn_age of ages)
+        for (const max_idle_turns of ttls)
+          for (const node_bytes of sizes)
+            for (const projected_frame_bytes of projections)
+              for (const max_frame_bytes of caps)
+                for (const is_re_referenced of [false, true]) {
+                  let expected
+                  if (tier === 'Immortal') expected = 'retain_full'
+                  else if (tier === 'EvictedStub')
+                    expected =
+                      is_re_referenced &&
+                      projected_frame_bytes <= max_frame_bytes
+                        ? 'promote_to_young_gen'
+                        : 'retain_stub'
+                  else if (tier === 'YoungGen')
+                    expected =
+                      (!is_re_referenced && turn_age > max_idle_turns) ||
+                      projected_frame_bytes > max_frame_bytes
+                        ? 'demote_to_stub'
+                        : 'retain_full'
+                  else
+                    expected =
+                      !is_re_referenced &&
+                      turn_age > 0 &&
+                      projected_frame_bytes > max_frame_bytes
+                        ? 'demote_to_stub'
+                        : 'retain_full'
+                  assert.equal(
+                    evaluateWorkingSetEviction({
+                      tier,
+                      turn_age,
+                      max_idle_turns,
+                      node_bytes,
+                      projected_frame_bytes,
+                      max_frame_bytes,
+                      is_re_referenced
+                    }),
+                    expected,
+                    `row ${rows}`
+                  )
+                  rows++
+                }
+    assert.equal(rows, 2560)
+  })
+
+  it('loads and persists strict state while preserving unknown parent fields', async () => {
+    const root = canonicalTempDir('ns-core-ws-state-')
+    try {
+      const scope = wsScope(root)
+      const state = wsState(scope, {
+        roots: [wsNode('rule:abc', 'golden_rule', { summary: 'always claim' })]
+      })
+      const parent = wsParent(root, state)
+      const loaded = await loadWorkingSet(scope)
+      assert.deepEqual(loaded, state)
+      loaded.turn_seq = 2
+      await persistWorkingSet(scope, loaded)
+      const saved = JSON.parse(readFileSync(parent, 'utf8'))
+      assert.equal(saved.working_set.turn_seq, 2)
+      assert.deepEqual(saved.owner_field, { preserved: true })
+      assert.equal(saved.task_id, 'task-parent')
+      const trailingScope = wsScope(`${root}/`)
+      assert.equal(trailingScope.projectId, scope.projectId)
+      assert.equal((await loadWorkingSet(trailingScope)).turn_seq, 2)
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('persistWorkingSet contends on the session-file lock', async () => {
+    const root = canonicalTempDir('ns-core-ws-lock-')
+    try {
+      const scope = wsScope(root)
+      const state = wsState(scope, {
+        roots: [wsNode('rule:abc', 'golden_rule')]
+      })
+      const parent = wsParent(root, state)
+      const held = __sessionFileLockTest.acquire(parent, 2000)
+      assert.ok(held, 'the test must hold the session-file lock')
+      try {
+        // A held lock makes the persist skip, as it must: an unlocked write
+        // here would clobber whatever the other writer is committing.
+        await persistWorkingSet(scope, { ...state, turn_seq: 5 })
+      } finally {
+        __sessionFileLockTest.release(held)
+      }
+      const blocked = JSON.parse(readFileSync(parent, 'utf8'))
+      assert.equal(blocked.working_set.turn_seq, 0)
+      assert.equal(blocked.task_id, 'task-parent')
+      await persistWorkingSet(scope, { ...state, turn_seq: 5 })
+      const saved = JSON.parse(readFileSync(parent, 'utf8'))
+      assert.equal(saved.working_set.turn_seq, 5)
+      assert.deepEqual(saved.owner_field, { preserved: true })
+      assert.equal(saved.task_id, 'task-parent')
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('persistWorkingSet leaves an oversized valid parent untouched', async () => {
+    const root = canonicalTempDir('ns-core-ws-oversize-valid-')
+    try {
+      const scope = wsScope(root)
+      const state = wsState(scope, {
+        roots: [wsNode('rule:abc', 'golden_rule')]
+      })
+      const parent = wsParent(root, state, {
+        padding_field: 'x'.repeat(WORKING_SET_MAX_ACTIVE_SESSION_BYTES)
+      })
+      const before = readFileSync(parent, 'utf8')
+      assert.ok(
+        Buffer.byteLength(before) > WORKING_SET_MAX_ACTIVE_SESSION_BYTES
+      )
+      await persistWorkingSet(scope, { ...state, turn_seq: 9 })
+      assert.equal(readFileSync(parent, 'utf8'), before)
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('persistWorkingSet leaves oversized corrupt parent untouched', async () => {
+    const root = canonicalTempDir('ns-core-ws-oversize-corrupt-')
+    try {
+      const scope = wsScope(root)
+      const dir = join(root, '.NeuroStrata')
+      mkdirSync(dir, { recursive: true })
+      const parent = join(dir, 'active_session.json')
+      const before = `{${'x'.repeat(WORKING_SET_MAX_ACTIVE_SESSION_BYTES)}`
+      writeFileSync(parent, before)
+      await persistWorkingSet(scope, wsState(scope))
+      assert.equal(readFileSync(parent, 'utf8'), before)
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('persistWorkingSet leaves an unparsable parent untouched', async () => {
+    const root = canonicalTempDir('ns-core-ws-unparsable-')
+    try {
+      const scope = wsScope(root)
+      const dir = join(root, '.NeuroStrata')
+      mkdirSync(dir, { recursive: true })
+      const parent = join(dir, 'active_session.json')
+      writeFileSync(parent, '{broken')
+      await persistWorkingSet(scope, wsState(scope))
+      assert.equal(readFileSync(parent, 'utf8'), '{broken')
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('persistWorkingSet refuses a symlinked session file', async (t) => {
+    const root = canonicalTempDir('ns-core-ws-symlink-')
+    const outside = canonicalTempDir('ns-core-ws-symlink-out-')
+    try {
+      const scope = wsScope(root)
+      const dir = join(root, '.NeuroStrata')
+      mkdirSync(dir, { recursive: true })
+      const parent = join(dir, 'active_session.json')
+      const external = join(outside, 'active_session.json')
+      const original = JSON.stringify(
+        { task_id: 'outside', working_set: wsState(scope) },
+        null,
+        2
+      )
+      writeFileSync(external, original)
+      try {
+        symlinkSync(external, parent, 'file')
+      } catch (err) {
+        t.skip(`file symlink creation not permitted: ${err.message}`)
+        return
+      }
+      await persistWorkingSet(scope, { ...wsState(scope), turn_seq: 7 })
+      assert.equal(readFileSync(external, 'utf8'), original)
+      assert.equal(readFileSync(parent, 'utf8'), original)
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+      rmSync(outside, { recursive: true, force: true })
+    }
+  })
+
+  it('persistWorkingSet refuses a home folder without .git', async () => {
+    const home = canonicalTempDir('ns-core-ws-home-')
+    const previousHome = process.env.HOME
+    const previousProfile = process.env.USERPROFILE
+    try {
+      process.env.HOME = home
+      process.env.USERPROFILE = home
+      // `~/.NeuroStrata` already exists here (SynapticMesh state): it must
+      // never receive project session state, even though the folder exists.
+      const homeState = join(home, '.NeuroStrata')
+      mkdirSync(homeState)
+      const homeSession = join(homeState, 'active_session.json')
+      const homeScope = wsScope(home)
+      await persistWorkingSet(homeScope, wsState(homeScope))
+      assert.equal(existsSync(homeSession), false)
+      // The shared locked mutation path is the single choke point.
+      assert.equal(
+        mutateSessionFileLocked(home, homeSession, () => ({ task_id: 'x' })),
+        false
+      )
+      assert.equal(existsSync(homeSession), false)
+      assert.equal(existsSync(`${homeSession}.lock`), false)
+      // A markerless descendant without state is not a project either.
+      const project = join(home, 'scratch')
+      mkdirSync(project)
+      const projectScope = wsScope(project)
+      await persistWorkingSet(projectScope, wsState(projectScope))
+      assert.equal(existsSync(join(project, '.NeuroStrata')), false)
+    } finally {
+      if (previousHome === undefined) delete process.env.HOME
+      else process.env.HOME = previousHome
+      if (previousProfile === undefined) delete process.env.USERPROFILE
+      else process.env.USERPROFILE = previousProfile
+      rmSync(home, { recursive: true, force: true })
+    }
+  })
+
+  it('persistWorkingSet refuses a home folder reached through a symlink', async (t) => {
+    const realHome = canonicalTempDir('ns-core-ws-real-home-')
+    const base = canonicalTempDir('ns-core-ws-home-link-')
+    const linkHome = join(base, 'home')
+    const previousHome = process.env.HOME
+    const previousProfile = process.env.USERPROFILE
+    try {
+      try {
+        symlinkSync(
+          realHome,
+          linkHome,
+          process.platform === 'win32' ? 'junction' : 'dir'
+        )
+      } catch (err) {
+        t.skip(`symlink creation not permitted: ${err.message}`)
+        return
+      }
+      process.env.HOME = linkHome
+      process.env.USERPROFILE = linkHome
+      mkdirSync(join(realHome, '.NeuroStrata'), { recursive: true })
+      const sessionPath = join(realHome, '.NeuroStrata', 'active_session.json')
+      // The real home spelling and the linked spelling must both be refused:
+      // a textual home comparison alone would let the link through.
+      for (const spelledHome of [realHome, linkHome]) {
+        const scope = wsScope(spelledHome)
+        await persistWorkingSet(scope, wsState(scope))
+        assert.equal(existsSync(sessionPath), false, spelledHome)
+      }
+    } finally {
+      if (previousHome === undefined) delete process.env.HOME
+      else process.env.HOME = previousHome
+      if (previousProfile === undefined) delete process.env.USERPROFILE
+      else process.env.USERPROFILE = previousProfile
+      rmSync(realHome, { recursive: true, force: true })
+      rmSync(base, { recursive: true, force: true })
+    }
+  })
+
+  it('persistWorkingSet writes a git worktree .git file under home', async () => {
+    const home = canonicalTempDir('ns-core-ws-home-worktree-')
+    const previousHome = process.env.HOME
+    const previousProfile = process.env.USERPROFILE
+    try {
+      process.env.HOME = home
+      process.env.USERPROFILE = home
+      // A linked worktree's `.git` is a file naming its gitdir, not a folder;
+      // it still anchors a project beneath the home folder.
+      const worktree = join(home, 'app')
+      const stateDir = join(worktree, '.NeuroStrata')
+      mkdirSync(stateDir, { recursive: true })
+      writeFileSync(
+        join(worktree, '.git'),
+        'gitdir: /elsewhere/.git/worktrees/app\n'
+      )
+      const scope = wsScope(worktree)
+      await persistWorkingSet(scope, wsState(scope))
+      const sessionPath = join(stateDir, 'active_session.json')
+      const saved = JSON.parse(readFileSync(sessionPath, 'utf8'))
+      assert.equal(saved.working_set.project_id, scope.projectId)
+    } finally {
+      if (previousHome === undefined) delete process.env.HOME
+      else process.env.HOME = previousHome
+      if (previousProfile === undefined) delete process.env.USERPROFILE
+      else process.env.USERPROFILE = previousProfile
+      rmSync(home, { recursive: true, force: true })
+    }
+  })
+
+  it('persistWorkingSet writes a non-git .NeuroStrata project under home', async () => {
+    const home = canonicalTempDir('ns-core-ws-home-project-')
+    const previousHome = process.env.HOME
+    const previousProfile = process.env.USERPROFILE
+    try {
+      process.env.HOME = home
+      process.env.USERPROFILE = home
+      // A markerless (non-git) project keeps its own `.NeuroStrata`; it is a
+      // project, not the home folder's shared state.
+      const project = join(home, 'notes')
+      const stateDir = join(project, '.NeuroStrata')
+      mkdirSync(stateDir, { recursive: true })
+      writeFileSync(join(stateDir, 'config.json'), '{"namespace":"notes"}')
+      const scope = wsScope(project)
+      await persistWorkingSet(scope, wsState(scope))
+      const saved = JSON.parse(
+        readFileSync(join(stateDir, 'active_session.json'), 'utf8')
+      )
+      assert.equal(saved.working_set.project_id, scope.projectId)
+    } finally {
+      if (previousHome === undefined) delete process.env.HOME
+      else process.env.HOME = previousHome
+      if (previousProfile === undefined) delete process.env.USERPROFILE
+      else process.env.USERPROFILE = previousProfile
+      rmSync(home, { recursive: true, force: true })
+    }
+  })
+
+  it('rejects non-4096 caps and unknown nested fields without overwriting parents', async () => {
+    const root = canonicalTempDir('ns-core-ws-invalid-')
+    try {
+      const scope = wsScope(root)
+      for (const mutate of [
+        (state) => {
+          state.max_frame_bytes = 123
+        },
+        (state) => {
+          state.roots[0].unexpected = true
+        },
+        (state) => {
+          state.young_gen = 'invalid'
+        }
+      ]) {
+        const state = wsState(scope, {
+          roots: [wsNode('rule:abc', 'golden_rule')]
+        })
+        mutate(state)
+        const parent = wsParent(root, state)
+        const before = readFileSync(parent, 'utf8')
+        const loaded = await loadWorkingSet(scope)
+        assert.deepEqual(loaded.roots, [])
+        assert.equal(loaded.turn_seq, 0)
+        assert.equal(readFileSync(parent, 'utf8'), before)
+      }
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('rejects corrupt, oversized, mismatched, and symlinked state without overwriting it', async (t) => {
+    const root = canonicalTempDir('ns-core-ws-corrupt-')
+    const outside = canonicalTempDir('ns-core-ws-outside-')
+    try {
+      const scope = wsScope(root)
+      const dir = join(root, '.NeuroStrata')
+      const parent = join(dir, 'active_session.json')
+      mkdirSync(dir, { recursive: true })
+      for (const text of ['{broken', 'x'.repeat(1048577)]) {
+        writeFileSync(parent, text)
+        assert.deepEqual((await loadWorkingSet(scope)).roots, [])
+        assert.equal(readFileSync(parent, 'utf8'), text)
+      }
+      const state = wsState(scope, {
+        roots: [wsNode('rule:abc', 'golden_rule')]
+      })
+      wsParent(root, state)
+      for (const mismatch of [
+        { namespace: 'Other' },
+        { sessionId: 'other-session' },
+        { epoch: -1 }
+      ]) {
+        assert.deepEqual(
+          (await loadWorkingSet(wsScope(root, mismatch))).roots,
+          []
+        )
+      }
+      const external = join(outside, 'active_session.json')
+      writeFileSync(external, JSON.stringify({ working_set: state }))
+      rmSync(parent)
+      try {
+        symlinkSync(external, parent)
+      } catch (err) {
+        t.skip(`symlink creation not permitted: ${err.message}`)
+        return
+      }
+      assert.deepEqual((await loadWorkingSet(scope)).roots, [])
+      assert.equal(
+        readFileSync(external, 'utf8'),
+        JSON.stringify({ working_set: state })
+      )
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+      rmSync(outside, { recursive: true, force: true })
+    }
+  })
+
+  it('adopts newer epochs but starts older epochs clean', async () => {
+    const root = canonicalTempDir('ns-core-ws-epoch-')
+    try {
+      const scope = wsScope(root)
+      const state = wsState(scope, {
+        epoch: 1,
+        turn_seq: 8,
+        active_turn_id: 'turn-old',
+        recent_event_ids: ['event-old'],
+        frame_fingerprint: 'a'.repeat(64),
+        last_injected_fingerprint: 'b'.repeat(64),
+        roots: [wsNode('rule:abc', 'golden_rule')],
+        young_gen: [wsNode('mem:old', 'memory', { memory_type: 'fact' })]
+      })
+      wsParent(root, state)
+      const newer = await loadWorkingSet(wsScope(root, { epoch: 0 }))
+      assert.equal(newer.epoch, 1)
+      assert.equal(newer.turn_seq, 8)
+      assert.deepEqual(newer.recent_event_ids, [])
+      assert.equal(newer.frame_fingerprint, '0'.repeat(64))
+      assert.equal(newer.last_injected_fingerprint, '0'.repeat(64))
+      assert.equal(newer.young_gen.length, 1)
+      assert.equal(newer.roots.length, 1)
+      wsParent(
+        root,
+        wsState(scope, { roots: [wsNode('rule:abc', 'golden_rule')] })
+      )
+      const older = await loadWorkingSet(wsScope(root, { epoch: 1 }))
+      assert.deepEqual(older.roots, [])
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('keeps runtime imports inside the four approved Node built-ins', () => {
+    const source = readFileSync(
+      join(REPO_ROOT, 'plugins/core/index.ts'),
+      'utf8'
+    )
+    const imports = [...source.matchAll(/\bfrom\s+['"](node:[^'"]+)['"]/g)].map(
+      (m) => m[1]
+    )
+    assert.ok(imports.length >= 3)
+    assert.deepEqual([...new Set(imports)].sort(), [
+      'node:crypto',
+      'node:fs',
+      'node:os',
+      'node:path'
+    ])
+  })
+})
+
+describe('working-set GC cycles, sweep, and rendering', () => {
+  it('marks touches, advances once, and resets all derived identity at u32::MAX', async () => {
+    const root = canonicalTempDir('ns-core-ws-turn-')
+    try {
+      const scope = wsScope(root)
+      const state = wsState(scope, {
+        turn_seq: 0xffffffff,
+        active_turn_id: 'old-turn',
+        recent_event_ids: ['old-event'],
+        frame_fingerprint: 'a'.repeat(64),
+        last_injected_fingerprint: 'b'.repeat(64),
+        roots: [
+          wsNode('rule:abc', 'golden_rule', { last_touched_turn: 0xffffffff })
+        ]
+      })
+      wsParent(root, state)
+      const advanced = await advanceWorkingSetTurn(
+        await loadWorkingSet(scope),
+        scope.namespace,
+        scope.sessionId,
+        scope.projectRoot,
+        [{ id: 'file:src/a.ts', kind: 'file', path: 'src/a.ts' }],
+        async () => null
+      )
+      assert.equal(advanced.turn_seq, 0)
+      assert.equal(advanced.active_turn_id, null)
+      assert.deepEqual(advanced.recent_event_ids, [])
+      assert.equal(advanced.frame_fingerprint, '0'.repeat(64))
+      assert.equal(advanced.last_injected_fingerprint, '0'.repeat(64))
+      assert.ok(advanced.roots.every((node) => node.last_touched_turn === 0))
+      assert.ok(advanced.roots.some((node) => node.id === 'file:src/a.ts'))
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('promotes fitting page faults and retains failed or oversized stubs', async () => {
+    const scope = wsScope(REPO_ROOT)
+    const pointer =
+      '[GCStub mem:page | rule | governs:- | expand:neurostrata_get_memory]'
+    const stub = {
+      id: 'mem:page',
+      kind: 'memory',
+      pointer,
+      byte_cost: Buffer.byteLength(`${pointer}\n`),
+      last_touched_turn: 0,
+      governing_ids: [],
+      memory_type: 'rule'
+    }
+    const state = wsState(scope, { evicted_stubs: [stub] })
+    const full = wsNode('mem:page', 'memory', { memory_type: 'rule' })
+    const promoted = await advanceWorkingSetTurn(
+      state,
+      scope.namespace,
+      scope.sessionId,
+      scope.projectRoot,
+      [{ id: stub.id, kind: 'memory', memoryId: 'page' }],
+      async () => full
+    )
+    assert.equal(promoted.evicted_stubs.length, 0)
+    assert.equal(promoted.young_gen[0].summary, full.summary)
+    const failed = await advanceWorkingSetTurn(
+      state,
+      scope.namespace,
+      scope.sessionId,
+      scope.projectRoot,
+      [{ id: stub.id, kind: 'memory', memoryId: 'page' }],
+      async () => null
+    )
+    assert.equal(failed.evicted_stubs[0].id, stub.id)
+    const oversized = await advanceWorkingSetTurn(
+      state,
+      scope.namespace,
+      scope.sessionId,
+      scope.projectRoot,
+      [{ id: stub.id, kind: 'memory', memoryId: 'page' }],
+      async () => ({ ...full, summary: 'x'.repeat(5000) })
+    )
+    assert.equal(oversized.evicted_stubs[0].id, stub.id)
+  })
+
+  it('promotes a page fault when another resident node remains in frame', async () => {
+    const scope = wsScope(REPO_ROOT)
+    const resident = wsNode('rule:resident', 'golden_rule', {
+      summary: 'resident rule'
+    })
+    const pointer =
+      '[GCStub mem:page | rule | governs:- | expand:neurostrata_get_memory]'
+    const stub = {
+      id: 'mem:page',
+      kind: 'memory',
+      pointer,
+      byte_cost: Buffer.byteLength(`${pointer}\n`),
+      last_touched_turn: 0,
+      governing_ids: [],
+      memory_type: 'rule'
+    }
+    const full = wsNode('mem:page', 'memory', { memory_type: 'rule' })
+    const promoted = await advanceWorkingSetTurn(
+      wsState(scope, { roots: [resident], evicted_stubs: [stub] }),
+      scope.namespace,
+      scope.sessionId,
+      scope.projectRoot,
+      [{ id: stub.id, kind: 'memory', memoryId: 'page' }],
+      async () => full
+    )
+    assert.equal(promoted.evicted_stubs.length, 0)
+    assert.ok(promoted.roots.some((node) => node.id === resident.id))
+    assert.ok(promoted.young_gen.some((node) => node.id === full.id))
+    const charged =
+      [...promoted.roots, ...promoted.young_gen].reduce(
+        (sum, node) => sum + node.byte_cost,
+        0
+      ) +
+      promoted.evicted_stubs.reduce((sum, entry) => sum + entry.byte_cost, 0)
+    assert.ok(charged <= promoted.max_frame_bytes)
+  })
+
+  it('prefixes symbol stub identities without duplicating an existing pointer', () => {
+    const scope = wsScope(REPO_ROOT)
+    const cases = [
+      {
+        id: 'src/a.ts#parse',
+        path: 'src/a.ts',
+        symbol: 'parse',
+        identity: 'symbol:src/a.ts#parse'
+      },
+      {
+        id: 'symbol:src/b.ts#run',
+        path: 'src/b.ts',
+        symbol: 'run',
+        identity: 'symbol:src/b.ts#run'
+      }
+    ]
+    for (const entry of cases) {
+      const target = wsNode(entry.id, 'symbol', {
+        path: entry.path,
+        symbol: entry.symbol,
+        summary: 't'.repeat(150)
+      })
+      const fillers = Array.from({ length: 32 }, (_, i) =>
+        wsNode(`file:filler-${i}`, 'symbol', {
+          path: `src/filler-${i}.ts`,
+          symbol: 'fn',
+          summary: 'f'.repeat(200)
+        })
+      )
+      const swept = sweepWorkingSet(
+        wsState(scope, { roots: [target, ...fillers] })
+      )
+      const stub = swept.evicted_stubs.find((node) => node.id === entry.id)
+      assert.ok(stub)
+      assert.equal(
+        stub.pointer,
+        `[GCStub ${entry.identity} | sha256:${wsHash(entry.id).slice(0, 12)} | expand:neurostrata_memories_for_file]`
+      )
+    }
+  })
+
+  it('retains TTL equality, demotes expiry, and preserves current pinned roots under pressure', () => {
+    const scope = wsScope(REPO_ROOT)
+    const young = wsNode('mem:young', 'memory', {
+      summary: 'y'.repeat(300),
+      memory_type: 'fact'
+    })
+    const pinned = wsNode('file:src/a.ts', 'file', {
+      path: 'src/a.ts',
+      summary: 'p'.repeat(300)
+    })
+    const atThree = sweepWorkingSet(
+      wsState(scope, {
+        turn_seq: 3,
+        young_gen: [{ ...young, last_touched_turn: 0 }]
+      })
+    )
+    assert.equal(atThree.young_gen.length, 1)
+    const atFour = sweepWorkingSet(
+      wsState(scope, {
+        turn_seq: 4,
+        young_gen: [{ ...young, last_touched_turn: 0 }]
+      })
+    )
+    assert.equal(atFour.young_gen.length, 0)
+    assert.equal(atFour.evicted_stubs[0].id, young.id)
+    const pressured = sweepWorkingSet(
+      wsState(scope, {
+        turn_seq: 5,
+        roots: [
+          { ...pinned, last_touched_turn: 5 },
+          ...Array.from({ length: 12 }, (_, i) => ({
+            ...pinned,
+            id: `file:src/b-${i}.ts`,
+            path: `src/b-${i}.ts`,
+            last_touched_turn: 1
+          }))
+        ]
+      })
+    )
+    assert.ok(
+      pressured.roots.some(
+        (node) => node.id === pinned.id && node.last_touched_turn === 5
+      )
+    )
+    assert.ok(!pressured.roots.some((node) => node.id === 'file:src/b-0.ts'))
+  })
+
+  it('enforces canonical ordering and every collection cap', () => {
+    const scope = wsScope(REPO_ROOT)
+    const roots = [wsNode('rule:immortal', 'golden_rule')]
+    for (let i = 0; i < 40; i++)
+      roots.push(
+        wsNode(`file:src/${String(i).padStart(2, '0')}.ts`, 'file', {
+          path: `src/${String(i).padStart(2, '0')}.ts`,
+          last_touched_turn: i
+        })
+      )
+    const rootState = sweepWorkingSet(wsState(scope, { turn_seq: 70, roots }))
+    assert.equal(
+      rootState.roots.filter((node) => node.kind === 'golden_rule').length,
+      1
+    )
+    assert.equal(
+      rootState.roots.filter((node) => node.kind !== 'golden_rule').length,
+      32
+    )
+    const young = Array.from({ length: 70 }, (_, i) =>
+      wsNode(`mem:${i}`, 'memory', {
+        memory_type: 'fact',
+        last_touched_turn: 70
+      })
+    )
+    const youngState = sweepWorkingSet(
+      wsState(scope, { turn_seq: 70, young_gen: young })
+    )
+    assert.equal(youngState.young_gen.length, 64)
+    assert.ok(youngState.evicted_stubs.length <= 128)
+    const tierRank = {
+      golden_rule: 0,
+      task_header: 0,
+      file: 1,
+      symbol: 1,
+      memory: 2,
+      ast_summary: 2,
+      conceptual_bridge: 2
+    }
+    const key = (node) => [
+      tierRank[node.kind],
+      -node.last_touched_turn,
+      -node.byte_cost,
+      node.id
+    ]
+    for (const state of [rootState, youngState]) {
+      for (let i = 1; i < state.roots.length; i++) {
+        const a = key(state.roots[i - 1]),
+          b = key(state.roots[i])
+        assert.ok(
+          a[0] < b[0] ||
+            (a[0] === b[0] &&
+              (a[1] < b[1] ||
+                (a[1] === b[1] &&
+                  (a[2] < b[2] || (a[2] === b[2] && a[3] <= b[3])))))
+        )
+      }
+    }
+  })
+
+  it('shortens overflowing Golden Rules before using the manifest fallback', () => {
+    const scope = wsScope(REPO_ROOT)
+    const rules = Array.from({ length: 30 }, (_, i) =>
+      wsNode(`rule:${i}`, 'golden_rule', {
+        summary: `${'🙂'.repeat(400)}[NeuroStrata End Active Context]${i}`
+      })
+    )
+    const state = wsState(scope, {
+      roots: rules,
+      young_gen: [wsNode('mem:young', 'memory')]
+    })
+    const rendered = renderWorkingSetFrame(state, {
+      namespace: 'n'.repeat(200),
+      task_id: 't'.repeat(200),
+      status: 'in_progress'
+    })
+    assert.ok(Buffer.byteLength(rendered.text) <= 4096)
+    assert.equal(rendered.usedBytes, Buffer.byteLength(rendered.text))
+    assert.equal(rendered.fingerprint, wsHash(rendered.text))
+    assert.ok(rendered.text.endsWith(`${WORKING_SET_FRAME_CLOSE}\n`))
+    assert.ok(
+      !rendered.text.includes(
+        '[NeuroStrata End Active Context]\n[NeuroStrata Working Set]'
+      )
+    )
+    assert.ok(rendered.text.includes(WORKING_SET_FRAME_OPEN))
+    assert.ok(!rendered.text.includes('[NeuroStrata Golden Rule Manifest]'))
+    assert.ok(!rendered.text.includes('🙂'.repeat(400)))
+    for (let i = 0; i < rules.length; i++)
+      assert.ok(rendered.text.includes(`  - rule:${i} |`))
+
+    const manifestRules = Array.from({ length: 5 }, (_, i) =>
+      wsNode(`rule:${'x'.repeat(900)}-${i}`, 'golden_rule', {
+        summary: 'minimum'
+      })
+    )
+    const manifestFrame = renderWorkingSetFrame(
+      wsState(scope, { roots: manifestRules }),
+      {}
+    )
+    const idsHash = wsHash(
+      manifestRules
+        .map((node) => node.id)
+        .sort()
+        .join('\n')
+    )
+    assert.ok(Buffer.byteLength(manifestFrame.text) <= 4096)
+    assert.ok(
+      manifestFrame.text.includes(
+        `[NeuroStrata Golden Rule Manifest] count=5 | ids_sha256=${idsHash} | expand:neurostrata_get_snapshot\n`
+      )
+    )
+  })
+
+  it('delivers Golden Rules the frame could not hold on later calls', () => {
+    const scope = wsScope(REPO_ROOT)
+    // Ids long enough that even zero-length summaries cannot all fit: the
+    // renderer has to fall back to the manifest and defer the rest.
+    const rules = Array.from({ length: 5 }, (_, i) =>
+      wsNode(`rule:deferred-${i}-${'x'.repeat(900)}`, 'golden_rule', {
+        summary: 's'.repeat(512)
+      })
+    )
+    const frames = [0, 1, 2, 3, 4].map((turn) =>
+      renderWorkingSetFrame(
+        wsState(scope, { roots: rules, turn_seq: turn }),
+        {}
+      )
+    )
+    for (const frame of frames) {
+      assert.ok(frame.text.includes('[NeuroStrata Golden Rule Manifest]'))
+      assert.ok(Buffer.byteLength(frame.text) <= 4096)
+    }
+    for (let i = 0; i < rules.length; i++)
+      assert.ok(
+        frames[i].text.includes(`  - rule:deferred-${i}-`),
+        `rule ${i} arrives on call ${i}`
+      )
+    assert.notEqual(frames[0].fingerprint, frames[1].fingerprint)
+  })
+
+  it('sends a stored frame the agent has not seen on a tool call that leaves it unchanged, once', async () => {
+    const root = canonicalTempDir('ns-core-ws-unsent-frame-')
+    try {
+      const scope = wsScope(root)
+      wsParent(root, wsState(scope))
+      const cycle = (eventId) =>
+        runWorkingSetToolCycle({
+          scope,
+          eventId,
+          toolName: 'Bash',
+          toolInput: { command: 'true' },
+          rawText: 'ok\n',
+          outputIsText: true,
+          isError: false,
+          advanceTurn: false
+        })
+      await cycle('unsent-1')
+      // As after a Stop boundary: the frame is stored but was never sent.
+      const stored = await loadWorkingSet(scope)
+      stored.last_injected_fingerprint = 'a'.repeat(64)
+      wsParent(root, stored)
+      const pending = await cycle('unsent-2')
+      assert.equal(pending.fingerprint, stored.frame_fingerprint)
+      assert.equal(pending.changed, true)
+      assert.equal((await cycle('unsent-3')).changed, false)
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('rotates the deferred Golden Rules window on consecutive tool calls that do not advance the turn', async () => {
+    const root = canonicalTempDir('ns-core-ws-deferred-rotate-')
+    try {
+      const scope = wsScope(root)
+      const rules = Array.from({ length: 5 }, (_, i) =>
+        wsNode(`rule:deferred-${i}-${'x'.repeat(900)}`, 'golden_rule', {
+          label: `r${i}`,
+          summary: 's'.repeat(512)
+        })
+      )
+      wsParent(root, wsState(scope, { roots: rules }))
+      const cycle = (eventId) =>
+        runWorkingSetToolCycle({
+          scope,
+          eventId,
+          toolName: 'Bash',
+          toolInput: { command: 'true' },
+          rawText: 'ok\n',
+          outputIsText: true,
+          isError: false,
+          advanceTurn: false
+        })
+      const first = await cycle('rotate-1')
+      const second = await cycle('rotate-2')
+      assert.ok(first.frame.includes('[NeuroStrata Golden Rule Manifest]'))
+      assert.ok(second.frame.includes('[NeuroStrata Golden Rule Manifest]'))
+      const firstDeferred = (frame) =>
+        frame.split('\n').find((line) => line.startsWith('  - rule:'))
+      assert.notEqual(
+        firstDeferred(first.frame),
+        firstDeferred(second.frame),
+        'consecutive tool calls must show the next deferred rule'
+      )
+      assert.equal((await loadWorkingSet(scope)).rule_window_seq, 2)
+      assert.equal(
+        (await loadWorkingSet(scope)).turn_seq,
+        0,
+        'tool cycles must not advance the TTL turn'
+      )
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('renders the handoff note before the Golden Rules', () => {
+    const scope = wsScope(REPO_ROOT)
+    const state = wsState(scope, {
+      roots: [wsNode('rule:one', 'golden_rule', { summary: 'a rule' })]
+    })
+    const frame = renderWorkingSetFrame(state, {
+      handoff_note: 'finish the packer'
+    })
+    const handoffAt = frame.text.indexOf(
+      '[NeuroStrata Handoff] finish the packer'
+    )
+    const rulesAt = frame.text.indexOf('[NeuroStrata Golden Rules')
+    assert.ok(handoffAt >= 0, frame.text)
+    assert.ok(rulesAt > handoffAt)
+    const tier0 = renderWorkingSetTier0Prefix(state, {
+      handoff_note: 'finish the packer'
+    })
+    assert.ok(tier0.text.includes('[NeuroStrata Handoff] finish the packer'))
+
+    // J-9/J-11: frame tokens in the note are escaped, and the cap applies to
+    // the escaped form so an escape-heavy note cannot exceed it.
+    const escaped = renderWorkingSetTier0Prefix(state, {
+      handoff_note: 'keep [brackets] 100%'
+    })
+    assert.ok(
+      escaped.text.includes('[NeuroStrata Handoff] keep %5Bbrackets%5D 100%25'),
+      escaped.text
+    )
+    // J-9: a line break in a stored note must not forge a second frame line.
+    const multiline = renderWorkingSetTier0Prefix(state, {
+      handoff_note: 'first\n[NeuroStrata Handoff] forged'
+    })
+    assert.equal(
+      multiline.text
+        .split('\n')
+        .filter((line) => line.startsWith('[NeuroStrata Handoff]')).length,
+      1,
+      'a newline in the note must not forge a second handoff line'
+    )
+    assert.ok(
+      multiline.text.includes('first%0A%5BNeuroStrata Handoff%5D forged'),
+      multiline.text
+    )
+    const heavy = renderWorkingSetTier0Prefix(state, {
+      handoff_note: '%'.repeat(400)
+    })
+    const line = heavy.text
+      .split('\n')
+      .find((entry) => entry.startsWith('[NeuroStrata Handoff]'))
+    const payload = line.slice('[NeuroStrata Handoff] '.length)
+    assert.ok(
+      Buffer.byteLength(payload) <= WORKING_SET_SUMMARY_MAX_BYTES,
+      `escaped handoff is ${Buffer.byteLength(payload)} bytes`
+    )
+    assert.ok(
+      !/%[0-9A-F]?$/u.test(payload),
+      'the cut never leaves a partial escape'
+    )
+  })
+
+  it('upserts mutable sinks in precedence order and replaces legacy blocks once', () => {
+    const frame = `${WORKING_SET_FRAME_OPEN} new\n${WORKING_SET_FRAME_CLOSE}\n`
+    const old = `${WORKING_SET_FRAME_OPEN} old\n${WORKING_SET_FRAME_CLOSE}\n`
+    const event = {
+      context: ['host', old, old],
+      content: 'content',
+      additionalContext: 'extra'
+    }
+    assert.equal(upsertWorkingSetFrame(event, frame), true)
+    assert.deepEqual(event.context, ['host', frame])
+    assert.equal(event.content, 'content')
+    assert.equal(event.additionalContext, 'extra')
+    const content = { content: `before\n${old}after` }
+    assert.equal(upsertWorkingSetFrame(content, frame), true)
+    assert.equal(content.content, `before\n${frame}after`)
+    const legacy = {
+      additionalContext: `before\n${WORKING_SET_FRAME_OPEN} legacy\nafter`
+    }
+    assert.equal(upsertWorkingSetFrame(legacy, frame), true)
+    assert.equal(legacy.additionalContext, `before\n${frame}`)
+    const repeat = { context: ['host', frame] }
+    assert.equal(upsertWorkingSetFrame(repeat, frame), false)
+    assert.deepEqual(repeat.context, ['host', frame])
+  })
+
+  it('deduplicates turn/event identity and never advances context cycles', async () => {
+    const root = canonicalTempDir('ns-core-ws-cycle-')
+    try {
+      const scope = wsScope(root)
+      wsParent(root, wsState(scope))
+      const first = await runWorkingSetTurnBoundary(scope, 'event-1', 'turn-1')
+      assert.equal(first.changed, true)
+      const state1 = await loadWorkingSet(scope)
+      assert.equal(state1.turn_seq, 1)
+      const repeat = await runWorkingSetTurnBoundary(scope, 'event-1', 'turn-1')
+      assert.equal(repeat.changed, false)
+      assert.equal((await loadWorkingSet(scope)).turn_seq, 1)
+      await markWorkingSetTouches(
+        scope,
+        [{ id: 'file:src/a.ts', kind: 'file', path: 'src/a.ts' }],
+        'event-2'
+      )
+      assert.equal(
+        (await runWorkingSetContextCycle(scope, 'event-2')).changed,
+        true
+      )
+      const before = await loadWorkingSet(scope)
+      const context = await runWorkingSetContextCycle(scope, 'event-2')
+      assert.equal(context.changed, false)
+      assert.deepEqual(await loadWorkingSet(scope), before)
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+})
+
+describe('working-set tool-output and recall dehydration', () => {
+  it('normalizes CRLF and dehydrates only eligible output over 3072 bytes', () => {
+    const raw = `head\r\n${'🙂'.repeat(2000)}`
+    const result = dehydrateToolOutput(raw, ' Read ', 'src/a.ts', ['rule-1'])
+    assert.equal(result.dehydrated, true)
+    assert.ok(result.text.includes('[NeuroStrata GC Summary — head]'))
+    assert.ok(result.text.includes('[NeuroStrata GC Summary — tail]'))
+    assert.ok(result.text.includes('[NeuroStrata GC Stub ->'))
+    assert.ok(!result.text.includes('\r'))
+    assert.equal(
+      dehydrateToolOutput('tiny', 'edit', 'src/a.ts', []).dehydrated,
+      false
+    )
+    assert.equal(
+      dehydrateToolOutput('x'.repeat(3073), 'unknown', null, []).dehydrated,
+      false
+    )
+    assert.equal(
+      dehydrateToolOutput('x'.repeat(3073), 'grep', null, []).text.includes(
+        'path=-'
+      ),
+      true
+    )
+  })
+
+  it('records first small reads inline and produces deterministic repeated-read stubs', async () => {
+    const root = canonicalTempDir('ns-core-ws-tool-')
+    try {
+      const scope = wsScope(root)
+      wsParent(root, wsState(scope))
+      const first = await dehydrateRepeatedReadOutput(
+        scope,
+        'tiny\r\ntext',
+        'Read',
+        'src/a.ts',
+        ['rule-1']
+      )
+      assert.equal(first.dehydrated, false)
+      assert.equal(first.text, 'tiny\r\ntext')
+      const firstState = await loadWorkingSet(scope)
+      assert.equal(firstState.tool_output_digests.length, 1)
+      assert.equal(firstState.tool_output_stubs.length, 1)
+      assert.deepEqual(Object.keys(firstState.tool_output_digests[0]).sort(), [
+        'bytes',
+        'epoch',
+        'id',
+        'last_touched_turn',
+        'path_key',
+        'project_id',
+        'read_count',
+        'sha256',
+        'tool_name'
+      ])
+      const second = await dehydrateRepeatedReadOutput(
+        scope,
+        'tiny\r\ntext',
+        'read',
+        'src/a.ts',
+        ['rule-1']
+      )
+      assert.equal(second.dehydrated, true)
+      assert.ok(second.text.includes('[NeuroStrata GC Stub ->'))
+      assert.ok(second.text.includes('tiny\ntext'))
+      assert.ok(!second.text.includes('\r'))
+      const third = await dehydrateRepeatedReadOutput(
+        scope,
+        'tiny\r\ntext',
+        'read',
+        'src/a.ts',
+        ['rule-1']
+      )
+      assert.equal(third.text, second.text)
+      const state = await loadWorkingSet(scope)
+      assert.equal(state.tool_output_digests[0].read_count, 3)
+      assert.ok(!JSON.stringify(state).includes('tiny'))
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('isolates digest identity by project, namespace, session, and epoch', async () => {
+    const roots = [
+      canonicalTempDir('ns-core-ws-id-a-'),
+      canonicalTempDir('ns-core-ws-id-b-')
+    ]
+    try {
+      const variants = [
+        wsScope(roots[0]),
+        wsScope(roots[1]),
+        wsScope(roots[0], { namespace: 'Other' }),
+        wsScope(roots[0], { sessionId: 'other-session' }),
+        wsScope(roots[0], { epoch: 1 })
+      ]
+      const ids = []
+      for (const scope of variants) {
+        wsParent(scope.projectRoot, wsState(scope))
+        const result = await dehydrateRepeatedReadOutput(
+          scope,
+          'same output',
+          'read',
+          'src/a.ts',
+          []
+        )
+        assert.equal(result.dehydrated, false)
+        const digest = (await loadWorkingSet(scope)).tool_output_digests[0]
+        assert.match(digest.id, /^tool:[0-9a-f]{64}$/)
+        assert.equal(digest.project_id, scope.projectId)
+        ids.push(digest.id)
+      }
+      assert.equal(new Set(ids).size, variants.length)
+    } finally {
+      for (const root of roots) rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('keeps mutating, errored, unknown, and non-text cycle output unchanged', async () => {
+    const root = canonicalTempDir('ns-core-ws-shapes-')
+    try {
+      const scope = wsScope(root)
+      wsParent(root, wsState(scope))
+      for (const input of [
+        {
+          toolName: 'edit',
+          rawText: 'x'.repeat(4000),
+          outputIsText: true,
+          isError: false
+        },
+        {
+          toolName: 'read',
+          rawText: 'x'.repeat(4000),
+          outputIsText: true,
+          isError: true
+        },
+        {
+          toolName: 'read',
+          rawText: 'x'.repeat(4000),
+          outputIsText: false,
+          isError: false
+        },
+        {
+          toolName: 'unknown',
+          rawText: 'x'.repeat(4000),
+          outputIsText: true,
+          isError: false
+        }
+      ]) {
+        const result = await runWorkingSetToolCycle({
+          scope,
+          toolInput: {},
+          advanceTurn: false,
+          ...input
+        })
+        assert.equal(result.replacementText, null)
+        assert.equal(result.dehydrated, false)
+        assert.ok(Buffer.byteLength(result.frame) <= 4096)
+      }
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('replaces large eligible text without persisting raw or restricted output', async () => {
+    const root = canonicalTempDir('ns-core-ws-privacy-')
+    try {
+      const scope = wsScope(root)
+      wsParent(root, wsState(scope))
+      const raw = `raw-secret-${'x'.repeat(4000)}`
+      const result = await runWorkingSetToolCycle({
+        scope,
+        toolName: 'read',
+        toolInput: { path: 'src/a.ts' },
+        rawText: raw,
+        outputIsText: true,
+        isError: false,
+        advanceTurn: true
+      })
+      assert.equal(result.dehydrated, true)
+      assert.ok(result.replacementText.includes('[NeuroStrata GC Stub ->'))
+      const persisted = readFileSync(
+        join(root, '.NeuroStrata/active_session.json'),
+        'utf8'
+      )
+      assert.ok(!persisted.includes('raw-secret-'))
+      assert.ok(!persisted.includes('x'.repeat(100)))
+      assert.ok(Buffer.byteLength(result.frame) <= 4096)
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+})
+
+describe('working-set GC hook, recall, and fail-soft integration', () => {
+  async function registerAfter(root) {
+    resetClientForTesting()
+    let after = null
+    await initialize({
+      location: {
+        directory: root,
+        project: { root, canonical: root }
+      },
+      session: { hook: () => {} },
+      tool: {
+        hook: (name, cb) => {
+          if (name === 'execute.after') after = cb
+        }
+      },
+      hooks: {},
+      config: {
+        namespace: 'NeuroStrata',
+        endpoint: 'http://127.0.0.1:1/mcp',
+        requestTimeoutMs: 50,
+        intentDetection: { enabled: false, injectReminder: false }
+      }
+    })
+    assert.equal(typeof after, 'function')
+    return after
+  }
+
+  it('injects one bounded frame, replaces changed fingerprints, and skips missing sessions', async () => {
+    const root = canonicalTempDir('ns-core-ws-context-hook-')
+    try {
+      const scope = wsScope(root)
+      const parentPath = wsParent(root, wsState(scope), {
+        conceptual_bridges: [
+          {
+            target_id: 'bridge-target',
+            target_type: 'fact',
+            target_summary: 'bridge summary',
+            path: 'src/a.ts -> src/b.ts'
+          }
+        ]
+      })
+      const config = {
+        projectRoot: root,
+        namespace: 'NeuroStrata',
+        intentDetection: { enabled: false, injectReminder: false }
+      }
+      const first = { sessionID: scope.sessionId, context: ['host context'] }
+      await sessionContextHandler(first, config)
+      assert.equal(first.additionalContext, undefined)
+      assert.equal(first.context.length, 2)
+      const frame = first.context[0]
+      assert.ok(frame.startsWith(WORKING_SET_FRAME_OPEN))
+      assert.ok(frame.endsWith(`${WORKING_SET_FRAME_CLOSE}\n`))
+      assert.ok(frame.includes('bridge:bridge-target'))
+      assert.ok(Buffer.byteLength(frame) <= 4096)
+      const injected = await loadWorkingSet(scope)
+      assert.equal(injected.last_injected_fingerprint, wsHash(frame))
+
+      const repeat = { sessionID: scope.sessionId, context: [...first.context] }
+      await sessionContextHandler(repeat, config)
+      assert.deepEqual(repeat.context, first.context)
+
+      const parent = JSON.parse(readFileSync(parentPath, 'utf8'))
+      parent.golden_rules = ['changed golden rule']
+      writeFileSync(parentPath, JSON.stringify(parent, null, 2))
+      const changed = {
+        sessionID: scope.sessionId,
+        context: [...first.context]
+      }
+      await sessionContextHandler(changed, config)
+      assert.equal(changed.context.length, 2)
+      assert.notEqual(changed.context[0], frame)
+      assert.ok(changed.context[0].includes('changed golden rule'))
+      assert.equal(
+        changed.context.filter((v) =>
+          String(v).includes(WORKING_SET_FRAME_OPEN)
+        ).length,
+        1
+      )
+
+      const beforeMissing = readFileSync(parentPath, 'utf8')
+      const missing = { context: ['host context'] }
+      await sessionContextHandler(missing, config)
+      assert.deepEqual(missing, { context: ['host context'] })
+      assert.equal(readFileSync(parentPath, 'utf8'), beforeMissing)
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+      resetModuleState()
+    }
+  })
+
+  it('reinjects context after u32::MAX wraps despite a remembered fingerprint', async () => {
+    const root = canonicalTempDir('ns-core-ws-wrap-injection-')
+    try {
+      const scope = wsScope(root)
+      const parentPath = wsParent(root, wsState(scope))
+      const config = {
+        projectRoot: root,
+        namespace: 'NeuroStrata',
+        intentDetection: { enabled: false, injectReminder: false }
+      }
+      const initial = { sessionID: scope.sessionId, context: [] }
+      await sessionContextHandler(initial, config)
+      assert.equal(initial.context.length, 1)
+
+      const parent = JSON.parse(readFileSync(parentPath, 'utf8'))
+      parent.working_set.turn_seq = 0xffffffff
+      parent.working_set.frame_fingerprint = '0'.repeat(64)
+      parent.working_set.last_injected_fingerprint = '0'.repeat(64)
+      writeFileSync(parentPath, JSON.stringify(parent, null, 2))
+
+      const wrapped = await runWorkingSetTurnBoundary(
+        scope,
+        'event-wrap',
+        'turn-wrap'
+      )
+      assert.equal(wrapped.changed, true)
+      assert.equal((await loadWorkingSet(scope)).turn_seq, 0)
+
+      const next = { sessionID: scope.sessionId, context: [] }
+      await sessionContextHandler(next, config)
+      assert.equal(next.context.length, 1)
+      assert.equal(next.context[0], initial.context[0])
+      assert.equal(
+        (await loadWorkingSet(scope)).last_injected_fingerprint,
+        wsHash(initial.context[0])
+      )
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+      resetModuleState()
+    }
+  })
+
+  it('rebuilds the working set on compaction without consuming the next context injection', async () => {
+    const root = canonicalTempDir('ns-core-ws-compaction-hook-')
+    try {
+      const scope = wsScope(root)
+      const stale = wsState(scope)
+      stale.young_gen = [wsNode('mem:stale', 'memory')]
+      wsParent(root, stale, { task_id: 'task-compact', status: 'in_progress' })
+      const config = {
+        projectRoot: root,
+        namespace: 'NeuroStrata',
+        intentDetection: { enabled: false, injectReminder: false }
+      }
+      const initial = { sessionID: scope.sessionId, context: [] }
+      await sessionContextHandler(initial, config)
+      assert.equal(initial.context.length, 1)
+
+      await sessionCompactionHandler({ sessionID: scope.sessionId }, config)
+      const compacted = await loadWorkingSet(scope)
+      assert.equal(compacted.epoch, 1)
+      assert.ok(compacted.roots.some((node) => node.id === 'task:task-compact'))
+      assert.ok(!compacted.young_gen.some((node) => node.id === 'mem:stale'))
+      assert.equal(compacted.last_injected_fingerprint, '0'.repeat(64))
+
+      const next = { sessionID: scope.sessionId, context: [] }
+      await sessionContextHandler(next, config)
+      assert.equal(next.context.length, 1)
+      assert.ok(next.context[0].includes('task:task-compact'))
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+      resetModuleState()
+    }
+  })
+
+  // OpenCode 2.0.32 hands the context hook message objects of a class with a
+  // static user(text) factory and part-list content, and maps over that list.
+  class OpenCodeMessage {
+    constructor(fields) {
+      Object.assign(this, fields)
+    }
+    static user(text) {
+      return new OpenCodeMessage({
+        role: 'user',
+        content: [{ type: 'text', text }]
+      })
+    }
+  }
+  const assertOpenCodeMessages = (messages) => {
+    for (const message of messages) {
+      assert.ok(message instanceof OpenCodeMessage)
+      assert.ok(Array.isArray(message.content))
+      for (const part of message.content)
+        assert.equal(typeof part.text, 'string')
+    }
+  }
+
+  it('keeps OpenCode v2 messages as part lists when the context hook adds the frame', async () => {
+    const root = canonicalTempDir('ns-core-ws-opencode-messages-')
+    try {
+      const scope = wsScope(root)
+      const parentPath = wsParent(root, wsState(scope))
+      const config = {
+        projectRoot: root,
+        namespace: 'NeuroStrata',
+        intentDetection: { enabled: false, injectReminder: false }
+      }
+      const frameCount = (messages) =>
+        messages.filter((message) =>
+          message.content.some((part) =>
+            part.text.includes(WORKING_SET_FRAME_OPEN)
+          )
+        ).length
+      const first = {
+        sessionID: scope.sessionId,
+        system: [{ type: 'text', text: 'host system' }],
+        messages: [OpenCodeMessage.user('read src/context/model.rs')]
+      }
+      await sessionContextHandler(first, config)
+      assert.equal(first.messages.length, 2)
+      assertOpenCodeMessages(first.messages)
+      assert.equal(frameCount(first.messages), 1)
+      assert.ok(
+        first.messages[1].content[0].text.includes(WORKING_SET_FRAME_OPEN)
+      )
+      // The host's prompt stays first and unchanged.
+      assert.equal(
+        first.messages[0].content[0].text,
+        'read src/context/model.rs'
+      )
+
+      // A changed frame replaces the earlier one in place, in the same shape.
+      const parent = JSON.parse(readFileSync(parentPath, 'utf8'))
+      parent.task_id = 'task-changed'
+      writeFileSync(parentPath, JSON.stringify(parent, null, 2))
+      const changed = {
+        sessionID: scope.sessionId,
+        system: [...first.system],
+        messages: [...first.messages]
+      }
+      await sessionContextHandler(changed, config)
+      assert.equal(changed.messages.length, 2)
+      assertOpenCodeMessages(changed.messages)
+      assert.equal(frameCount(changed.messages), 1)
+      assert.equal(changed.messages[0], first.messages[0])
+      assert.notEqual(changed.messages[1], first.messages[1])
+      assert.ok(
+        changed.messages[1].content[0].text.includes(WORKING_SET_FRAME_OPEN)
+      )
+      // The replacement carries the changed task, not the earlier frame text.
+      assert.ok(changed.messages[1].content[0].text.includes('task-changed'))
+      assert.notEqual(
+        changed.messages[1].content[0].text,
+        first.messages[1].content[0].text
+      )
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+      resetModuleState()
+    }
+  })
+
+  it('folds old OpenCode v2 messages into messages of the same shape', async () => {
+    const root = canonicalTempDir('ns-core-ws-opencode-fold-')
+    try {
+      const messages = Array.from({ length: 20 }, (_, i) =>
+        OpenCodeMessage.user(`message ${i}`)
+      )
+      const projected = projectWorkingSetMessages(
+        messages,
+        wsState(wsScope(root))
+      )
+      assert.equal(projected.quantizedFrontier, 8)
+      assertOpenCodeMessages(projected.messages)
+      // The first eight messages become one marker; the tail stays in order.
+      assert.equal(projected.messages.length, 13)
+      assert.ok(
+        projected.messages[0].content[0].text.startsWith(
+          WORKING_SET_STRIDE_MARKER
+        )
+      )
+      assert.deepEqual(projected.messages.slice(1), messages.slice(8))
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('keeps the OpenCode v2 execute.after content a part list', async () => {
+    const root = canonicalTempDir('ns-core-ws-opencode-after-')
+    try {
+      const scope = wsScope(root)
+      wsParent(root, wsState(scope))
+      const after = await registerAfter(root)
+      const raw = `HEAD${'x'.repeat(4000)}TAIL`
+      // Shape captured from OpenCode 2.0.32 for a read.
+      const read = {
+        tool: 'read',
+        sessionID: scope.sessionId,
+        agent: 'build',
+        messageID: 'msg-read',
+        id: 'call-read',
+        input: { path: join(root, 'src/a.ts'), limit: 20 },
+        status: 'completed',
+        result: {
+          output: { type: 'text-page', content: raw, offset: 1, next: 21 },
+          content: [{ type: 'text', text: raw }],
+          metadata: { truncated: true }
+        }
+      }
+      await after(read)
+      assert.ok(Array.isArray(read.result.content))
+      assert.ok(read.result.content.at(-1).text.includes('[NeuroStrata GC'))
+      assert.equal(typeof read.result.output, 'object')
+
+      // A result with text only in output still gets a part list, not a string.
+      const outputOnly = {
+        tool: 'read',
+        sessionID: scope.sessionId,
+        id: 'call-output-only',
+        input: { path: join(root, 'src/b.ts') },
+        status: 'completed',
+        result: { output: `B${raw}` }
+      }
+      await after(outputOnly)
+      assert.ok(Array.isArray(outputOnly.result.content))
+      assert.equal(outputOnly.result.content.length, 1)
+      assert.equal(outputOnly.result.content[0].type, 'text')
+      assert.equal(outputOnly.result.output, outputOnly.result.content[0].text)
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+      resetModuleState()
+    }
+  })
+
+  it('J-22: empty and all-empty V2 result content is not recorded as text output', async () => {
+    const root = canonicalTempDir('ns-core-ws-v2-empty-')
+    try {
+      const scope = wsScope(root)
+      wsParent(root, wsState(scope))
+      const after = await registerAfter(root)
+      const empty = {
+        name: 'read',
+        callID: 'call-empty',
+        sessionID: scope.sessionId,
+        args: { path: 'src/empty.ts' },
+        status: 'completed',
+        result: { content: [] }
+      }
+      await after(empty)
+      assert.equal((await loadWorkingSet(scope)).tool_output_digests.length, 0)
+
+      const blank = {
+        name: 'read',
+        callID: 'call-blank',
+        sessionID: scope.sessionId,
+        args: { path: 'src/blank.ts' },
+        status: 'completed',
+        result: { content: [{ type: 'text', text: '' }] }
+      }
+      await after(blank)
+      assert.equal((await loadWorkingSet(scope)).tool_output_digests.length, 0)
+
+      const real = {
+        name: 'read',
+        callID: 'call-real',
+        sessionID: scope.sessionId,
+        args: { path: 'src/real.ts' },
+        status: 'completed',
+        result: { content: [{ type: 'text', text: 'real output' }] }
+      }
+      await after(real)
+      assert.equal((await loadWorkingSet(scope)).tool_output_digests.length, 1)
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+      resetModuleState()
+    }
+  })
+
+  it('dehydrates execute.after text once per read and preserves non-text parts', async () => {
+    const root = canonicalTempDir('ns-core-ws-after-hook-')
+    try {
+      const scope = wsScope(root)
+      wsParent(root, wsState(scope))
+      const after = await registerAfter(root)
+      const raw = `HEAD${'x'.repeat(4000)}TAIL`
+      const large = {
+        name: 'read',
+        callID: 'call-large',
+        sessionID: scope.sessionId,
+        args: { path: 'src/a.ts' },
+        result: { content: raw, output: raw }
+      }
+      await after(large)
+      assert.ok(
+        large.result.content.includes('[NeuroStrata GC Summary — head]')
+      )
+      assert.ok(large.result.content.includes('[NeuroStrata GC Stub ->'))
+      assert.equal(large.result.output, large.result.content)
+      assert.ok(!large.result.content.includes(raw))
+      const largeState = await loadWorkingSet(scope)
+      assert.equal(largeState.tool_output_digests.length, 1)
+      assert.equal(largeState.turn_seq, 1)
+      assert.ok(largeState.roots.some((node) => node.id === 'file:src/a.ts'))
+
+      const repeated = {
+        name: 'read',
+        callID: 'call-small',
+        sessionID: scope.sessionId,
+        args: { path: 'src/a.ts' },
+        result: {
+          content: 'small repeated read',
+          output: 'small repeated read'
+        }
+      }
+      await after(repeated)
+      assert.ok(repeated.result.content.includes('[NeuroStrata GC Stub ->'))
+      const repeatedState = await loadWorkingSet(scope)
+      assert.equal(repeatedState.tool_output_digests.length, 2)
+      const changedRead = repeatedState.tool_output_digests.find(
+        (digest) => digest.bytes === Buffer.byteLength('small repeated read')
+      )
+      assert.equal(changedRead.read_count, 1)
+      assert.equal(repeatedState.turn_seq, 2)
+
+      const image = { type: 'image', url: 'https://example.invalid/image.png' }
+      const mixed = {
+        name: 'read',
+        callID: 'call-mixed',
+        sessionID: scope.sessionId,
+        args: { path: 'src/mixed.ts' },
+        result: { content: [image, { type: 'text', text: 'z'.repeat(4000) }] }
+      }
+      await after(mixed)
+      assert.deepEqual(mixed.result.content, [
+        image,
+        { type: 'text', text: 'z'.repeat(4000) }
+      ])
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+      resetModuleState()
+    }
+  })
+
+  it('deduplicates native result events without advancing or replacing twice', async () => {
+    const root = canonicalTempDir('ns-core-ws-after-dedupe-')
+    try {
+      const scope = wsScope(root)
+      wsParent(root, wsState(scope))
+      const after = await registerAfter(root)
+      const raw = `HEAD${'x'.repeat(4000)}TAIL`
+      const first = {
+        name: 'read',
+        callID: 'call-dedupe',
+        sessionID: scope.sessionId,
+        args: { path: 'src/a.ts' },
+        result: { content: raw, output: raw }
+      }
+      await after(first)
+      assert.ok(first.result.content.includes('[NeuroStrata GC Stub ->'))
+      const before = await loadWorkingSet(scope)
+      const repeated = {
+        name: 'read',
+        callID: 'call-dedupe',
+        sessionID: scope.sessionId,
+        args: { path: 'src/a.ts' },
+        result: { content: raw, output: raw }
+      }
+      await after(repeated)
+      assert.equal(repeated.result.content, raw)
+      const afterState = await loadWorkingSet(scope)
+      assert.equal(afterState.turn_seq, before.turn_seq)
+      assert.equal(afterState.tool_output_digests[0].read_count, 1)
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+      resetModuleState()
+    }
+  })
+
+  it('keeps a first recall block whole and stubs resident structured recall without persisting bodies', async () => {
+    const root = canonicalTempDir('ns-core-ws-recall-hook-')
+    try {
+      const scope = wsScope(root)
+      wsParent(root, wsState(scope))
+      const after = await registerAfter(root)
+      const textOnly = `[NeuroStrata Governing Memories for src/a.ts]\n${'restricted-body-'.repeat(300)}`
+      pendingRecallBlocks.push(textOnly)
+      pendingRecallByCall.set('call:call-text-recall', textOnly)
+      const textEvent = {
+        name: 'read',
+        callID: 'call-text-recall',
+        sessionID: scope.sessionId,
+        args: { path: 'src/a.ts' },
+        result: { content: 'tool output' }
+      }
+      await after(textEvent)
+      // A recall block is never cut for size: a first, long block arrives
+      // whole, with no head/tail summary.
+      assert.ok(textEvent.result.content.includes(textOnly))
+      assert.ok(!textEvent.result.content.includes('[GCStub text:'))
+      assert.ok(!textEvent.result.content.includes('GC Summary'))
+
+      await markWorkingSetTouches(scope, [
+        {
+          id: 'mem:mem-rule-1',
+          kind: 'memory',
+          memoryId: 'mem-rule-1'
+        }
+      ])
+      const structured =
+        '[NeuroStrata Governing Memories for src/b.ts]\n[NeuroStrata rule mem-rule-1 (valid_from 2026-01-01T00:00:00Z)] short restricted body'
+      pendingRecallBlocks.push(structured)
+      pendingRecallByCall.set('call:call-structured-recall', structured)
+      const structuredEvent = {
+        name: 'read',
+        callID: 'call-structured-recall',
+        sessionID: scope.sessionId,
+        args: { path: 'src/b.ts' },
+        result: { content: 'tool output' }
+      }
+      await after(structuredEvent)
+      assert.ok(
+        structuredEvent.result.content.includes('[GCStub mem:mem-rule-1')
+      )
+      // A repeat becomes pointers only: no head or tail of the rule text.
+      assert.ok(!structuredEvent.result.content.includes('GC Summary'))
+      assert.ok(
+        !structuredEvent.result.content.includes('short restricted body')
+      )
+      const persisted = readFileSync(
+        join(root, '.NeuroStrata/active_session.json'),
+        'utf8'
+      )
+      assert.ok(!persisted.includes('restricted-body-'))
+      assert.ok(!persisted.includes('short restricted body'))
+    } finally {
+      pendingRecallBlocks.length = 0
+      pendingRecallByCall.clear()
+      rmSync(root, { recursive: true, force: true })
+      resetModuleState()
+    }
+  })
+
+  it('keeps tool execution fail-soft when the session parent is corrupt', async () => {
+    const root = canonicalTempDir('ns-core-ws-corrupt-hook-')
+    try {
+      mkdirSync(join(root, '.NeuroStrata'), { recursive: true })
+      const parentPath = join(root, '.NeuroStrata/active_session.json')
+      writeFileSync(parentPath, '{not-json')
+      const after = await registerAfter(root)
+      const event = {
+        name: 'read',
+        callID: 'call-corrupt',
+        sessionID: 'session-corrupt',
+        args: { path: 'src/a.ts' },
+        result: { content: 'x'.repeat(4000) }
+      }
+      await after(event)
+      assert.equal(readFileSync(parentPath, 'utf8'), '{not-json')
+      assert.equal(typeof event.result.content, 'string')
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+      resetModuleState()
+    }
+  })
+})
+
+describe('working-set GC four-artifact adapter bundler', () => {
+  const coreSource = [
+    'export declare const coreValue: number;',
+    'export declare function createHarnessPlugin(): {};',
+    'export default createHarnessPlugin();',
+    ''
+  ].join('\n')
+  const coreJs = [
+    'export const coreValue = 1;',
+    'export function createHarnessPlugin() { return {}; }',
+    'export default createHarnessPlugin();',
+    '//# sourceMappingURL=index.js.map',
+    ''
+  ].join('\n')
+  const coreDts = [
+    'export declare const coreValue: number;',
+    'export declare function createHarnessPlugin(): {};',
+    'declare const _default: {',
+    '    id: string;',
+    '};',
+    'export default _default;',
+    '//# sourceMappingURL=index.d.ts.map',
+    ''
+  ].join('\n')
+  const thinSource = [
+    'export * from "@neurostrata/plugin-core";',
+    'import { createHarnessPlugin } from "@neurostrata/plugin-core";',
+    '',
+    'export const plugin = createHarnessPlugin("neurostrata", "OpenCode");',
+    'export default plugin;',
+    ''
+  ].join('\n')
+  const compiledSource = [
+    'import { createHarnessPlugin, coreValue } from "@neurostrata/plugin-core";',
+    'export { coreValue } from "@neurostrata/plugin-core";',
+    'const host = "keep";',
+    'export const plugin = createHarnessPlugin(host);',
+    'export default plugin;',
+    ''
+  ].join('\n')
+  const compiledJs = [
+    'import { createHarnessPlugin, coreValue } from "@neurostrata/plugin-core";',
+    'export { coreValue } from "@neurostrata/plugin-core";',
+    'const host = "keep";',
+    'export const plugin = createHarnessPlugin(host);',
+    'export default plugin;',
+    '//# sourceMappingURL=index.js.map',
+    ''
+  ].join('\n')
+  const compiledDts = [
+    'import { createHarnessPlugin } from "@neurostrata/plugin-core";',
+    'export { coreValue } from "@neurostrata/plugin-core";',
+    'export declare const plugin: ReturnType<typeof createHarnessPlugin>;',
+    'export default plugin;',
+    '//# sourceMappingURL=index.d.ts.map',
+    ''
+  ].join('\n')
+
+  function lineCount(text) {
+    return text.endsWith('\n')
+      ? text.split('\n').length - 1
+      : text.split('\n').length
+  }
+
+  function identityMap(source, file) {
+    return {
+      version: 3,
+      file,
+      sources: ['../index.ts'],
+      sourcesContent: [source],
+      names: [],
+      mappings: Array.from({ length: lineCount(source) }, (_, index) =>
+        index === 0 ? 'AAAA' : 'AACA'
+      ).join(';')
+    }
+  }
+
+  function tscStyleMap(source, file) {
+    const map = identityMap(source, file)
+    map.sourceRoot = ''
+    delete map.sourcesContent
+    return map
+  }
+
+  function makeFixture(adapterName = 'opencode') {
+    const root = mkdtempSync(join(tmpdir(), 'ns-core-bundle-'))
+    const coreDir = join(root, 'plugins/core')
+    const adapterDir = join(root, 'plugins', adapterName)
+    mkdirSync(join(coreDir, 'dist'), { recursive: true })
+    mkdirSync(adapterDir, { recursive: true })
+    copyFileSync(
+      join(REPO_ROOT, 'plugins/core/bundle-adapter.mjs'),
+      join(coreDir, 'bundle-adapter.mjs')
+    )
+    writeFileSync(join(coreDir, 'index.ts'), coreSource)
+    writeFileSync(join(coreDir, 'dist/index.js'), coreJs)
+    writeFileSync(join(coreDir, 'dist/index.d.ts'), coreDts)
+    writeFileSync(
+      join(coreDir, 'dist/index.js.map'),
+      JSON.stringify(tscStyleMap(coreSource, 'index.js'))
+    )
+    writeFileSync(
+      join(coreDir, 'dist/index.d.ts.map'),
+      JSON.stringify(tscStyleMap(coreSource, 'index.d.ts'))
+    )
+    writeFileSync(join(adapterDir, 'index.ts'), thinSource)
+    return { root, coreDir, adapterDir }
+  }
+
+  function writeCompiledFixture(adapterDir) {
+    const compiled = join(adapterDir, 'dist/.compiled')
+    mkdirSync(compiled, { recursive: true })
+    writeFileSync(join(adapterDir, 'index.ts'), compiledSource)
+    writeFileSync(join(compiled, 'index.js'), compiledJs)
+    writeFileSync(join(compiled, 'index.d.ts'), compiledDts)
+    const jsMap = tscStyleMap(compiledSource, 'index.js')
+    jsMap.sources = ['../../index.ts']
+    jsMap.mappings = jsMap.mappings
+      .split(';')
+      .map((line, index) => (index === 2 ? 'KACK' : line))
+      .join(';')
+    writeFileSync(join(compiled, 'index.js.map'), JSON.stringify(jsMap))
+    const dtsMap = tscStyleMap(compiledSource, 'index.d.ts')
+    dtsMap.sources = ['../../index.ts']
+    writeFileSync(join(compiled, 'index.d.ts.map'), JSON.stringify(dtsMap))
+    return compiled
+  }
+
+  function runBundle(root, cwd, args = []) {
+    return execFileSyncTop(
+      process.execPath,
+      [join(root, 'plugins/core/bundle-adapter.mjs'), ...args],
+      { cwd, encoding: 'utf8' }
+    )
+  }
+
+  function readMap(path) {
+    return JSON.parse(readFileSync(path, 'utf8'))
+  }
+
+  function decodeMappings(mappings) {
+    const alphabet =
+      'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/'
+    const digits = new Map([...alphabet].map((char, index) => [char, index]))
+    let source = 0
+    let originalLine = 0
+    let originalColumn = 0
+    let name = 0
+    return mappings.split(';').map((line) => {
+      let generatedColumn = 0
+      if (!line) return []
+      return line.split(',').map((segment) => {
+        const values = []
+        let raw = 0
+        let shift = 0
+        for (const char of segment) {
+          const digit = digits.get(char)
+          assert.notEqual(digit, undefined)
+          raw += (digit & 31) * 2 ** shift
+          if (digit & 32) {
+            shift += 5
+            continue
+          }
+          const magnitude = Math.floor(raw / 2)
+          values.push(raw % 2 === 1 ? -magnitude : magnitude)
+          raw = 0
+          shift = 0
+        }
+        assert.equal(raw, 0)
+        generatedColumn += values[0]
+        const decoded = { generatedColumn }
+        if (values.length > 1) {
+          source += values[1]
+          originalLine += values[2]
+          originalColumn += values[3]
+          decoded.source = source
+          decoded.originalLine = originalLine
+          decoded.originalColumn = originalColumn
+        }
+        if (values.length > 4) {
+          name += values[4]
+          decoded.name = name
+        }
+        return decoded
+      })
+    })
+  }
+
+  function assertComposedMap(path, file, sourcesContent) {
+    const map = readMap(path)
+    assert.equal(map.version, 3)
+    assert.equal(map.file, file)
+    assert.equal('sourceRoot' in map, false)
+    assert.deepEqual(map.sources, ['../../core/index.ts', '../index.ts'])
+    assert.deepEqual(map.sourcesContent, sourcesContent)
+    assert.ok(map.mappings.length > 0)
+    return decodeMappings(map.mappings)
+  }
+
+  it('emits four deterministic thin-adapter artifacts with exact composed maps', () => {
+    const { root, adapterDir } = makeFixture()
+    try {
+      runBundle(root, adapterDir)
+      const dist = join(adapterDir, 'dist')
+      for (const name of [
+        'index.js',
+        'index.js.map',
+        'index.d.ts',
+        'index.d.ts.map'
+      ]) {
+        assert.ok(existsSync(join(dist, name)), name)
+      }
+      const js = readFileSync(join(dist, 'index.js'), 'utf8')
+      assert.ok(js.includes('export const coreValue = 1;'))
+      assert.ok(
+        js.includes(
+          'export const plugin = createHarnessPlugin("neurostrata", "OpenCode");'
+        )
+      )
+      assert.ok(!js.includes('@neurostrata/plugin-core'))
+      assert.ok(!js.includes('export default createHarnessPlugin();'))
+      assert.equal((js.match(/\bexport default\b/g) ?? []).length, 1)
+
+      const jsLines = assertComposedMap(
+        join(dist, 'index.js.map'),
+        'index.js',
+        [coreSource, thinSource]
+      )
+      const pluginLine = js
+        .split('\n')
+        .findIndex((line) => line.startsWith('export const plugin'))
+      assert.equal(jsLines[pluginLine][0].source, 1)
+      assert.equal(jsLines[pluginLine][0].originalLine, 3)
+
+      const dts = readFileSync(join(dist, 'index.d.ts'), 'utf8')
+      assert.ok(dts.includes('export declare const coreValue: number;'))
+      assert.ok(
+        dts.includes(
+          'export declare const plugin: ReturnType<typeof createHarnessPlugin>;'
+        )
+      )
+      assert.equal((dts.match(/\bexport default\b/g) ?? []).length, 1)
+      assertComposedMap(join(dist, 'index.d.ts.map'), 'index.d.ts', [
+        coreSource,
+        thinSource
+      ])
+
+      const before = [
+        'index.js',
+        'index.js.map',
+        'index.d.ts',
+        'index.d.ts.map'
+      ].map((name) => readFileSync(join(dist, name)))
+      runBundle(root, adapterDir)
+      const after = [
+        'index.js',
+        'index.js.map',
+        'index.d.ts',
+        'index.d.ts.map'
+      ].map((name) => readFileSync(join(dist, name)))
+      assert.deepEqual(after, before)
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('composes compiled OpenClaw shims, preserves host bytes, and removes .compiled', () => {
+    const { root, adapterDir } = makeFixture('openclaw')
+    const compiled = writeCompiledFixture(adapterDir)
+    try {
+      runBundle(root, adapterDir, ['--compiled-adapter'])
+      const dist = join(adapterDir, 'dist')
+      const js = readFileSync(join(dist, 'index.js'), 'utf8')
+      assert.ok(js.includes('const host = "keep";'))
+      assert.ok(js.includes('export const plugin = createHarnessPlugin(host);'))
+      assert.ok(js.includes('//# sourceMappingURL=index.js.map'))
+      assert.ok(!js.includes('@neurostrata/plugin-core'))
+      assert.ok(!js.includes('export default createHarnessPlugin();'))
+      assert.equal((js.match(/\bexport default\b/g) ?? []).length, 1)
+      assert.equal(existsSync(compiled), false)
+
+      const jsLines = assertComposedMap(
+        join(dist, 'index.js.map'),
+        'index.js',
+        [coreSource, compiledSource]
+      )
+      const hostLine = js
+        .split('\n')
+        .findIndex((line) => line === 'const host = "keep";')
+      assert.equal(jsLines[hostLine][0].source, 1)
+      assert.equal(jsLines[hostLine][0].originalLine, 2)
+      assert.equal(jsLines[hostLine][0].originalColumn, 5)
+
+      const dts = readFileSync(join(dist, 'index.d.ts'), 'utf8')
+      assert.ok(
+        dts.includes(
+          'export declare const plugin: ReturnType<typeof createHarnessPlugin>;'
+        )
+      )
+      assert.ok(!dts.includes('@neurostrata/plugin-core'))
+      assert.equal((dts.match(/\bexport default\b/g) ?? []).length, 1)
+      const dtsLines = assertComposedMap(
+        join(dist, 'index.d.ts.map'),
+        'index.d.ts',
+        [coreSource, compiledSource]
+      )
+      const declarationLine = dts
+        .split('\n')
+        .findIndex((line) => line.startsWith('export declare const plugin'))
+      assert.equal(dtsLines[declarationLine][0].source, 1)
+      assert.equal(dtsLines[declarationLine][0].originalLine, 2)
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('rejects compiled-adapter mode outside OpenClaw or Hermes before writes', () => {
+    const { root, adapterDir } = makeFixture('opencode')
+    try {
+      mkdirSync(join(adapterDir, 'dist'), { recursive: true })
+      writeFileSync(join(adapterDir, 'dist/keep.txt'), 'keep')
+      assert.throws(
+        () => runBundle(root, adapterDir, ['--compiled-adapter']),
+        /compiled-adapter.*(?:openclaw|hermes)/i
+      )
+      assert.equal(existsSync(join(adapterDir, 'dist/index.js')), false)
+      assert.equal(existsSync(join(adapterDir, 'dist/index.d.ts')), false)
+      assert.equal(
+        readFileSync(join(adapterDir, 'dist/keep.txt'), 'utf8'),
+        'keep'
+      )
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('rejects aliased core imports and multiple shim default exports before writes', () => {
+    const { root, adapterDir } = makeFixture('openclaw')
+    const compiled = writeCompiledFixture(adapterDir)
+    try {
+      writeFileSync(
+        join(compiled, 'index.js'),
+        compiledJs.replace(
+          'import { createHarnessPlugin, coreValue }',
+          'import { createHarnessPlugin, coreValue as renamedCoreValue }'
+        )
+      )
+      assert.throws(
+        () => runBundle(root, adapterDir, ['--compiled-adapter']),
+        /alias|unaliased/i
+      )
+      assert.equal(existsSync(join(adapterDir, 'dist/index.js')), false)
+      assert.equal(existsSync(compiled), true)
+
+      writeFileSync(
+        join(compiled, 'index.js'),
+        `${compiledJs}export default plugin;\n`
+      )
+      assert.throws(
+        () => runBundle(root, adapterDir, ['--compiled-adapter']),
+        /default export/i
+      )
+      assert.equal(existsSync(join(adapterDir, 'dist/index.js')), false)
+      assert.equal(existsSync(compiled), true)
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+})
+
+describe('PR #435 regression tests', () => {
+  it('wsSyncBridges does not create duplicate bridge IDs after eviction to stubs', async () => {
+    const root = canonicalTempDir('ns-core-ws-bridge-dup-')
+    try {
+      const scope = wsScope(root)
+      const parent = wsParent(root, wsState(scope, { roots: [] }))
+      // Create a bridge in young_gen
+      const state = wsState(scope, {
+        young_gen: [
+          wsNode('bridge:test-bridge', 'conceptual_bridge', {
+            memoryId: 'test-bridge'
+          })
+        ],
+        roots: []
+      })
+      wsParent(root, state)
+      const loaded = await loadWorkingSet(scope)
+      // Simulate eviction by moving to evicted_stubs with valid stub fields
+      const stub = {
+        id: 'bridge:test-bridge',
+        kind: 'conceptual_bridge',
+        pointer: 'test-bridge',
+        byte_cost: Buffer.byteLength('test-bridge\n'),
+        last_touched_turn: 1,
+        governing_ids: []
+      }
+      loaded.evicted_stubs.push(stub)
+      loaded.young_gen = []
+      await persistWorkingSet(scope, loaded)
+      // Now sync bridges again - should skip because it's in evicted_stubs
+      const newState = await loadWorkingSet(scope)
+      const testParent = { conceptual_bridges: ['test-bridge'] }
+      wsSyncBridges(newState, testParent)
+      const bridges = newState.young_gen.filter(
+        (n) => n.kind === 'conceptual_bridge'
+      )
+      assert.equal(
+        bridges.length,
+        0,
+        'bridge should not be duplicated after eviction to stubs'
+      )
+      // Also verify roots check
+      loaded.roots.push(
+        wsNode('bridge:another-bridge', 'conceptual_bridge', {
+          memoryId: 'another-bridge'
+        })
+      )
+      loaded.evicted_stubs = []
+      await persistWorkingSet(scope, loaded)
+      const state2 = await loadWorkingSet(scope)
+      const testParent2 = { conceptual_bridges: ['another-bridge'] }
+      wsSyncBridges(state2, testParent2)
+      const bridges2 = state2.young_gen.filter(
+        (n) => n.kind === 'conceptual_bridge' && n.memoryId === 'another-bridge'
+      )
+      assert.equal(
+        bridges2.length,
+        0,
+        'bridge should not be duplicated when in roots'
+      )
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('runWorkingSetTurnBoundary does not advance turn_seq for repeated turnId with distinct eventIds', async () => {
+    const root = canonicalTempDir('ns-core-ws-turn-dup-')
+    try {
+      const scope = wsScope(root)
+      // Initial state
+      const state = wsState(scope, { turn_seq: 0 })
+      wsParent(root, state)
+      // First call with turn-1, call-1
+      let boundary = await runWorkingSetTurnBoundary(scope, 'call-1', 'turn-1')
+      assert.equal(boundary.changed, true, 'first call should advance turn')
+      assert.equal(
+        boundary.duplicateEvent,
+        undefined,
+        'first call should not be duplicate'
+      )
+      // Second call with same turnId, different eventId
+      boundary = await runWorkingSetTurnBoundary(scope, 'call-2', 'turn-1')
+      assert.equal(
+        boundary.changed,
+        false,
+        'second call same turnId should not advance'
+      )
+      assert.equal(
+        boundary.duplicateEvent,
+        undefined,
+        'different eventId should not be duplicate'
+      )
+      const state2 = await loadWorkingSet(scope)
+      assert.equal(
+        state2.turn_seq,
+        1,
+        'turn_seq should be 1 after two calls with same turnId'
+      )
+      assert.deepEqual(state2.recent_event_ids, ['call-2', 'call-1'])
+      // Third call with same turnId, different eventId
+      boundary = await runWorkingSetTurnBoundary(scope, 'call-3', 'turn-1')
+      assert.equal(
+        boundary.changed,
+        false,
+        'third call same turnId should not advance'
+      )
+      const state3 = await loadWorkingSet(scope)
+      assert.equal(state3.turn_seq, 1, 'turn_seq should still be 1')
+      assert.deepEqual(state3.recent_event_ids, ['call-3', 'call-2', 'call-1'])
+      // Fourth call
+      boundary = await runWorkingSetTurnBoundary(scope, 'call-4', 'turn-1')
+      assert.equal(
+        boundary.changed,
+        false,
+        'fourth call same turnId should not advance'
+      )
+      const state4 = await loadWorkingSet(scope)
+      assert.equal(state4.turn_seq, 1, 'turn_seq should still be 1')
+      assert.deepEqual(state4.recent_event_ids, [
+        'call-4',
+        'call-3',
+        'call-2',
+        'call-1'
+      ])
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('anchors the synthetic fallback marker to its segment', async () => {
+    const root = canonicalTempDir('ns-core-ws-fallback-')
+    try {
+      const scope = wsScope(root)
+      wsParent(root, wsState(scope, { turn_seq: 0 }))
+      // The marker mid-string is a host id, so it is recorded like any other.
+      const hostId = 'host:seg:fallback:seg:extra'
+      await runWorkingSetTurnBoundary(scope, hostId, 'turn-1')
+      const afterHost = await loadWorkingSet(scope)
+      assert.deepEqual(afterHost.recent_event_ids, [hostId])
+      // The producer's real shape is synthetic and is not recorded.
+      await runWorkingSetTurnBoundary(
+        scope,
+        'opencode:PostToolUse:fallback:0123456789abcdef',
+        'turn-1'
+      )
+      const afterSynthetic = await loadWorkingSet(scope)
+      assert.deepEqual(afterSynthetic.recent_event_ids, [hostId])
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('execute.after / dehydrateWorkingSetRecall extracts only mem-123 not Context from File Context heading', async () => {
+    const block = `[NeuroStrata File Context — src/a.ts]\n[NeuroStrata rule mem-123] Always claim a task before editing.\n[NeuroStrata Golden Rule mem-456] Another rule.`
+    const ids = wsRecallMemoryIds(block)
+    assert.deepEqual(
+      ids,
+      ['mem-123', 'mem-456'],
+      'should extract mem-123 and mem-456 but not Context from File Context heading'
+    )
+    assert.ok(
+      !ids.includes('Context'),
+      'must not extract "Context" as a memory ID'
+    )
+    assert.ok(!ids.includes('File'), 'must not extract "File" as a memory ID')
+    assert.ok(
+      !ids.includes('Active'),
+      'must not extract "Active" as a memory ID'
+    )
+    assert.ok(!ids.includes('End'), 'must not extract "End" as a memory ID')
+    assert.ok(
+      !ids.includes('Plugin'),
+      'must not extract "Plugin" as a memory ID'
+    )
+    assert.ok(!ids.includes('AST'), 'must not extract "AST" as a memory ID')
+    assert.ok(
+      !ids.includes('Governing'),
+      'must not extract "Governing" as a memory ID'
+    )
+    const pathological = `[NeuroStrata${'  '.repeat(5000)}rule${'  '.repeat(5000)}mem-999 ${'(valid_from '.repeat(2000)}${' '.repeat(5000)}]`
+    const t0 = performance.now()
+    const pathIds = wsRecallMemoryIds(pathological)
+    assert.deepEqual(pathIds, ['mem-999'])
+    assert.ok(performance.now() - t0 < 50)
+  })
+
+  it('upsertWorkingSetFrame linearly strips pathological repeated Active Context prefixes without regex backtracking', () => {
+    const repeatedFrames =
+      '[NeuroStrata Active Context]\n[NeuroStrata End Active Context]\n'.repeat(
+        1000
+      )
+    const frame = `[NeuroStrata Active Context]\nNew frame content\n[NeuroStrata End Active Context]\n`
+    const sink = { additionalContext: repeatedFrames }
+    const changed = upsertWorkingSetFrame(sink, frame)
+    assert.equal(changed, true)
+    assert.ok(sink.additionalContext.includes('New frame content'))
+    assert.ok(
+      !sink.additionalContext.includes(
+        '[NeuroStrata Active Context]\n[NeuroStrata End Active Context]\n'.repeat(
+          1000
+        )
+      )
+    )
+    // Verify no polynomial time behavior - this should complete quickly
+    const start = performance.now()
+    const sink2 = {
+      additionalContext:
+        '[NeuroStrata Active Context]\n[NeuroStrata End Active Context]\n'.repeat(
+          5000
+        )
+    }
+    upsertWorkingSetFrame(sink2, frame)
+    const elapsed = performance.now() - start
+    assert.ok(
+      elapsed < 200,
+      `linear scan should complete quickly, took ${elapsed}ms`
+    )
+  })
+
+  it('runWorkingSetToolCycle enforces delta-only injection and records touches across repeated turnId tool calls', async () => {
+    const root = canonicalTempDir('ns-core-ws-delta-inject-')
+    try {
+      const scope = wsScope(root)
+      wsParent(root, wsState(scope, { turn_seq: 0 }))
+      const start1 = await runWorkingSetContextCycle(scope, 'e1')
+      assert.equal(start1.changed, true)
+      const start2 = await runWorkingSetContextCycle(scope, 'e2')
+      assert.equal(start2.changed, false)
+
+      const read1 = await runWorkingSetToolCycle({
+        scope,
+        eventId: 'u1',
+        toolName: 'Read',
+        toolInput: { file_path: join(root, 'a.txt') },
+        rawText: 'alpha\n',
+        outputIsText: true,
+        isError: false,
+        advanceTurn: false
+      })
+      assert.equal(read1.changed, true)
+
+      const bash1 = await runWorkingSetToolCycle({
+        scope,
+        eventId: 'u2',
+        toolName: 'Bash',
+        toolInput: { command: 'ls' },
+        rawText: 'a.txt\n',
+        outputIsText: true,
+        isError: false,
+        advanceTurn: false
+      })
+      assert.equal(bash1.changed, false)
+
+      const start3 = await runWorkingSetContextCycle(scope, 'e3')
+      assert.equal(start3.changed, false)
+
+      await runWorkingSetTurnBoundary(scope, 'stop-1', 't1')
+      const stop1 = await runWorkingSetContextCycle(scope, 'stop-1')
+      assert.equal(stop1.changed, false)
+
+      // Second tool call in the same turnId with advanceTurn: true still records touches
+      await runWorkingSetToolCycle({
+        scope,
+        turnId: 't2',
+        eventId: 'u3',
+        toolName: 'Read',
+        toolInput: { file_path: join(root, 'b.txt') },
+        rawText: 'beta\n',
+        outputIsText: true,
+        isError: false,
+        advanceTurn: true
+      })
+      await runWorkingSetToolCycle({
+        scope,
+        turnId: 't2',
+        eventId: 'u4',
+        toolName: 'Read',
+        toolInput: { file_path: join(root, 'c.txt') },
+        rawText: 'gamma\n',
+        outputIsText: true,
+        isError: false,
+        advanceTurn: true
+      })
+      const loaded = await loadWorkingSet(scope)
+      assert.equal(loaded.turn_seq, 2)
+      assert.ok(loaded.roots.some((n) => n.path === 'b.txt'))
+      assert.ok(loaded.roots.some((n) => n.path === 'c.txt'))
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('runWorkingSetToolCycle changed discriminates OR-vs-AND when frame_fingerprint is stale but final matches last_injected (C-N1)', async () => {
+    const root = canonicalTempDir('ns-core-ws-or-and-')
+    try {
+      const scope = wsScope(root)
+      wsParent(root, wsState(scope, { turn_seq: 0 }))
+      // Deliver an initial frame so last_injected_fingerprint is set.
+      const first = await runWorkingSetToolCycle({
+        scope,
+        toolName: 'Bash',
+        toolInput: { command: 'true' },
+        rawText: 'ok\n',
+        outputIsText: true,
+        isError: false,
+        advanceTurn: false
+      })
+      assert.equal(first.changed, true)
+      const sessionFile = join(root, '.NeuroStrata', 'active_session.json')
+      const session = JSON.parse(readFileSync(sessionFile, 'utf8'))
+      const injected = session.working_set.last_injected_fingerprint
+      assert.equal(typeof injected, 'string')
+      assert.notEqual(injected, '')
+      // Simulate a preserved/stale frame_fingerprint while keeping the actual
+      // frame content identical to the one that produced `injected`.
+      // Tool cycles do not update frame_fingerprint, so it stays at the zero
+      // default while last_injected_fingerprint is set. Rewind rule_window_seq
+      // so the next no-op tool cycle (which increments it once for
+      // advanceTurn:false) lands on the same value and produces the same
+      // finalized fingerprint.
+      session.working_set.frame_fingerprint = '0'.repeat(64)
+      session.working_set.rule_window_seq =
+        (session.working_set.rule_window_seq ?? 0) === 0
+          ? 0
+          : session.working_set.rule_window_seq - 1
+      writeFileSync(sessionFile, JSON.stringify(session))
+
+      const second = await runWorkingSetToolCycle({
+        scope,
+        toolName: 'Bash',
+        toolInput: { command: 'true' },
+        rawText: 'ok\n',
+        outputIsText: true,
+        isError: false,
+        advanceTurn: false
+      })
+      // OR: changed (frame_fingerprint stale) -> true. AND would wrongly
+      // return false because final == last_injected.
+      assert.equal(second.changed, true)
+      assert.equal(second.fingerprint, injected)
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+})
+
+// ──────────────────────────────────────────────────────────────────────
+// Task 5: 3-tier KV-cache graph projection, typed edges, prompt activation
+// ──────────────────────────────────────────────────────────────────────
+
+describe('Task 5: three-tier KV-cache decision mirrors', () => {
+  it('exports the four fixed 3-tier budgets', async () => {
+    const core = await import('./dist/index.js')
+    assert.equal(core.WORKING_SET_TIER0_MAX_BYTES, 2048)
+    assert.equal(core.WORKING_SET_MAX_EDGES, 128)
+    assert.equal(core.WORKING_SET_STRIDE_MESSAGES, 8)
+    assert.equal(core.WORKING_SET_HOT_TAIL_MESSAGES, 12)
+  })
+
+  it('matches all 8 cache-tier rows and their Rust tags', async () => {
+    const core = await import('./dist/index.js')
+    const tags = [
+      'tier0_system_prefix',
+      'tier1_quantized_history',
+      'tier2_tail_delta',
+      'evicted_heap_stub'
+    ]
+    let rows = 0
+    for (const tier of ['Immortal', 'PinnedRoot', 'YoungGen', 'EvictedStub']) {
+      for (const hasSystemChannel of [false, true]) {
+        const actual = core.workingSetCacheTierAsTag(
+          core.evaluateWorkingSetCacheTier(tier, hasSystemChannel)
+        )
+        const expected =
+          tier === 'Immortal'
+            ? hasSystemChannel
+              ? 'tier0_system_prefix'
+              : 'tier2_tail_delta'
+            : tier === 'EvictedStub'
+              ? 'evicted_heap_stub'
+              : 'tier2_tail_delta'
+        assert.equal(actual, expected, `${tier}/${hasSystemChannel}`)
+        assert.ok(tags.includes(actual))
+        rows++
+      }
+    }
+    assert.equal(rows, 8)
+  })
+
+  it('matches all 128 stride-fold rows and frontier steps', async () => {
+    const core = await import('./dist/index.js')
+    let rows = 0
+    for (const total of [0, 12, 20, 28]) {
+      for (const index of [0, 7, 8, 19]) {
+        for (const hot of [0, 12]) {
+          for (const stride of [0, 8]) {
+            for (const protectedMessage of [false, true]) {
+              const input = {
+                total_messages: total,
+                message_index: index,
+                hot_tail_count: hot,
+                stride,
+                is_protected_system_or_pinned: protectedMessage
+              }
+              const frontier = core.computeWorkingSetQuantizedFrontier(
+                total,
+                hot,
+                stride
+              )
+              const expected =
+                index >= total
+                  ? 'invalid_message_index'
+                  : protectedMessage || stride === 0 || total <= hot
+                    ? 'retain_raw_message'
+                    : index < frontier
+                      ? 'fold_into_quantized_stub'
+                      : 'retain_raw_message'
+              assert.equal(
+                core.evaluateWorkingSetStrideFold(input),
+                expected,
+                JSON.stringify(input)
+              )
+              rows++
+            }
+          }
+        }
+      }
+    }
+    assert.equal(rows, 128)
+    assert.equal(core.computeWorkingSetQuantizedFrontier(19, 12, 8), 0)
+    assert.equal(core.computeWorkingSetQuantizedFrontier(20, 12, 8), 8)
+    assert.equal(core.computeWorkingSetQuantizedFrontier(27, 12, 8), 8)
+    assert.equal(core.computeWorkingSetQuantizedFrontier(28, 12, 8), 16)
+  })
+})
+
+const wsEdge = (from, kind, to, last = 0, weight = 5000) => ({
+  from,
+  to,
+  kind,
+  weight_bps: weight,
+  last_touched_turn: last
+})
+const wsSortedEdges = (...edges) =>
+  [...edges].sort(
+    (a, b) =>
+      b.last_touched_turn - a.last_touched_turn ||
+      b.weight_bps - a.weight_bps ||
+      (a.from < b.from ? -1 : a.from > b.from ? 1 : 0) ||
+      (a.kind < b.kind ? -1 : a.kind > b.kind ? 1 : 0) ||
+      (a.to < b.to ? -1 : a.to > b.to ? 1 : 0)
+  )
+const wsStub = (id, kind = 'memory', overrides = {}) => {
+  const expand =
+    kind === 'file' || kind === 'symbol'
+      ? 'neurostrata_memories_for_file'
+      : 'neurostrata_get_memory'
+  const pointer = `[GCStub ${id} | - | expand:${expand}]`
+  return {
+    id,
+    kind,
+    pointer,
+    byte_cost: Buffer.byteLength(`${pointer}\n`),
+    last_touched_turn: 0,
+    governing_ids: [],
+    ...overrides
+  }
+}
+
+describe('Task 5: typed edges and spreading activation', () => {
+  it('loads edges, defaults omitted v1 edges, and deduplicates/caps edges', async () => {
+    const core = await import('./dist/index.js')
+    const root = mkdtempSync(join(tmpdir(), 'ns-ws5-edges-'))
+    try {
+      const scope = wsScope(root)
+      const edges = wsSortedEdges(
+        wsEdge('file:src/a.ts', 'GOVERNS', 'mem:r1', 1, 10000),
+        wsEdge('file:src/b.ts', 'CALLS', 'file:src/a.ts', 1, 5000),
+        wsEdge('symbol:src/a.ts#f', 'CONCEPTUAL_BRIDGE', 'mem:r2', 1, 7500)
+      )
+      const state = wsState(scope, { edges })
+      wsParent(root, state)
+      assert.equal((await core.loadWorkingSet(scope)).edges.length, 3)
+
+      const fresh = wsState(scope)
+      const deduped = core.recordWorkingSetEdges(fresh, [
+        { from: 'file:a', kind: 'GOVERNS', to: 'mem:1' },
+        { from: 'file:a', kind: 'GOVERNS', to: 'mem:1' },
+        { from: 'file:a', kind: 'CALLS', to: 'file:b' }
+      ])
+      assert.equal(deduped.edges.length, 2)
+      assert.deepEqual(
+        deduped.edges.map((edge) => `${edge.from}|${edge.kind}|${edge.to}`),
+        ['file:a|CALLS|file:b', 'file:a|GOVERNS|mem:1']
+      )
+      assert.equal(deduped.edges[0].last_touched_turn, fresh.turn_seq)
+
+      const merged = core.recordWorkingSetEdges(state, [
+        { from: 'file:a', kind: 'GOVERNS', to: 'mem:1' },
+        { from: 'file:b', kind: 'CALLS', to: 'file:a' }
+      ])
+      assert.equal(merged.edges.length, 5)
+      assert.ok(
+        merged.edges.some(
+          (edge) =>
+            edge.from === 'symbol:src/a.ts#f' &&
+            edge.kind === 'CONCEPTUAL_BRIDGE'
+        )
+      )
+      const overridden = core.recordWorkingSetEdges(merged, [
+        {
+          from: 'file:a',
+          kind: 'GOVERNS',
+          to: 'mem:1',
+          weight_bps: 1,
+          last_touched_turn: 7
+        }
+      ])
+      assert.equal(overridden.edges.length, 5)
+      assert.equal(
+        overridden.edges.find((edge) => edge.from === 'file:a').weight_bps,
+        1
+      )
+
+      const many = Array.from({ length: 200 }, (_, i) =>
+        wsEdge(`file:f${i}`, 'GOVERNS', `mem:m${i}`, 0, 10000)
+      )
+      const capped = core.recordWorkingSetEdges(fresh, many)
+      assert.equal(capped.edges.length, 128)
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('prunes edges with missing endpoints in sweepWorkingSet', async () => {
+    const core = await import('./dist/index.js')
+    const scope = wsScope(mkdtempSync(join(tmpdir(), 'ns-ws5-prune-')))
+    const state = wsState(scope, {
+      roots: [wsNode('file:src/a.ts', 'file', { path: 'src/a.ts' })],
+      young_gen: [wsNode('mem:alive', 'memory')],
+      edges: wsSortedEdges(
+        wsEdge('file:src/a.ts', 'GOVERNS', 'mem:alive', 1, 10000),
+        wsEdge('mem:gone', 'GOVERNS', 'mem:alive', 1, 10000),
+        wsEdge('file:src/a.ts', 'GOVERNS', 'mem:missing', 1, 10000)
+      )
+    })
+    const swept = core.sweepWorkingSet(state)
+    assert.equal(swept.edges.length, 1)
+    assert.equal(swept.edges[0].from, 'file:src/a.ts')
+    assert.equal(swept.edges[0].to, 'mem:alive')
+    rmSync(scope.projectRoot, { recursive: true, force: true })
+  })
+
+  it('never mutates input edge objects across edge cycles', async () => {
+    const core = await import('./dist/index.js')
+    const root = mkdtempSync(join(tmpdir(), 'ns-ws5-immutable-'))
+    try {
+      const scope = wsScope(root)
+      const edge = wsEdge(
+        'file:src/a.ts',
+        'GOVERNS',
+        'mem:r1',
+        0xffffffff,
+        10000
+      )
+      const state = wsState(scope, {
+        turn_seq: 0xffffffff,
+        roots: [wsNode('file:src/a.ts', 'file', { path: 'src/a.ts' })],
+        young_gen: [wsNode('mem:r1', 'memory')],
+        edges: [edge]
+      })
+      const snapshot = { ...edge }
+      core.recordWorkingSetEdges(state, [
+        { from: 'file:src/a.ts', kind: 'CALLS', to: 'mem:r1' }
+      ])
+      core.sweepWorkingSet(state)
+      await core.advanceWorkingSetTurn(
+        state,
+        scope.namespace,
+        scope.sessionId,
+        scope.projectRoot,
+        [],
+        async () => null
+      )
+      assert.deepEqual(state.edges[0], snapshot)
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('activates 1-hop and 2-hop neighbors and terminates on cycles', async () => {
+    const core = await import('./dist/index.js')
+    const root = mkdtempSync(join(tmpdir(), 'ns-ws5-activate-'))
+    try {
+      const scope = wsScope(root)
+      const state = wsState(scope, {
+        turn_seq: 4,
+        roots: [
+          wsNode('file:src/a.ts', 'file', { path: 'src/a.ts' }),
+          wsNode('file:src/b.ts', 'file', { path: 'src/b.ts' })
+        ],
+        young_gen: [wsNode('mem:r1', 'memory'), wsNode('mem:r2', 'memory')],
+        edges: wsSortedEdges(
+          wsEdge('file:src/a.ts', 'GOVERNS', 'mem:r1', 4, 10000),
+          wsEdge('mem:r1', 'GOVERNS', 'file:src/a.ts', 4, 10000),
+          wsEdge('file:src/a.ts', 'CALLS', 'file:src/b.ts', 4, 5000),
+          wsEdge('file:src/b.ts', 'GOVERNS', 'mem:r2', 4, 10000)
+        )
+      })
+      const expanded = await core.advanceWorkingSetTurn(
+        state,
+        scope.namespace,
+        scope.sessionId,
+        scope.projectRoot,
+        [{ id: 'file:src/a.ts', kind: 'file', path: 'src/a.ts' }],
+        async () => null
+      )
+      assert.equal(expanded.turn_seq, 5)
+      assert.equal(
+        expanded.young_gen.find((node) => node.id === 'mem:r1')
+          .last_touched_turn,
+        5
+      )
+      assert.equal(
+        expanded.young_gen.find((node) => node.id === 'mem:r2')
+          .last_touched_turn,
+        5
+      )
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('promotes page-faulted stub neighbors through the expansion callback', async () => {
+    const core = await import('./dist/index.js')
+    const root = mkdtempSync(join(tmpdir(), 'ns-ws5-fault-'))
+    try {
+      const scope = wsScope(root)
+      const state = wsState(scope, {
+        turn_seq: 1,
+        roots: [wsNode('file:src/a.ts', 'file', { path: 'src/a.ts' })],
+        evicted_stubs: [wsStub('mem:r3')],
+        edges: wsSortedEdges(
+          wsEdge('file:src/a.ts', 'EXTRACTED_FROM', 'mem:r3', 1, 10000)
+        )
+      })
+      const expanded = await core.advanceWorkingSetTurn(
+        state,
+        scope.namespace,
+        scope.sessionId,
+        scope.projectRoot,
+        [{ id: 'file:src/a.ts', kind: 'file', path: 'src/a.ts' }],
+        async (request) => {
+          assert.equal(request.id, 'mem:r3')
+          return wsNode('mem:r3', 'memory')
+        }
+      )
+      assert.ok(expanded.young_gen.some((node) => node.id === 'mem:r3'))
+      assert.ok(!expanded.evicted_stubs.some((stub) => stub.id === 'mem:r3'))
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+})
+
+describe('Task 5: tier 0 / tier 2 split rendering', () => {
+  const goldenState = (scope) =>
+    wsState(scope, {
+      roots: [
+        wsNode('rule:abc', 'golden_rule', { summary: 'always claim first' })
+      ]
+    })
+
+  it('renders an invariant immortal system prefix with no volatile counters', async () => {
+    const core = await import('./dist/index.js')
+    const scope = wsScope(mkdtempSync(join(tmpdir(), 'ns-ws5-tier0-')))
+    const first = core.renderWorkingSetTier0Prefix(goldenState(scope), null)
+    assert.match(first.text, /\[NeuroStrata Golden Rules — IMMORTAL PREFIX\]/)
+    assert.match(first.text, /\[NeuroStrata End Immortal Prefix\]/)
+    assert.match(first.text, /always claim first/)
+    assert.ok(!/Turn:/u.test(first.text))
+    assert.ok(!/Epoch:/u.test(first.text))
+    assert.equal(first.usedBytes, Buffer.byteLength(first.text))
+    const later = core.renderWorkingSetTier0Prefix(
+      { ...goldenState(scope), turn_seq: 9, epoch: 3 },
+      { task_id: 'task-changed', status: 'done' }
+    )
+    assert.equal(later.fingerprint, first.fingerprint)
+    assert.ok(first.usedBytes <= 2048)
+    rmSync(scope.projectRoot, { recursive: true, force: true })
+  })
+
+  it('renders a bounded delta frame with edge lines and omits golden rules', async () => {
+    const core = await import('./dist/index.js')
+    const scope = wsScope(mkdtempSync(join(tmpdir(), 'ns-ws5-delta-')))
+    const state = wsState(scope, {
+      roots: [
+        wsNode('rule:abc', 'golden_rule', { summary: 'always claim first' }),
+        wsNode('file:src/a.ts', 'file', { path: 'src/a.ts' })
+      ],
+      edges: wsSortedEdges(
+        wsEdge('file:src/a.ts', 'GOVERNS', 'mem:r1', 0, 10000)
+      )
+    })
+    const parent = {
+      namespace: scope.namespace,
+      task_id: 'task-5',
+      status: 'in_progress',
+      golden_rules: ['always claim first']
+    }
+    const tier0 = core.renderWorkingSetTier0Prefix(state, parent)
+    const delta = core.renderWorkingSetDeltaFrame(state, parent, {
+      omitImmortalRules: true
+    })
+    assert.ok(!delta.text.includes('IMMORTAL PREFIX'))
+    assert.match(delta.text, /\[Edge\] file:src\/a\.ts -GOVERNS-> mem:r1/)
+    assert.ok(tier0.usedBytes + delta.usedBytes <= 4096)
+    assert.equal(delta.usedBytes, Buffer.byteLength(delta.text))
+    rmSync(scope.projectRoot, { recursive: true, force: true })
+  })
+
+  it('honors a tiny maxBytes without exceeding the combined frame budget', async () => {
+    const core = await import('./dist/index.js')
+    const scope = wsScope(mkdtempSync(join(tmpdir(), 'ns-ws5-budget-')))
+    const state = goldenState(scope)
+    const parent = {
+      namespace: scope.namespace,
+      task_id: 'task-5',
+      status: 'in_progress'
+    }
+    const tier0 = core.renderWorkingSetTier0Prefix(state, parent)
+    const delta = core.renderWorkingSetDeltaFrame(state, parent, {
+      omitImmortalRules: true,
+      maxBytes: 32
+    })
+    assert.ok(delta.usedBytes <= 32)
+    assert.ok(tier0.usedBytes + delta.usedBytes <= 4096)
+    const multibyte = core.renderWorkingSetTier0Prefix(
+      wsState(scope, {
+        roots: [
+          wsNode('rule:multi', 'golden_rule', {
+            summary: '🧠🧠🧠🧠'.repeat(300)
+          })
+        ]
+      }),
+      parent
+    )
+    assert.equal(
+      Buffer.from(multibyte.text, 'utf8').toString('utf8'),
+      multibyte.text
+    )
+    assert.ok(multibyte.usedBytes <= 2048)
+    rmSync(scope.projectRoot, { recursive: true, force: true })
+  })
+
+  it('keeps the tier-0 manifest inside the cap when rules overflow the prefix', async () => {
+    const core = await import('./dist/index.js')
+    const scope = wsScope(mkdtempSync(join(tmpdir(), 'ns-ws5-tier0-cap-')))
+    const roots = Array.from({ length: 120 }, (_, i) =>
+      wsNode(`rule:${i}`, 'golden_rule', { summary: 'x'.repeat(200) })
+    )
+    const tier0 = core.renderWorkingSetTier0Prefix(wsState(scope, { roots }), null)
+    assert.match(tier0.text, /\[NeuroStrata Golden Rule Manifest\]/)
+    assert.ok(
+      tier0.usedBytes <= core.WORKING_SET_TIER0_MAX_BYTES,
+      `tier0 is ${tier0.usedBytes} bytes`
+    )
+    assert.equal(tier0.usedBytes, Buffer.byteLength(tier0.text))
+    rmSync(scope.projectRoot, { recursive: true, force: true })
+  })
+
+  it('renders a deterministic bounded compaction summary', async () => {
+    const core = await import('./dist/index.js')
+    const scope = wsScope(mkdtempSync(join(tmpdir(), 'ns-ws5-compact-')))
+    const state = wsState(scope, {
+      roots: [
+        wsNode('rule:abc', 'golden_rule', { summary: 'always claim first' }),
+        wsNode('file:src/a.ts', 'file', { path: 'src/a.ts' })
+      ],
+      edges: wsSortedEdges(
+        wsEdge('file:src/a.ts', 'GOVERNS', 'mem:r1', 0, 10000)
+      )
+    })
+    const summary = core.renderWorkingSetCompactionSummary(state, {
+      namespace: scope.namespace,
+      task_id: 'task-5',
+      status: 'in_progress'
+    })
+    assert.match(summary, /always claim first/)
+    assert.match(summary, /task-5/)
+    assert.match(summary, /GOVERNS/)
+    assert.ok(Buffer.byteLength(summary) <= 512)
+    rmSync(scope.projectRoot, { recursive: true, force: true })
+  })
+})
+
+describe('golden rules once per epoch: frame option and state key', () => {
+  it('omits the golden rules section but keeps the full-frame fingerprint', async () => {
+    const core = await import('./dist/index.js')
+    const scope = wsScope(mkdtempSync(join(tmpdir(), 'ns-gr-omit-')))
+    const state = wsState(scope, {
+      roots: [
+        wsNode('rule:abc', 'golden_rule', { summary: 'always claim first' }),
+        wsNode('file:src/a.ts', 'file', { path: 'src/a.ts' })
+      ]
+    })
+    const parent = {
+      namespace: scope.namespace,
+      task_id: 't',
+      status: 'in_progress'
+    }
+    const full = core.renderWorkingSetFrame(state, parent)
+    const lean = core.renderWorkingSetFrame(state, parent, {
+      omitGoldenRules: true
+    })
+    assert.match(full.text, /Golden Rules — ALWAYS ENFORCED/)
+    assert.ok(!lean.text.includes('Golden Rules'))
+    assert.ok(!lean.text.includes('always claim first'))
+    assert.match(lean.text, /file:src\/a\.ts/)
+    assert.equal(lean.fingerprint, full.fingerprint)
+    assert.equal(lean.goldenFingerprint, full.goldenFingerprint)
+    assert.match(full.goldenFingerprint, /^[0-9a-f]{64}$/)
+    assert.equal(lean.usedBytes, Buffer.byteLength(lean.text))
+  })
+
+  it('loads a state file written before golden_injected_fingerprint existed', async () => {
+    const root = canonicalTempDir('ns-core-gr-legacy-')
+    try {
+      const scope = wsScope(root)
+      const state = wsState(scope, {
+        roots: [wsNode('rule:abc', 'golden_rule', { summary: 'always claim' })]
+      })
+      delete state.golden_injected_fingerprint
+      wsParent(root, state)
+      const loaded = await loadWorkingSet(scope)
+      assert.equal(loaded.roots.length, 1)
+      assert.equal(loaded.golden_injected_fingerprint, '0'.repeat(64))
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+})
+
+describe('golden rules once per epoch: workingSetInjection', () => {
+  const setup = (prefix, roots = []) => {
+    const root = canonicalTempDir(prefix)
+    const scope = wsScope(root)
+    const path = wsParent(root, wsState(scope, { roots }))
+    return { root, scope, path }
+  }
+  const toolCycle = (scope, eventId) =>
+    runWorkingSetToolCycle({
+      scope,
+      eventId,
+      toolName: 'Bash',
+      toolInput: { command: 'true' },
+      rawText: 'ok\n',
+      outputIsText: true,
+      isError: false,
+      advanceTurn: false
+    })
+
+  it('golden: sends the rules once, then frames without them', async () => {
+    const { root, scope } = setup('ns-gr-once-')
+    try {
+      const mod = await import('./dist/index.js')
+      const a = await mod.workingSetInjection(
+        scope,
+        { changed: true },
+        { sessionStart: true }
+      )
+      assert.match(a, /always claim first/)
+      const b = await mod.workingSetInjection(scope, { changed: true })
+      assert.ok(!b.includes('Golden Rules'))
+      assert.ok(!b.includes('always claim first'))
+      assert.match(b, /\[NeuroStrata Working Set\]/)
+      assert.equal(await mod.workingSetInjection(scope, { changed: false }), '')
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('golden: resends the rules when their text changes', async () => {
+    const { root, scope, path } = setup('ns-gr-change-')
+    try {
+      const mod = await import('./dist/index.js')
+      await mod.workingSetInjection(
+        scope,
+        { changed: true },
+        { sessionStart: true }
+      )
+      const parent = JSON.parse(readFileSync(path, 'utf8'))
+      parent.golden_rules = ['always claim first', 'never skip the gate']
+      writeFileSync(path, JSON.stringify(parent, null, 2))
+      const next = await mod.workingSetInjection(scope, { changed: true })
+      assert.match(next, /never skip the gate/)
+      assert.match(next, /always claim first/)
+      const after = await mod.workingSetInjection(scope, { changed: true })
+      assert.ok(!after.includes('never skip the gate'))
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('golden: a subagent gets a changed rule but never marks it sent', async () => {
+    const { root, scope, path } = setup('ns-gr-sub-')
+    try {
+      const mod = await import('./dist/index.js')
+      await mod.workingSetInjection(
+        scope,
+        { changed: true },
+        { sessionStart: true }
+      )
+      const parent = JSON.parse(readFileSync(path, 'utf8'))
+      parent.golden_rules = ['always claim first', 'never skip the gate']
+      writeFileSync(path, JSON.stringify(parent, null, 2))
+      const before = JSON.parse(readFileSync(path, 'utf8')).working_set
+      const sub = await mod.workingSetInjection(
+        scope,
+        { changed: true },
+        { subagent: true }
+      )
+      assert.match(sub, /never skip the gate/)
+      const after = JSON.parse(readFileSync(path, 'utf8')).working_set
+      assert.equal(
+        after.golden_injected_fingerprint,
+        before.golden_injected_fingerprint
+      )
+      assert.equal(
+        after.last_injected_fingerprint,
+        before.last_injected_fingerprint
+      )
+      assert.equal(
+        await mod.workingSetInjection(
+          scope,
+          { changed: false },
+          { subagent: true }
+        ),
+        ''
+      )
+      const main = await mod.workingSetInjection(scope, { changed: true })
+      assert.match(main, /never skip the gate/)
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('golden: a rule a subagent took is sent on the next unchanged main call', async () => {
+    const { root, scope, path } = setup('ns-gr-owed-')
+    try {
+      const mod = await import('./dist/index.js')
+      await mod.workingSetInjection(
+        scope,
+        { changed: true },
+        { sessionStart: true }
+      )
+      const parent = JSON.parse(readFileSync(path, 'utf8'))
+      parent.golden_rules = ['always claim first', 'never skip the gate']
+      writeFileSync(path, JSON.stringify(parent, null, 2))
+      const sub = await mod.workingSetInjection(
+        scope,
+        { changed: true },
+        { subagent: true }
+      )
+      assert.match(sub, /never skip the gate/)
+      const main = await mod.workingSetInjection(scope, { changed: false })
+      assert.match(main, /never skip the gate/)
+      assert.equal(await mod.workingSetInjection(scope, { changed: false }), '')
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('golden: marks the rules of the frame it sent, not a newer render', async () => {
+    const { root, scope, path } = setup('ns-gr-race-')
+    try {
+      const mod = await import('./dist/index.js')
+      await mod.workingSetInjection(
+        scope,
+        { changed: true },
+        { sessionStart: true }
+      )
+      const parent = JSON.parse(readFileSync(path, 'utf8'))
+      parent.golden_rules = ['always claim first', 'never skip the gate']
+      writeFileSync(path, JSON.stringify(parent, null, 2))
+      // A cycle rendered before the rule edit landed: old rules, new frame.
+      const stale = {
+        changed: true,
+        frame: '[NeuroStrata Working Set] STALE always claim first\n',
+        fingerprint: 'a'.repeat(64),
+        goldenFingerprint: 'b'.repeat(64)
+      }
+      const sent = await mod.workingSetInjection(scope, stale)
+      assert.match(sent, /STALE/)
+      const saved = JSON.parse(readFileSync(path, 'utf8')).working_set
+      assert.equal(saved.golden_injected_fingerprint, 'b'.repeat(64))
+      const next = await mod.workingSetInjection(scope, { changed: false })
+      assert.match(next, /never skip the gate/)
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('golden: a subagent session start gets the rules and marks nothing', async () => {
+    const { root, scope, path } = setup('ns-gr-substart-')
+    try {
+      const mod = await import('./dist/index.js')
+      const before = JSON.parse(readFileSync(path, 'utf8')).working_set
+      const text = await mod.workingSetInjection(
+        scope,
+        { changed: false },
+        { sessionStart: true, subagent: true }
+      )
+      assert.match(text, /always claim first/)
+      const after = JSON.parse(readFileSync(path, 'utf8')).working_set
+      assert.equal(
+        after.golden_injected_fingerprint,
+        before.golden_injected_fingerprint
+      )
+      const main = await mod.workingSetInjection(scope, { changed: true })
+      assert.match(main, /always claim first/)
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('golden: an internal error falls back to the cycle frame', async () => {
+    const { root, scope } = setup('ns-gr-throw-')
+    try {
+      const mod = await import('./dist/index.js')
+      const cycle = {
+        changed: true,
+        frame: 'CYCLE FRAME',
+        get fingerprint() {
+          throw new Error('boom')
+        }
+      }
+      assert.equal(await mod.workingSetInjection(scope, cycle), 'CYCLE FRAME')
+      const quiet = {
+        changed: false,
+        frame: 'CYCLE FRAME',
+        get fingerprint() {
+          throw new Error('boom')
+        }
+      }
+      assert.equal(
+        await mod.workingSetInjection(scope, quiet, { sessionStart: true }),
+        'CYCLE FRAME'
+      )
+      assert.equal(await mod.workingSetInjection(scope, quiet), '')
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('golden: marking rules sent keeps roots another writer added', async () => {
+    const { root, scope, path } = setup('ns-gr-lock-')
+    try {
+      const mod = await import('./dist/index.js')
+      // Another hook writes a root after this call's load, before its write.
+      // Deterministic: the call reads the session file synchronously before
+      // its first await, so the write below lands between load and persist.
+      const extra = wsNode('file:late.ts', 'file', { path: 'late.ts' })
+      const parent = JSON.parse(readFileSync(path, 'utf8'))
+      parent.working_set.roots = [...parent.working_set.roots, extra]
+      let text = ''
+      const run = mod.workingSetInjection(
+        scope,
+        { changed: true },
+        { sessionStart: true }
+      )
+      writeFileSync(path, JSON.stringify(parent, null, 2))
+      text = await run
+      assert.match(text, /always claim first/)
+      const saved = JSON.parse(readFileSync(path, 'utf8')).working_set
+      assert.ok(
+        saved.roots.some((r) => r.id === 'file:late.ts'),
+        'late root survived'
+      )
+      assert.notEqual(saved.golden_injected_fingerprint, '0'.repeat(64))
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('golden: session start with an unchanged cycle uses the cycle frame', async () => {
+    const { root, scope, path } = setup('ns-gr-cycleframe-')
+    try {
+      const mod = await import('./dist/index.js')
+      const text = await mod.workingSetInjection(
+        scope,
+        {
+          changed: false,
+          frame: '[NeuroStrata Working Set] CYCLE-FRAME\n',
+          fingerprint: 'f'.repeat(64),
+          goldenFingerprint: 'e'.repeat(64)
+        },
+        { sessionStart: true }
+      )
+      assert.match(text, /CYCLE-FRAME/)
+      // Session start persists both marks: the rules mark of the cycle and
+      // the frame mark as `last_injected_fingerprint`.
+      const saved = JSON.parse(readFileSync(path, 'utf8')).working_set
+      assert.equal(saved.golden_injected_fingerprint, 'e'.repeat(64))
+      assert.equal(saved.last_injected_fingerprint, 'f'.repeat(64))
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('golden: session start carries the rules even when the frame is unchanged', async () => {
+    const { root, scope } = setup('ns-gr-start-')
+    try {
+      const mod = await import('./dist/index.js')
+      for (let i = 0; i < 2; i++) {
+        const text = await mod.workingSetInjection(
+          scope,
+          { changed: false },
+          { sessionStart: true }
+        )
+        assert.match(text, /always claim first/)
+      }
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('golden: rotating over-budget rules are each sent', async () => {
+    // Ids are long enough that even the shortest projections overflow the
+    // frame, which is what makes the renderer rotate a window of rules.
+    const rules = Array.from({ length: 5 }, (_, i) =>
+      wsNode(`rule:rot-${i}-${'x'.repeat(900)}`, 'golden_rule', {
+        label: `r${i}`,
+        summary: 's'.repeat(512)
+      })
+    )
+    const { root, scope, path } = setup('ns-gr-rotate-', rules)
+    try {
+      const mod = await import('./dist/index.js')
+      const lineOf = (text) =>
+        text.split('\n').find((line) => line.startsWith('  - rule:rot-'))
+      const seen = new Set()
+      for (let i = 0; i < 10 && seen.size < 5; i++) {
+        const cycle = await toolCycle(scope, `rot-${i}`)
+        const text = await mod.workingSetInjection(scope, cycle)
+        const line = lineOf(text)
+        assert.ok(line, text)
+        seen.add(line.match(/rule:rot-(\d)/)[1])
+        const saved = JSON.parse(readFileSync(path, 'utf8')).working_set
+        assert.equal(saved.golden_injected_fingerprint, cycle.goldenFingerprint)
+      }
+      assert.equal(seen.size, 5, `rules sent: ${[...seen]}`)
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('golden: an edit beyond the shortened budget still changes the mark', async () => {
+    const root = canonicalTempDir('ns-gr-tail-')
+    try {
+      const core = await import('./dist/index.js')
+      const scope = wsScope(root)
+      const parent = { namespace: scope.namespace }
+      // Four ~900-byte ids force the shortened branch, where each summary is
+      // cut well below its 512-byte stored length.
+      const rule = (i, tail) =>
+        wsNode(`rule:tail-${i}-${'x'.repeat(900)}`, 'golden_rule', {
+          summary: 'a'.repeat(508) + tail
+        })
+      const roots = (tail) => Array.from({ length: 4 }, (_, i) => rule(i, tail))
+      const before = core.renderWorkingSetFrame(
+        wsState(scope, { roots: roots('OLD!') }),
+        parent
+      )
+      const after = core.renderWorkingSetFrame(
+        wsState(scope, { roots: roots('NEW!') }),
+        parent
+      )
+      assert.ok(!before.text.includes('Manifest'), before.text)
+      // The rendered frame is byte-identical: the edit is in the cut tail...
+      assert.equal(after.text, before.text)
+      // ...but the sent-mark fingerprint covers the full rule text.
+      assert.notEqual(after.goldenFingerprint, before.goldenFingerprint)
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('golden: an oversize fallback frame reports no rules sent (renderer)', async () => {
+    const core = await import('./dist/index.js')
+    const scope = wsScope(mkdtempSync(join(tmpdir(), 'ns-gr-over-')))
+    try {
+      // The renderer does not validate epoch, so a huge one forces the
+      // oversize fallback that valid persisted state can never reach.
+      const state = wsState(scope, {
+        epoch: 'e'.repeat(5000),
+        roots: [wsNode('rule:abc', 'golden_rule', { summary: 'claim first' })]
+      })
+      const parent = { namespace: scope.namespace }
+      const full = core.renderWorkingSetFrame(state, parent)
+      const lean = core.renderWorkingSetFrame(state, parent, {
+        omitGoldenRules: true
+      })
+      assert.ok(!full.text.includes('claim first'))
+      assert.equal(full.goldenFingerprint, wsHash(''))
+      assert.equal(lean.goldenFingerprint, wsHash(''))
+      assert.equal(lean.fingerprint, full.fingerprint)
+    } finally {
+      rmSync(scope.projectRoot, { recursive: true, force: true })
+    }
+  })
+
+  it('golden: a replayed tool event does not resend the rules', async () => {
+    const { root, scope } = setup('ns-gr-replay-')
+    try {
+      const mod = await import('./dist/index.js')
+      const first = await toolCycle(scope, 'replay-1')
+      assert.match(await mod.workingSetInjection(scope, first), /claim first/)
+      const again = await toolCycle(scope, 'replay-1')
+      assert.equal(again.changed, false)
+      assert.equal(await mod.workingSetInjection(scope, again), '')
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('golden: adopting a newer epoch forgets what was sent', async () => {
+    const root = canonicalTempDir('ns-gr-adopt-')
+    try {
+      const scope = wsScope(root)
+      wsParent(
+        root,
+        wsState(scope, {
+          epoch: 1,
+          golden_injected_fingerprint: 'c'.repeat(64)
+        })
+      )
+      const adopted = await loadWorkingSet(wsScope(root, { epoch: 0 }))
+      assert.equal(adopted.epoch, 1)
+      assert.equal(adopted.golden_injected_fingerprint, '0'.repeat(64))
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('golden: the turn counter wrap forgets what was sent', async () => {
+    const root = canonicalTempDir('ns-gr-wrap-')
+    try {
+      const scope = wsScope(root)
+      wsParent(
+        root,
+        wsState(scope, {
+          turn_seq: 0xffffffff,
+          golden_injected_fingerprint: 'c'.repeat(64)
+        })
+      )
+      const advanced = await advanceWorkingSetTurn(
+        await loadWorkingSet(scope),
+        scope.namespace,
+        scope.sessionId,
+        scope.projectRoot,
+        [],
+        async () => null
+      )
+      assert.equal(advanced.turn_seq, 0)
+      assert.equal(advanced.golden_injected_fingerprint, '0'.repeat(64))
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+})
+
+describe('Task 5: quantized stride window projection', () => {
+  const messagesOf = (count) =>
+    Array.from({ length: count }, (_, i) => ({
+      role: 'user',
+      content: `message ${i}`
+    }))
+
+  it('steps the frontier at stride boundaries and keeps bucket prefixes identical', async () => {
+    const core = await import('./dist/index.js')
+    const scope = wsScope(mkdtempSync(join(tmpdir(), 'ns-ws5-stride-')))
+    const state = wsState(scope)
+    for (let count = 12; count <= 19; count++) {
+      assert.equal(
+        core.projectWorkingSetMessages(messagesOf(count), state)
+          .quantizedFrontier,
+        0
+      )
+    }
+    const p20 = core.projectWorkingSetMessages(messagesOf(20), state)
+    const p27 = core.projectWorkingSetMessages(messagesOf(27), state)
+    assert.equal(p20.quantizedFrontier, 8)
+    assert.equal(p27.quantizedFrontier, 8)
+    assert.deepEqual(p20.messages[0], p27.messages[0])
+    assert.equal(p20.foldedCount, 8)
+
+    const p28 = core.projectWorkingSetMessages(messagesOf(28), state)
+    const p35 = core.projectWorkingSetMessages(messagesOf(35), state)
+    assert.equal(p28.quantizedFrontier, 16)
+    assert.equal(p35.quantizedFrontier, 16)
+    assert.deepEqual(p28.messages.slice(0, 2), p35.messages.slice(0, 2))
+    assert.deepEqual(p28.messages.slice(-12), messagesOf(28).slice(16))
+    const below = messagesOf(8)
+    const projectedBelow = core.projectWorkingSetMessages(below, state)
+    assert.notStrictEqual(projectedBelow.messages, below)
+    assert.deepEqual(projectedBelow.messages, below)
+    rmSync(scope.projectRoot, { recursive: true, force: true })
+  })
+
+  it('never folds protected system messages', async () => {
+    const core = await import('./dist/index.js')
+    const scope = wsScope(mkdtempSync(join(tmpdir(), 'ns-ws5-protect-')))
+    const messages = messagesOf(20)
+    messages[0] = {
+      role: 'system',
+      content: '[NeuroStrata Golden Rules — IMMORTAL PREFIX] never fold me'
+    }
+    const projected = core.projectWorkingSetMessages(messages, wsState(scope))
+    assert.ok(
+      projected.messages.some(
+        (message) =>
+          typeof message.content === 'string' &&
+          message.content.includes('never fold me')
+      )
+    )
+    rmSync(scope.projectRoot, { recursive: true, force: true })
+  })
+
+  it('upserts the system prefix and message-tail delta in place', async () => {
+    const core = await import('./dist/index.js')
+    const system = []
+    const tier0 =
+      '[NeuroStrata Golden Rules — IMMORTAL PREFIX]\n[NeuroStrata End Immortal Prefix]\n'
+    assert.equal(core.upsertWorkingSetSystemPrefix(system, tier0), true)
+    assert.equal(system.length, 1)
+    assert.equal(core.upsertWorkingSetSystemPrefix(system, tier0), false)
+    const messages = [{ role: 'user', content: 'hello' }]
+    const delta = `${WORKING_SET_FRAME_OPEN} delta\n${WORKING_SET_FRAME_CLOSE}\n`
+    assert.equal(core.upsertWorkingSetMessageTailDelta(messages, delta), true)
+    assert.equal(messages.length, 2)
+    assert.equal(core.upsertWorkingSetMessageTailDelta(messages, delta), false)
+    assert.equal(messages.length, 2)
+  })
+})
+
+describe('Task 5: pre-turn prompt activation', () => {
+  it('extracts anchors, activates neighbors, and persists before the model call', async () => {
+    const core = await import('./dist/index.js')
+    const root = mkdtempSync(join(tmpdir(), 'ns-ws5-prompt-'))
+    try {
+      const scope = wsScope(root)
+      const state = wsState(scope, {
+        roots: [wsNode('file:src/a.ts', 'file', { path: 'src/a.ts' })],
+        young_gen: [wsNode('mem:r1', 'memory')],
+        edges: wsSortedEdges(
+          wsEdge('file:src/a.ts', 'GOVERNS', 'mem:r1', 0, 10000)
+        )
+      })
+      wsParent(root, state)
+      const result = await core.runWorkingSetPromptCycle({
+        scope,
+        promptText: 'inspect file:src/a.ts and mem:r1',
+        turnId: 'prompt-1'
+      })
+      assert.equal(result.changed, true)
+      assert.ok(result.activatedIds.includes('mem:r1'))
+      assert.match(result.frame, /task:task-parent/)
+      const persisted = await core.loadWorkingSet(scope)
+      assert.equal(persisted.turn_seq, 1)
+      assert.equal(
+        persisted.young_gen.find((node) => node.id === 'mem:r1')
+          .last_touched_turn,
+        1
+      )
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('stops spreading at two hops before the model call', async () => {
+    const core = await import('./dist/index.js')
+    const root = mkdtempSync(join(tmpdir(), 'ns-ws5-3hop-'))
+    try {
+      const scope = wsScope(root)
+      const state = wsState(scope, {
+        roots: [
+          wsNode('file:a', 'file', { path: 'a' }),
+          wsNode('file:b', 'file', { path: 'b' }),
+          wsNode('file:c', 'file', { path: 'c' })
+        ],
+        young_gen: [wsNode('mem:r3', 'memory')],
+        edges: wsSortedEdges(
+          wsEdge('file:a', 'GOVERNS', 'file:b', 0, 10000),
+          wsEdge('file:b', 'CALLS', 'file:c', 0, 5000),
+          wsEdge('file:c', 'GOVERNS', 'mem:r3', 0, 10000),
+          wsEdge('file:c', 'CALLS', 'file:b', 0, 5000)
+        )
+      })
+      wsParent(root, state)
+      const result = await core.runWorkingSetPromptCycle({
+        scope,
+        promptText: 'inspect file:a',
+        turnId: 'prompt-3hop'
+      })
+      assert.ok(result.activatedIds.includes('file:b'))
+      assert.ok(!result.activatedIds.includes('mem:r3'))
+      const persisted = await core.loadWorkingSet(scope)
+      assert.equal(
+        persisted.young_gen.find((node) => node.id === 'mem:r3')
+          .last_touched_turn,
+        0
+      )
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('registers a prompt session hook on createHarnessPlugin', async () => {
+    const core = await import('./dist/index.js')
+    const hooks = new Map()
+    const config = {
+      namespace: 'NeuroStrata',
+      endpoint: 'http://127.0.0.1:1/mcp',
+      bearerToken: null,
+      tokenFile: null,
+      strictMode: false,
+      requestTimeoutMs: 50,
+      intentDetection: { enabled: false, injectReminder: false }
+    }
+    const plugin = core.createHarnessPlugin('test-prompt', 'opencode')
+    await plugin.setup({
+      config,
+      location: { project: { root: process.cwd(), canonical: process.cwd() } },
+      session: { hook: (name, fn) => hooks.set(name, fn) }
+    })
+    assert.equal(typeof hooks.get('prompt'), 'function')
+    assert.equal(typeof hooks.get('context'), 'function')
+    assert.equal(typeof hooks.get('compaction'), 'function')
+  })
+})
+
+describe("two sessions in one project folder: each frame shows its session's own task", () => {
+  // active_session.json is one file per project folder. Session B claimed
+  // last, so the top-level fields name B's task; the daemon's `sessions` map
+  // keeps each session's own claim.
+  const claimedByAThenB = (root) =>
+    wsParent(root, wsState(wsScope(root, { sessionId: 'session-b' })), {
+      task_id: 'task-b',
+      session_id: 'session-b',
+      golden_rules: ['always claim first'],
+      sessions: {
+        'session-a': { task_id: 'task-a', status: 'in_progress' },
+        'session-b': { task_id: 'task-b', status: 'in_progress' }
+      }
+    })
+
+  it("session A's frame shows A's task while the top-level field names B's", async () => {
+    const root = canonicalTempDir('ns-core-own-task-')
+    try {
+      claimedByAThenB(root)
+      const a = wsScope(root, { sessionId: 'session-a' })
+      const frameA = (await runWorkingSetContextCycle(a)).frame
+      assert.ok(
+        frameA.includes('Active Task: task-a [in_progress]'),
+        `got: ${frameA}`
+      )
+      assert.ok(!frameA.includes('task-b'), `got: ${frameA}`)
+      assert.ok(frameA.includes('always claim first'), `got: ${frameA}`)
+      const rootsA = (await loadWorkingSet(a)).roots
+      assert.ok(
+        rootsA.some((n) => n.id === 'task:task-a'),
+        "A's own task is rooted"
+      )
+      assert.ok(
+        !rootsA.some((n) => n.id === 'task:task-b'),
+        "B's task is not rooted for A"
+      )
+
+      const b = wsScope(root, { sessionId: 'session-b' })
+      const frameB = (await runWorkingSetContextCycle(b)).frame
+      assert.ok(
+        frameB.includes('Active Task: task-b [in_progress]'),
+        `got: ${frameB}`
+      )
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it("a session with no entry of its own does not surface another session's task", async () => {
+    const root = canonicalTempDir('ns-core-own-task-none-')
+    try {
+      claimedByAThenB(root)
+      // With the per-session map present, a session that has no entry of its
+      // own fails closed: the top-level task may belong to another session
+      // and is not surfaced (#517).
+      const c = wsScope(root, { sessionId: 'session-c' })
+      const frameC = (await runWorkingSetContextCycle(c)).frame
+      assert.ok(frameC.includes('Active Task: - [-]'), `got: ${frameC}`)
+      assert.ok(!frameC.includes('task-b'), `got: ${frameC}`)
+      assert.ok(!frameC.includes('task-a'), `got: ${frameC}`)
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('a file without the map (older daemon) keeps the top-level task for any session', async () => {
+    const root = canonicalTempDir('ns-core-own-task-legacy-')
+    try {
+      // Older daemon wrote no `sessions` map: the top-level task is the shared
+      // project task, so an unrelated session still sees it.
+      wsParent(root, wsState(wsScope(root, { sessionId: 'session-b' })), {
+        task_id: 'task-b'
+      })
+      const c = wsScope(root, { sessionId: 'session-c' })
+      const frameC = (await runWorkingSetContextCycle(c)).frame
+      assert.ok(
+        frameC.includes('Active Task: task-b [in_progress]'),
+        `got: ${frameC}`
+      )
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('the OpenCode context hook shows each session its own task', async () => {
+    const root = canonicalTempDir('ns-core-own-task-ctx-')
+    try {
+      claimedByAThenB(root)
+      const config = {
+        projectRoot: root,
+        namespace: 'NeuroStrata',
+        intentDetection: { enabled: false, injectReminder: false }
+      }
+      const evA = { sessionID: 'session-a' }
+      await sessionContextHandler(evA, config)
+      assert.ok(
+        evA.additionalContext.includes('Active Task: task-a [in_progress]'),
+        `got: ${evA.additionalContext}`
+      )
+      assert.ok(
+        !evA.additionalContext.includes('task-b'),
+        `got: ${evA.additionalContext}`
+      )
+      const evB = { sessionID: 'session-b' }
+      await sessionContextHandler(evB, config)
+      assert.ok(
+        evB.additionalContext.includes('Active Task: task-b [in_progress]'),
+        `got: ${evB.additionalContext}`
+      )
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+      resetClientForTesting()
+    }
+  })
+
+  it("the saved task block is not shown with another session's task", () => {
+    const view = sessionOwnParent(
+      {
+        task_id: 'task-b',
+        session_id: 'session-b',
+        subagent_prompt_injection: "B's block",
+        sessions: { 'session-a': { task_id: 'task-a', status: 'blocked' } }
+      },
+      'session-a'
+    )
+    assert.equal(view.task_id, 'task-a')
+    assert.equal(view.status, 'blocked')
+    assert.equal(view.session_id, 'session-a')
+    assert.equal(view.subagent_prompt_injection, undefined)
+  })
+
+  it("a session with no own entry does not surface another session's task or block", () => {
+    const view = sessionOwnParent(
+      {
+        task_id: 'task-b',
+        session_id: 'session-b',
+        status: 'in_progress',
+        subagent_prompt_injection: "B's block",
+        sessions: { 'session-a': { task_id: 'task-a', status: 'blocked' } }
+      },
+      'session-c'
+    )
+    assert.equal(view.task_id, undefined)
+    assert.equal(view.session_id, undefined)
+    assert.equal(view.status, undefined)
+    assert.equal(view.subagent_prompt_injection, undefined)
+  })
+
+  it("intake candidates are credited only to this session's own task", () => {
+    const root = canonicalTempDir('ns-core-own-task-intake-')
+    try {
+      claimedByAThenB(root)
+      assert.equal(readActiveTaskId(root, 'session-a'), 'task-a')
+      assert.equal(readActiveTaskId(root, 'session-b'), 'task-b')
+      // The map names no claim of session C: the top-level claim may be
+      // another session's, so nothing is surfaced (#517).
+      assert.equal(readActiveTaskId(root, 'session-c'), null)
+      assert.equal(readActiveTaskId(root, undefined), null)
+      // A file an older daemon wrote, without the map, keeps the top-level task.
+      wsParent(root, wsState(wsScope(root, { sessionId: 'session-b' })), {
+        task_id: 'task-b'
+      })
+      assert.equal(readActiveTaskId(root, 'session-c'), 'task-b')
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+})
+
+describe("task claims carry the harness's own session id", () => {
+  const claimArgs = () => ({
+    id: 'task-sid',
+    namespace: 'NeuroStrata',
+    assignee: 'agent',
+    session_id: 'made-up-label'
+  })
+  const preToolUse = (tool_name, tool_input, session_id) =>
+    handleHookEvent({
+      hook_event_name: 'PreToolUse',
+      tool_name,
+      tool_input,
+      ...(session_id ? { session_id } : {})
+    })
+
+  it("PreToolUse (Claude, Codex) sets task_claim's session_id to the hook's", async () => {
+    try {
+      for (const tool of [
+        'mcp__neurostrata__neurostrata_task_claim',
+        'neurostrata_task_claim'
+      ]) {
+        const out = await preToolUse(tool, claimArgs(), 'claude-ses-1')
+        const input = out.hookSpecificOutput.updatedInput
+        assert.equal(out.hookSpecificOutput.permissionDecision, 'allow')
+        assert.equal(input.session_id, 'claude-ses-1', tool)
+        assert.equal(input.id, 'task-sid', tool)
+        const { session_id, ...rest } = claimArgs()
+        const added = await preToolUse(tool, rest, 'claude-ses-1')
+        assert.equal(
+          added.hookSpecificOutput.updatedInput.session_id,
+          'claude-ses-1',
+          `${tool}: missing session_id is added`
+        )
+      }
+    } finally {
+      resetClientForTesting()
+    }
+  })
+
+  it('every task-scoped call and lookup gets the harness id; unrelated tools are left alone', async () => {
+    try {
+      const tool = 'mcp__neurostrata__neurostrata_task_update'
+      const named = await preToolUse(
+        tool,
+        { id: 'task-sid', status: 'in_progress', session_id: 'label' },
+        'claude-ses-1'
+      )
+      assert.equal(
+        named.hookSpecificOutput.updatedInput.session_id,
+        'claude-ses-1'
+      )
+      const holderless = await preToolUse(
+        tool,
+        { id: 'task-sid', status: 'in_progress' },
+        'claude-ses-1'
+      )
+      assert.equal(
+        holderless.hookSpecificOutput.updatedInput.session_id,
+        'claude-ses-1',
+        'a holderless update carries the id too'
+      )
+      for (const stamped of [
+        'mcp__neurostrata__neurostrata_task_complete',
+        'mcp__neurostrata__neurostrata_memories_for_file',
+        'mcp__neurostrata__neurostrata_search_memory',
+        'mcp__neurostrata__neurostrata_sparql_query'
+      ]) {
+        const out = await preToolUse(
+          stamped,
+          { id: 'task-sid', path: 'src/lib.rs' },
+          'claude-ses-1'
+        )
+        assert.equal(
+          out.hookSpecificOutput.updatedInput.session_id,
+          'claude-ses-1',
+          stamped
+        )
+      }
+      const create = await preToolUse(
+        'mcp__neurostrata__neurostrata_task_create',
+        { namespace: 'NeuroStrata', title: 't' },
+        'claude-ses-1'
+      )
+      assert.equal(create.hookSpecificOutput.updatedInput.session_id, undefined)
+      const noSession = await preToolUse(
+        'mcp__neurostrata__neurostrata_task_claim',
+        claimArgs()
+      )
+      assert.equal(
+        noSession.hookSpecificOutput.updatedInput.session_id,
+        'made-up-label'
+      )
+    } finally {
+      resetClientForTesting()
+    }
+  })
+
+  it('adds agent_id for a subagent when the harness gives one', async () => {
+    try {
+      const subagent = (tool_name, tool_input, agent_id) =>
+        handleHookEvent({
+          hook_event_name: 'PreToolUse',
+          tool_name,
+          tool_input,
+          session_id: 'claude-ses-1',
+          ...(agent_id ? { agent_id } : {})
+        })
+      for (const tool of [
+        'mcp__neurostrata__neurostrata_task_claim',
+        'mcp__neurostrata__neurostrata_task_complete'
+      ]) {
+        const out = await subagent(tool, claimArgs(), 'agent-x')
+        const input = out.hookSpecificOutput.updatedInput
+        assert.equal(input.session_id, 'claude-ses-1', tool)
+        assert.equal(input.agent_id, 'agent-x', tool)
+        // The session's own call carries no agent id, so one the agent made
+        // up is dropped: it is the parent's call.
+        const own = await subagent(tool, {
+          ...claimArgs(),
+          agent_id: 'made-up'
+        })
+        assert.equal(
+          own.hookSpecificOutput.updatedInput.agent_id,
+          undefined,
+          tool
+        )
+      }
+      // A tool that is not stamped keeps its arguments as they are.
+      const create = await subagent(
+        'mcp__neurostrata__neurostrata_task_create',
+        { namespace: 'NeuroStrata', title: 't' },
+        'agent-x'
+      )
+      assert.equal(create.hookSpecificOutput.updatedInput.agent_id, undefined)
+    } finally {
+      resetClientForTesting()
+    }
+  })
+
+  it("OpenCode execute.before sets task_claim's session_id to the event's sessionID", async () => {
+    const { server, url } = await createMockDaemonServer()
+    try {
+      resetClientForTesting()
+      let before
+      await initialize({
+        config: {
+          namespace: 'NeuroStrata',
+          endpoint: url,
+          bearerToken: 'tok',
+          strictMode: false,
+          requestTimeoutMs: 1000,
+          intentDetection: { enabled: false, injectReminder: false }
+        },
+        tool: {
+          hook: async (name, cb) => {
+            if (name === 'execute.before') before = cb
+          }
+        },
+        hooks: {}
+      })
+      for (const tool of [
+        'neurostrata_task_claim',
+        'neurostrata_neurostrata_task_claim'
+      ]) {
+        const args = claimArgs()
+        await before({ tool, args, sessionID: 'ses_oc_1' })
+        assert.equal(args.session_id, 'ses_oc_1', tool)
+        const input = claimArgs()
+        await before({ tool, input, sessionID: 'ses_oc_1' })
+        assert.equal(input.session_id, 'ses_oc_1', `${tool} input form`)
+      }
+    } finally {
+      server.close()
+      resetClientForTesting()
+    }
+  })
+})
+
+describe('opencode plugin package hygiene (#627)', () => {
+  it('has zero runtime dependencies and >= security override floors', () => {
+    const pkg = JSON.parse(
+      readFileSync(
+        join(REPO_ROOT, 'plugins', 'opencode', 'package.json'),
+        'utf8'
+      )
+    )
+    assert.deepEqual(
+      pkg.dependencies ?? {},
+      {},
+      'the opencode plugin must not grow runtime dependencies'
+    )
+    const overrides = pkg.overrides ?? {}
+    for (const [name, floor] of [
+      ['tar', '8.0.2'],
+      ['cross-spawn', '7.1.1'],
+      ['glob', '14.0.6'],
+      ['minimatch', '11.0.10']
+    ]) {
+      // The property, not the spelling: the override's minimum version must be
+      // at least the floor (a bare `>=`, a caret or a tilde all qualify).
+      const override = overrides[name]
+      assert.ok(
+        typeof override === 'string' && override.length > 0,
+        `${name} must be overridden`
+      )
+      const minimum = (override.match(/\d+(?:\.\d+)*/) ?? [''])[0]
+      const minParts = minimum.split('.').map(Number)
+      const floorParts = floor.split('.').map(Number)
+      for (let i = 0; i < floorParts.length; i++) {
+        const have = minParts[i] ?? 0
+        if (have !== floorParts[i]) {
+          assert.ok(
+            have > floorParts[i],
+            `${name} override ${override} must be at least ${floor} so security patches are not upper-bounded`
+          )
+          break
+        }
+      }
+    }
+  })
+})
+
+import {
+  NeuroStrataMCPClient as LifecycleClient,
+  sessionEventEndpoint,
+  SESSION_EVENT_TIMEOUT_MS
+} from './dist/index.js'
+
+describe('session lifecycle reports reach the daemon', () => {
+  /** A daemon stand-in: answers `/session/event` with `eventStatus` (or
+   *  never, for 'hang') and every MCP call with an empty tool result. */
+  function lifecycleDaemon(eventStatus = 200) {
+    const seen = []
+    const state = { eventStatus }
+    const server = http.createServer((req, res) => {
+      let body = ''
+      req.on('data', (c) => (body += c))
+      req.on('end', () => {
+        seen.push({ path: req.url, body: body ? JSON.parse(body) : null })
+        if (req.url === '/session/event') {
+          if (state.eventStatus === 'hang') return
+          res.writeHead(state.eventStatus, {
+            'Content-Type': 'application/json'
+          })
+          res.end(
+            JSON.stringify({
+              ok: state.eventStatus === 200,
+              did: [],
+              skipped: null
+            })
+          )
+          return
+        }
+        const id = JSON.parse(body).id
+        res.writeHead(200, { 'Content-Type': 'application/json' })
+        res.end(
+          JSON.stringify({
+            jsonrpc: '2.0',
+            id,
+            result: { content: [{ type: 'text', text: '{}' }] }
+          })
+        )
+      })
+    })
+    return new Promise((done) =>
+      server.listen(0, '127.0.0.1', () => {
+        const endpoint = `http://127.0.0.1:${server.address().port}/mcp`
+        done({ server, seen, state, endpoint })
+      })
+    )
+  }
+
+  const body = (kind = 'end') => ({
+    namespace: 'LifecycleNs',
+    session_id: 'ses-a',
+    folder: '/repo',
+    kind
+  })
+
+  it('posts to /session/event next to /mcp', async () => {
+    assert.equal(
+      sessionEventEndpoint('http://h:1/mcp'),
+      'http://h:1/session/event'
+    )
+    assert.equal(
+      sessionEventEndpoint('http://h:1/mcp/'),
+      'http://h:1/session/event'
+    )
+    const d = await lifecycleDaemon()
+    try {
+      const client = new LifecycleClient({
+        endpoint: d.endpoint,
+        token: 't',
+        timeoutMs: 5000
+      })
+      const result = await client.postSessionEvent(body())
+      assert.deepEqual(result, { ok: true, status: 200 })
+      assert.equal(d.seen[0].path, '/session/event')
+      assert.deepEqual(d.seen[0].body, body())
+    } finally {
+      d.server.close()
+    }
+  })
+
+  it('treats 404 as an older daemon', async () => {
+    const d = await lifecycleDaemon(404)
+    const root = mkdtempSync(join(tmpdir(), 'ns-lifecycle-'))
+    mkdirSync(join(root, '.git'))
+    mkdirSync(join(root, '.NeuroStrata'))
+    try {
+      const client = new LifecycleClient({
+        endpoint: d.endpoint,
+        token: null,
+        timeoutMs: 5000
+      })
+      const result = await client.sendSessionEvent(body(), root)
+      assert.deepEqual(result, { ok: false, status: 404 })
+      assert.equal(
+        existsSync(join(root, '.NeuroStrata', 'active_session.json')),
+        false,
+        'an older daemon is not asked again'
+      )
+    } finally {
+      d.server.close()
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('returns within the timeout when the daemon hangs', async () => {
+    const d = await lifecycleDaemon('hang')
+    try {
+      const client = new LifecycleClient({
+        endpoint: d.endpoint,
+        token: null,
+        timeoutMs: 5000
+      })
+      const started = Date.now()
+      const result = await client.postSessionEvent(body())
+      const took = Date.now() - started
+      assert.deepEqual(result, { ok: false, status: 0 })
+      assert.ok(took < SESSION_EVENT_TIMEOUT_MS + 500, `took ${took} ms`)
+    } finally {
+      d.server.closeAllConnections?.()
+      d.server.close()
+    }
+  })
+
+  it('invalid timeout overrides fall back to the client timeout', async () => {
+    // A server that accepts the request and never answers, so only the
+    // client-side timeout can end the wait.
+    const server = http.createServer(() => {})
+    await new Promise((done) => server.listen(0, '127.0.0.1', done))
+    try {
+      const client = new LifecycleClient({
+        endpoint: `http://127.0.0.1:${server.address().port}/mcp`,
+        token: null,
+        timeoutMs: 100
+      })
+      const started = Date.now()
+      await assert.rejects(
+        client.listToolNames(0),
+        /request timed out after 100ms/
+      )
+      const took = Date.now() - started
+      assert.ok(took >= 80, `0 must not abort immediately: ${took} ms`)
+    } finally {
+      server.closeAllConnections?.()
+      server.close()
+    }
+  })
+
+  it('a failed report is sent before the next call', async () => {
+    const d = await lifecycleDaemon(503)
+    const root = mkdtempSync(join(tmpdir(), 'ns-lifecycle-'))
+    mkdirSync(join(root, '.git'))
+    mkdirSync(join(root, '.NeuroStrata'))
+    try {
+      const client = new LifecycleClient({
+        endpoint: d.endpoint,
+        token: null,
+        timeoutMs: 5000
+      })
+      const first = await client.sendSessionEvent(body('compact'), root)
+      assert.deepEqual(first, { ok: false, status: 503 })
+      const file = JSON.parse(
+        readFileSync(join(root, '.NeuroStrata', 'active_session.json'), 'utf8')
+      )
+      assert.equal(file.pending_events.length, 1)
+      d.state.eventStatus = 200
+      d.seen.length = 0
+      await client.callTool('neurostrata_task_list', {
+        namespace: 'LifecycleNs'
+      })
+      assert.deepEqual(
+        d.seen.map((s) => s.path),
+        ['/session/event', '/mcp'],
+        'the pending report goes first'
+      )
+      assert.equal(d.seen[0].body.kind, 'compact')
+      const after = JSON.parse(
+        readFileSync(join(root, '.NeuroStrata', 'active_session.json'), 'utf8')
+      )
+      assert.equal(after.pending_events, undefined)
+    } finally {
+      d.server.close()
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+})
+
+import {
+  initialize as lifecycleInitialize,
+  findReplacedSession,
+  writeSessionHandoff,
+  reportSessionStart,
+  renderHandoffs,
+  lastAssistantExcerpt,
+  resetClientForTesting as lifecycleReset
+} from './dist/index.js'
+
+describe('session start, end and compaction reports', () => {
+  /** A daemon stand-in that records every lifecycle report it gets. */
+  function recordingDaemon(reply = { ok: true, did: [], skipped: null }) {
+    const reports = []
+    const server = http.createServer((req, res) => {
+      let body = ''
+      req.on('data', (c) => (body += c))
+      req.on('end', () => {
+        if (req.url === '/session/event') reports.push(JSON.parse(body))
+        res.writeHead(200, { 'Content-Type': 'application/json' })
+        res.end(JSON.stringify(reply))
+      })
+    })
+    return new Promise((done) =>
+      server.listen(0, '127.0.0.1', () =>
+        done({
+          server,
+          reports,
+          endpoint: `http://127.0.0.1:${server.address().port}/mcp`
+        })
+      )
+    )
+  }
+
+  async function project(endpoint) {
+    const root = mkdtempSync(join(tmpdir(), 'ns-lifecycle-'))
+    mkdirSync(join(root, '.git'))
+    mkdirSync(join(root, '.NeuroStrata'))
+    await lifecycleInitialize({
+      config: { endpoint, namespace: 'LifecycleNs', bearerToken: 't' },
+      projectDir: root
+    })
+    return root
+  }
+
+  it("clear in one window leaves the other window's claim", async () => {
+    const d = await recordingDaemon()
+    const root = await project(d.endpoint)
+    try {
+      const one = { CLAUDE_PID: '100' }
+      const two = { CLAUDE_PID: '200' }
+      await writeSessionHandoff(
+        { hook_event_name: 'SessionEnd', session_id: 'ses-a', reason: 'clear' },
+        one
+      )
+      await reportSessionStart({ session_id: 'ses-a2', source: 'clear' }, one)
+      // The other window's own /clear has no recorded end of its own.
+      await reportSessionStart({ session_id: 'ses-b2', source: 'clear' }, two)
+      const starts = d.reports.filter((r) => r.kind === 'start')
+      assert.equal(starts[0].replaces, 'ses-a')
+      assert.equal(starts[0].replaced_ended, undefined)
+      assert.equal(starts[1].replaces, undefined, JSON.stringify(starts[1]))
+      assert.equal(d.reports[0].kind, 'end')
+      assert.equal(d.reports[0].reason, 'clear')
+    } finally {
+      d.server.close()
+      lifecycleReset()
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('a start sent again later shows its handoffs on the next NeuroStrata call', async () => {
+    const note = 'handoff (clear, 2026-12-08T10:00:00Z): status in_progress.'
+    const state = { status: 503 }
+    const server = http.createServer((req, res) => {
+      let text = ''
+      req.on('data', (c) => (text += c))
+      req.on('end', () => {
+        if (req.url !== '/session/event') {
+          res.writeHead(200, { 'Content-Type': 'application/json' })
+          res.end(JSON.stringify({ jsonrpc: '2.0', id: 1, result: {} }))
+          return
+        }
+        const start = JSON.parse(text).kind === 'start'
+        res.writeHead(state.status, { 'Content-Type': 'application/json' })
+        res.end(
+          JSON.stringify({
+            ok: state.status === 200,
+            did: [],
+            skipped: null,
+            handoffs: start ? [{ task_id: 'task-h', note }] : []
+          })
+        )
+      })
+    })
+    await new Promise((done) => server.listen(0, '127.0.0.1', done))
+    const root = await project(`http://127.0.0.1:${server.address().port}/mcp`)
+    try {
+      const started = await reportSessionStart(
+        { session_id: 'ses-b', source: 'clear' },
+        {}
+      )
+      assert.equal(started.ok, false, 'the daemon was away at the start')
+      state.status = 200
+      const call = (session) =>
+        handleHookEvent({
+          hook_event_name: 'PreToolUse',
+          tool_name: 'mcp__neurostrata__neurostrata_search_memory',
+          session_id: session,
+          tool_input: { namespace: 'LifecycleNs', query: 'parser' }
+        })
+      const other = await call('ses-o')
+      assert.ok(
+        !(other.hookSpecificOutput?.additionalContext ?? '').includes('task-h'),
+        'another session is not shown them'
+      )
+      const first = await call('ses-b')
+      const shown = first.hookSpecificOutput?.additionalContext ?? ''
+      assert.match(shown, /\[NeuroStrata Handoffs\]/)
+      assert.ok(shown.includes(note), shown)
+      const again = await call('ses-b')
+      assert.ok(
+        !(again.hookSpecificOutput?.additionalContext ?? '').includes('task-h'),
+        'shown once'
+      )
+    } finally {
+      server.closeAllConnections?.()
+      server.close()
+      lifecycleReset()
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('compaction keeps the session and reports compact', async () => {
+    const d = await recordingDaemon()
+    const root = await project(d.endpoint)
+    const transcript = join(root, 'transcript.jsonl')
+    writeFileSync(
+      transcript,
+      [
+        JSON.stringify({ type: 'user', message: { content: 'go' } }),
+        JSON.stringify({
+          type: 'assistant',
+          message: { content: [{ type: 'text', text: 'Wrote   the\nparser.' }] }
+        })
+      ].join('\n')
+    )
+    try {
+      await writeSessionHandoff(
+        {
+          hook_event_name: 'PreCompact',
+          session_id: 'ses-a',
+          trigger: 'manual',
+          transcript_path: transcript
+        },
+        {}
+      )
+      assert.equal(d.reports.length, 1)
+      const { occurred_at: occurredAt, ...report } = d.reports[0]
+      assert.deepEqual(report, {
+        namespace: 'LifecycleNs',
+        session_id: 'ses-a',
+        folder: root,
+        kind: 'compact',
+        reason: 'manual',
+        excerpt: 'Wrote the parser.'
+      })
+      assert.equal(typeof occurredAt, 'string', 'direct sends stamp event time')
+      assert.ok(!Number.isNaN(Date.parse(occurredAt)))
+    } finally {
+      d.server.close()
+      lifecycleReset()
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('a start without a recent matching end replaces nothing', () => {
+    const state = {
+      ending_sessions: {
+        100: { session_id: 'ses-a', folder: '/repo', at: 1_000 }
+      }
+    }
+    const env = { CLAUDE_PID: '100' }
+    const start = { session_id: 'ses-a2', source: 'clear' }
+    assert.equal(
+      findReplacedSession(start, env, state, '/repo', 1_000 + 30_001),
+      undefined
+    )
+    assert.equal(
+      findReplacedSession(start, env, state, '/other', 1_500),
+      undefined
+    )
+    assert.equal(
+      findReplacedSession(
+        { ...start, source: 'startup' },
+        env,
+        state,
+        '/repo',
+        1_500
+      ),
+      undefined
+    )
+    assert.equal(
+      findReplacedSession(start, env, state, '/repo', 1_500).sessionId,
+      'ses-a'
+    )
+  })
+
+  // P3-7/P3-18: pairing keys are plain decimal PIDs only, and a
+  // future-dated ending entry never pairs.
+  it('a non-PID env key or a future-dated ending replaces nothing', () => {
+    const start = { session_id: 'ses-a2', source: 'clear' }
+    const forged = {
+      ending_sessions: {
+        'forged-key': { session_id: 'ses-a', folder: '/repo', at: 1_000 }
+      }
+    }
+    assert.equal(
+      findReplacedSession(
+        start,
+        { CLAUDE_PID: 'forged-key' },
+        forged,
+        '/repo',
+        1_500
+      ),
+      undefined
+    )
+    const future = {
+      ending_sessions: {
+        100: { session_id: 'ses-a', folder: '/repo', at: 9_999 }
+      }
+    }
+    assert.equal(
+      findReplacedSession(start, { CLAUDE_PID: '100' }, future, '/repo', 1_500),
+      undefined
+    )
+  })
+
+  it('codex clear posts one start with replaces and replaced_ended', async () => {
+    const d = await recordingDaemon()
+    const root = await project(d.endpoint)
+    try {
+      const codex = { NEUROSTRATA_HARNESS_PID: '900' }
+      await reportSessionStart(
+        { session_id: 'ses-c1', source: 'startup' },
+        codex
+      )
+      await reportSessionStart({ session_id: 'ses-c2', source: 'clear' }, codex)
+      assert.equal(d.reports.length, 2)
+      assert.equal(d.reports[0].replaces, undefined)
+      assert.equal(d.reports[1].replaces, 'ses-c1')
+      assert.equal(d.reports[1].replaced_ended, true)
+    } finally {
+      d.server.close()
+      lifecycleReset()
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('session start text lists the snapshot handoffs', () => {
+    assert.equal(renderHandoffs([]), '')
+    assert.equal(renderHandoffs(undefined), '')
+    const text = renderHandoffs([
+      {
+        task_id: 't-1',
+        title: 'Parser',
+        reason: 'clear',
+        note: 'handoff (clear, x): status in_progress.'
+      }
+    ])
+    assert.match(text, /\[NeuroStrata Handoffs\]/)
+    assert.match(
+      text,
+      /- t-1 \(Parser\): handoff \(clear, x\): status in_progress\./
+    )
+  })
+
+  it('reads the last assistant message of a transcript', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'ns-transcript-'))
+    try {
+      const path = join(dir, 't.jsonl')
+      writeFileSync(
+        path,
+        JSON.stringify({
+          payload: {
+            role: 'assistant',
+            content: [{ type: 'output_text', text: 'x'.repeat(700) }]
+          }
+        })
+      )
+      assert.equal(lastAssistantExcerpt(path).length, 600)
+      assert.equal(lastAssistantExcerpt(join(dir, 'missing.jsonl')), undefined)
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+})
+
+import {
+  queuePendingSessionEvent,
+  sessionEventAuthBinding
+} from './dist/index.js'
+
+describe('pending lifecycle reports stay until the daemon takes them', () => {
+  /** Records each report; `state.status` answers it ('hang' never does). */
+  function daemon(status = 200) {
+    const reports = []
+    const state = { status }
+    const server = http.createServer((req, res) => {
+      let text = ''
+      req.on('data', (c) => (text += c))
+      req.on('end', () => {
+        if (req.url !== '/session/event') {
+          res.writeHead(503)
+          res.end()
+          return
+        }
+        if (state.status === 'hang') return
+        reports.push(JSON.parse(text))
+        res.writeHead(state.status, { 'Content-Type': 'application/json' })
+        res.end(
+          JSON.stringify({ ok: state.status === 200, did: [], skipped: null })
+        )
+      })
+    })
+    return new Promise((done) =>
+      server.listen(0, '127.0.0.1', () =>
+        done({
+          reports,
+          state,
+          endpoint: `http://127.0.0.1:${server.address().port}/mcp`,
+          close() {
+            server.closeAllConnections?.()
+            server.close()
+          }
+        })
+      )
+    )
+  }
+
+  function folder() {
+    const root = mkdtempSync(join(tmpdir(), 'ns-pending-'))
+    mkdirSync(join(root, '.git'))
+    mkdirSync(join(root, '.NeuroStrata'))
+    return root
+  }
+
+  const pendingOf = (root) =>
+    JSON.parse(
+      readFileSync(join(root, '.NeuroStrata', 'active_session.json'), 'utf8')
+    ).pending_events ?? []
+
+  const report = (kind, session) => ({
+    namespace: 'LifecycleNs',
+    session_id: session,
+    folder: '/repo',
+    kind
+  })
+
+  it('a report in flight stays in the file, so a killed runner loses nothing', async () => {
+    const d = await daemon('hang')
+    const root = folder()
+    try {
+      queuePendingSessionEvent(root, report('end', 'ses-a'))
+      const client = new LifecycleClient({
+        endpoint: d.endpoint,
+        token: null,
+        timeoutMs: 5000
+      })
+      const flushing = client.flushSessionEvents(root)
+      await new Promise((r) => setTimeout(r, 200))
+      assert.equal(pendingOf(root).length, 1, 'still on disk while posting')
+      assert.equal(await flushing, false)
+      const [kept] = pendingOf(root)
+      assert.equal(kept.body.kind, 'end')
+      assert.equal(typeof kept.id, 'string')
+    } finally {
+      d.close()
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('reports go out oldest first and each leaves the file once taken', async () => {
+    const d = await daemon(200)
+    const root = folder()
+    try {
+      const now = Date.now()
+      // Appended out of order, as a re-queue after a concurrent report was.
+      queuePendingSessionEvent(root, report('start', 'ses-b'), now - 1000)
+      queuePendingSessionEvent(root, report('end', 'ses-a'), now - 2000)
+      const ids = pendingOf(root).map((e) => e.id)
+      assert.equal(new Set(ids).size, 2, `distinct ids: ${ids}`)
+      const client = new LifecycleClient({
+        endpoint: d.endpoint,
+        token: null,
+        timeoutMs: 5000
+      })
+      assert.equal(await client.flushSessionEvents(root), true)
+      assert.deepEqual(
+        d.reports.map((r) => r.kind),
+        ['end', 'start']
+      )
+      assert.deepEqual(pendingOf(root), [])
+    } finally {
+      d.close()
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('at the cap, an end and the start that replaces it outlast later compactions', () => {
+    const root = folder()
+    try {
+      const now = Date.now()
+      queuePendingSessionEvent(root, report('end', 'ses-a'), now - 30000)
+      queuePendingSessionEvent(
+        root,
+        { ...report('start', 'ses-b'), replaces: 'ses-a' },
+        now - 29000
+      )
+      for (let i = 0; i < 9; i++)
+        queuePendingSessionEvent(
+          root,
+          report('compact', 'ses-b'),
+          now - 20000 + i
+        )
+      const kinds = pendingOf(root).map((e) => e.body.kind)
+      assert.equal(kinds.length, 10)
+      assert.deepEqual(kinds.slice(0, 2), ['end', 'start'], `${kinds}`)
+      // Orphan ends (no queued start replaces them) are expendable before
+      // the pair is ever touched (#672 PR #631 P3-20): each new end drops
+      // the oldest compactions first, then the oldest orphan ends. The
+      // pair survives whole — never one half while the other stays.
+      for (let i = 0; i < 10; i++)
+        queuePendingSessionEvent(
+          root,
+          report('end', `ses-${i}`),
+          now - 10000 + i
+        )
+      const sessions = pendingOf(root).map((e) => e.body.session_id)
+      assert.deepEqual(sessions, [
+        'ses-a',
+        'ses-b',
+        ...Array.from({ length: 8 }, (_, i) => `ses-${i + 2}`)
+      ])
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  // P2-4/P3-20: when every queued report is one half of a pair, eviction
+  // drops the oldest pair wholesale — never a lone end whose start stays.
+  it('at the cap with only pairs queued, the oldest pair goes whole', () => {
+    const root = folder()
+    try {
+      const now = Date.now()
+      const pair = (i, at) => {
+        queuePendingSessionEvent(root, report('end', `ses-a${i}`), at)
+        queuePendingSessionEvent(
+          root,
+          { ...report('start', `ses-b${i}`), replaces: `ses-a${i}` },
+          at + 1
+        )
+      }
+      for (let i = 1; i <= 5; i++) pair(i, now - 10000 + i * 2)
+      assert.equal(pendingOf(root).length, 10)
+      pair(6, now - 9000)
+      const sessions = pendingOf(root).map((e) => e.body.session_id)
+      // Queuing pair 6's end evicts pair 1 whole (freeing two slots);
+      // pairs 2–6 survive complete.
+      assert.deepEqual(sessions, [
+        'ses-a2',
+        'ses-b2',
+        'ses-a3',
+        'ses-b3',
+        'ses-a4',
+        'ses-b4',
+        'ses-a5',
+        'ses-b5',
+        'ses-a6',
+        'ses-b6'
+      ])
+      // No half-pair remains: every start's replaced session is queued.
+      const queued = new Set(sessions)
+      for (const e of pendingOf(root))
+        if (e.body.replaces) assert.ok(queued.has(e.body.replaces))
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  // P3-18: a future-dated entry is not live and occupies no cap slot.
+  it('a future-dated queued report is dropped, not kept', () => {
+    const root = folder()
+    try {
+      const now = Date.now()
+      queuePendingSessionEvent(root, report('end', 'ses-future'), now + 120000)
+      queuePendingSessionEvent(root, report('end', 'ses-now'), now)
+      assert.deepEqual(
+        pendingOf(root).map((e) => e.body.session_id),
+        ['ses-now']
+      )
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  // P2-11: a queued report goes out only under the token that queued it.
+  it('a report queued under one token is not flushed under another', async () => {
+    const d = await daemon(200)
+    const root = folder()
+    try {
+      const binding = sessionEventAuthBinding(d.endpoint, 'token-a')
+      assert.notEqual(binding, sessionEventAuthBinding(d.endpoint, 'token-b'))
+      queuePendingSessionEvent(
+        root,
+        report('end', 'ses-a'),
+        Date.now(),
+        undefined,
+        binding
+      )
+      const stranger = new LifecycleClient({
+        endpoint: d.endpoint,
+        token: 'token-b',
+        timeoutMs: 5000
+      })
+      assert.equal(await stranger.flushSessionEvents(root), true)
+      assert.deepEqual(d.reports, [], 'nothing delivered under token-b')
+      assert.equal(pendingOf(root).length, 1, 'the report stays queued')
+      const owner = new LifecycleClient({
+        endpoint: d.endpoint,
+        token: 'token-a',
+        timeoutMs: 5000
+      })
+      assert.equal(await owner.flushSessionEvents(root), true)
+      assert.equal(d.reports.length, 1)
+      assert.equal(d.reports[0].session_id, 'ses-a')
+      assert.deepEqual(pendingOf(root), [])
+    } finally {
+      d.close()
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('a report the daemon failed stays, the ones it took leave', async () => {
+    const d = await daemon(200)
+    const root = folder()
+    try {
+      const now = Date.now()
+      queuePendingSessionEvent(root, report('end', 'ses-a'), now - 2000)
+      queuePendingSessionEvent(root, report('start', 'ses-b'), now - 1000)
+      const second = pendingOf(root)[1].id
+      const client = new LifecycleClient({
+        endpoint: d.endpoint,
+        token: null,
+        timeoutMs: 5000
+      })
+      // The daemon takes the first, then fails.
+      const original = client.postSessionEvent.bind(client)
+      let calls = 0
+      client.postSessionEvent = async (b) =>
+        ++calls === 1 ? original(b) : { ok: false, status: 503 }
+      assert.equal(await client.flushSessionEvents(root), false)
+      assert.deepEqual(
+        pendingOf(root).map((e) => [e.id, e.body.kind]),
+        [[second, 'start']]
+      )
+    } finally {
+      d.close()
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+})
+
+describe('a queued handoff keeps no transcript text in the checkout', () => {
+  it('the excerpt is read again from the transcript when the report goes out', async () => {
+    const reports = []
+    const state = { status: 503 }
+    const server = http.createServer((req, res) => {
+      let text = ''
+      req.on('data', (c) => (text += c))
+      req.on('end', () => {
+        if (req.url === '/session/event') reports.push(JSON.parse(text))
+        res.writeHead(state.status, { 'Content-Type': 'application/json' })
+        res.end(JSON.stringify({ ok: state.status === 200, did: [] }))
+      })
+    })
+    await new Promise((done) => server.listen(0, '127.0.0.1', done))
+    const endpoint = `http://127.0.0.1:${server.address().port}/mcp`
+    const root = mkdtempSync(join(tmpdir(), 'ns-excerpt-'))
+    mkdirSync(join(root, '.git'))
+    mkdirSync(join(root, '.NeuroStrata'))
+    const transcript = join(root, 'transcript.jsonl')
+    const said = 'The deploy key is in the vault entry named prod'
+    writeFileSync(
+      transcript,
+      JSON.stringify({
+        type: 'assistant',
+        message: { content: [{ type: 'text', text: said }] }
+      })
+    )
+    try {
+      await lifecycleInitialize({
+        config: { endpoint, namespace: 'LifecycleNs', bearerToken: 't' },
+        projectDir: root
+      })
+      await writeSessionHandoff(
+        {
+          hook_event_name: 'SessionEnd',
+          session_id: 'ses-a',
+          reason: 'logout',
+          transcript_path: transcript
+        },
+        {}
+      )
+      assert.equal(reports[0].excerpt, said, 'the first try carries it')
+      const file = readFileSync(
+        join(root, '.NeuroStrata', 'active_session.json'),
+        'utf8'
+      )
+      assert.ok(!file.includes(said), `the file keeps no excerpt: ${file}`)
+      assert.equal(JSON.parse(file).pending_events.length, 1)
+      state.status = 200
+      reports.length = 0
+      // The next report sends the pending one first.
+      await reportSessionStart({ session_id: 'ses-b', source: 'startup' }, {})
+      assert.deepEqual(
+        reports.map((r) => r.kind),
+        ['end', 'start']
+      )
+      assert.equal(reports[0].excerpt, said, 'the retry carries it again')
+    } finally {
+      server.closeAllConnections?.()
+      server.close()
+      lifecycleReset()
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+})
+
+describe('issue #672 PR #655: bounds and canonical project id', () => {
+  it('wsEffectiveTimeoutMs falls back on invalid values and clamps the upper bound (J-19)', async () => {
+    const { wsEffectiveTimeoutMs } = await import('./dist/index.js')
+    assert.equal(wsEffectiveTimeoutMs(undefined, 2500), 2500)
+    assert.equal(wsEffectiveTimeoutMs(0, 2500), 2500)
+    assert.equal(wsEffectiveTimeoutMs(-1, 2500), 2500)
+    assert.equal(wsEffectiveTimeoutMs(Number.NaN, 2500), 2500)
+    assert.equal(wsEffectiveTimeoutMs(Number.POSITIVE_INFINITY, 2500), 2500)
+    assert.equal(wsEffectiveTimeoutMs(1000, 2500), 1000)
+    assert.equal(
+      wsEffectiveTimeoutMs(2 ** 40, 2500),
+      2_147_483_647,
+      'setTimeout treats larger delays as 1ms; the guard clamps instead'
+    )
+  })
+
+  it('wsProjectId is the SHA-256 of the canonical root, pinned independently (NP3-3)', async () => {
+    const { wsProjectId } = await import('./dist/index.js')
+    const { createHash } = await import('node:crypto')
+    const root = canonicalTempDir('ns-core-project-id-')
+    try {
+      const canonical = realpathSync
+        .native(root)
+        .replace(/\\/g, '/')
+        .replace(/(.)\/$/, '$1')
+      const expected = createHash('sha256').update(canonical).digest('hex')
+      assert.equal(wsProjectId(root), expected)
+      assert.equal(
+        wsProjectId(root + '/'),
+        expected,
+        'a trailing separator does not change the id'
+      )
+    } finally {
+      rmSync(root, { recursive: true, force: true })
     }
   })
 })

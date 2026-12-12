@@ -8,7 +8,7 @@
 
 use anyhow::{Context, Result};
 use async_trait::async_trait;
-use notify::event::{ModifyKind, RenameMode};
+use notify::event::{ModifyKind, RemoveKind, RenameMode};
 use notify::{Error, Event, EventKind, RecommendedWatcher, Watcher};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -44,14 +44,28 @@ fn event_queue_key(event: &WatchEvent) -> PathBuf {
 }
 
 /// Stage one native event for the core. Events whose path is already queued
-/// are coalesced; a full channel drops the event (safe because ingest is
-/// per-root and the next event re-ingests the whole root).
+/// are coalesced. A full channel drops the event, but its root is recorded in
+/// `dropped_roots` so the core can re-ingest it: the "next event re-ingests the
+/// whole root" premise fails when the dropped event was the root's only edit.
 fn enqueue_coalesced(
     tx: &tokio::sync::mpsc::Sender<WatchEvent>,
     queued: &Mutex<HashSet<PathBuf>>,
+    dropped_roots: &Mutex<HashSet<PathBuf>>,
+    watched_roots: &Mutex<HashSet<PathBuf>>,
     event: WatchEvent,
 ) {
     let key = event_queue_key(&event);
+    let root = event.root.clone();
+    // A rename touches both sides and they may live in different (nested)
+    // watched roots. Resolve both roots before the event is moved so an
+    // overflow drop re-arms the source and the destination, whichever side
+    // `event.root` happens to name (A-N1).
+    let rename_roots = event.new_path.as_ref().map(|new_path| {
+        (
+            containing_watched_root(&event.path, watched_roots),
+            containing_watched_root(new_path, watched_roots),
+        )
+    });
     let mut queued = match queued.lock() {
         Ok(queued) => queued,
         Err(_) => return,
@@ -61,7 +75,141 @@ fn enqueue_coalesced(
     }
     if tx.try_send(event).is_err() {
         queued.remove(&key);
+        // Durable overflow marker: the event loop folds these roots back in so
+        // a single dropped edit cannot leave its root stale indefinitely.
+        if let Ok(mut roots) = dropped_roots.lock() {
+            roots.insert(root);
+            if let Some((source_root, destination_root)) = rename_roots {
+                roots.insert(source_root);
+                roots.insert(destination_root);
+            }
+        }
     }
+}
+
+/// Whether a rename's old path, gone and unlabelled, counts as a file on this
+/// host. On non-Windows hosts it does: a moved file named `build` must drop
+/// its node, and the price is one extra ingest when a skipped folder itself is
+/// renamed. Windows keeps the gone-path-is-a-folder rule for every removal.
+///
+/// This is a host-default heuristic (not a backend proof): TOCTOU races and
+/// unlabelled rename/remove kinds mean the answer can be approximate. The
+/// tradeoff is deliberate — preventing stale nodes is preferred over an
+/// occasional extra ingest.
+const UNLABELLED_GONE_PATH_IS_A_FILE: bool = !cfg!(windows);
+
+/// Was a rename's old path a file? A rename moves the entry, so a regular
+/// file at the destination says yes and a folder there says no. Without
+/// this, moving `scripts/build` into `target/` would leave its node: the old
+/// path would count as a folder and the new one is skipped.
+///
+/// A destination that is already gone says nothing, so the host's default
+/// decides. A symlink destination is classified as an entry by
+/// `symlink_metadata`, never by what it points at: a dangling link still
+/// exists, and counting it as a file is the safe side (a stale node is
+/// dropped, and a still-present path is re-ingested by its next event).
+///
+/// Inherent TOCTOU: the destination may be recreated/retyped between the
+/// native event and this stat; we classify from observed state at translation.
+fn rename_source_was_file(destination: &Path) -> bool {
+    match std::fs::symlink_metadata(destination) {
+        // A file or any symlink (even dangling) is an entry: the old path had
+        // something to move, so its node must drop.
+        Ok(meta) => meta.is_file() || meta.file_type().is_symlink(),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            UNLABELLED_GONE_PATH_IS_A_FILE
+        }
+        // Unreadable for another reason (permissions, ELOOP, ENOTDIR, race):
+        // the answer is unknown. Do not claim "file" — unknown is not proof of
+        // deletion/kind, and a false file claim could retire a live node.
+        Err(error) => {
+            tracing::debug!(
+                "rename destination {} unreadable ({}); treating kind as unknown",
+                destination.display(),
+                error
+            );
+            false
+        }
+    }
+}
+
+/// Whether the unlabelled side of an FSEvents/kqueue rename is gone. Only
+/// `NotFound` proves it. Any other metadata error (permissions, race) is
+/// unknown; treat as not-gone so we do not convert a live path into a removal.
+fn unlabelled_rename_side_is_gone(path: &Path) -> bool {
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => false,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
+        Err(error) => {
+            tracing::debug!(
+                "unlabelled rename path {} unreadable ({}); treating as not gone",
+                path.display(),
+                error
+            );
+            false
+        }
+    }
+}
+
+/// Whether a normalized event's old path was a file. One derivation feeds both
+/// the paired rename path (destination known) and the main match (destination
+/// may be absent), so a fix to one cannot silently miss the other.
+fn removed_file_for(kind: WatchEventKind, native: &EventKind, new_path: Option<&Path>) -> bool {
+    match kind {
+        WatchEventKind::Remove => match native {
+            EventKind::Remove(RemoveKind::File) => true,
+            // The old side of a rename whose destination was never seen:
+            // moved out of the watched root, or the pair was lost.
+            EventKind::Modify(ModifyKind::Name(_)) => UNLABELLED_GONE_PATH_IS_A_FILE,
+            // A generic Modify translated to Remove because the path stat'd as
+            // NotFound (raced modify-then-delete). Host default applies.
+            EventKind::Modify(_) => UNLABELLED_GONE_PATH_IS_A_FILE,
+            EventKind::Remove(RemoveKind::Folder) => false,
+            // Unlabelled removals: Windows reports Any for all removals;
+            // non-Windows hosts use the host default to avoid stale nodes.
+            EventKind::Remove(RemoveKind::Any) | EventKind::Remove(RemoveKind::Other) => {
+                UNLABELLED_GONE_PATH_IS_A_FILE
+            }
+            _ => false,
+        },
+        WatchEventKind::Rename => new_path.is_some_and(rename_source_was_file),
+        _ => false,
+    }
+}
+
+type PendingRenameMap = HashMap<(PathBuf, usize), (PathBuf, tokio::time::Instant)>;
+
+/// Resolve the watched root that contains `path` (choosing the longest
+/// matching root if nested), or `PathBuf::from("/")` when no watched root
+/// contains it -- including when the set is empty (unit tests that construct
+/// synthetic events directly).
+///
+/// A poisoned lock still holds a readable set, so it is recovered rather than
+/// treated as "no roots watched": the fallback is about no match, not about a
+/// panic elsewhere (C-N2).
+fn containing_watched_root(path: &Path, watched_roots: &Mutex<HashSet<PathBuf>>) -> PathBuf {
+    let roots = watched_roots
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut best: Option<PathBuf> = None;
+    for root in roots.iter() {
+        if path.starts_with(root)
+            && best
+                .as_ref()
+                .is_none_or(|b| root.as_os_str().len() > b.as_os_str().len())
+        {
+            best = Some(root.clone());
+        }
+    }
+    best.unwrap_or_else(|| PathBuf::from("/"))
+}
+
+/// True when two watched roots share a path hierarchy (one contains the
+/// other). A rename that crosses an outer/nested boundary reports each side in
+/// its own containing root, so the exact `(root, cookie)` key misses; pairing
+/// is allowed only across overlapping roots, never between unrelated ones.
+fn roots_overlap(a: &Path, b: &Path) -> bool {
+    a.starts_with(b) || b.starts_with(a)
 }
 
 /// Translate one native notification into the normalized core event. Returns
@@ -69,9 +217,11 @@ fn enqueue_coalesced(
 /// re-enqueuing those reads would make a watched root re-ingest itself forever.
 fn translate_native_event(
     event: &Event,
-    pending_renames: &Mutex<HashMap<usize, (PathBuf, tokio::time::Instant)>>,
+    pending_renames: &Mutex<PendingRenameMap>,
+    watched_roots: &Mutex<HashSet<PathBuf>>,
 ) -> Option<WatchEvent> {
     let path = event.paths.first().cloned().unwrap_or_default();
+    let watch_root = containing_watched_root(&path, watched_roots);
     let (kind, new_path) = match &event.kind {
         EventKind::Access(_) => return None,
         EventKind::Modify(ModifyKind::Metadata(notify::event::MetadataKind::AccessTime)) => {
@@ -95,12 +245,15 @@ fn translate_native_event(
                         if let Some(old_key) = pending
                             .iter()
                             .min_by_key(|(_, (_, at))| *at)
-                            .map(|(key, _)| *key)
+                            .map(|(key, _)| key.clone())
                         {
                             pending.remove(&old_key);
                         }
                     }
-                    pending.insert(cookie, (path.clone(), tokio::time::Instant::now()));
+                    pending.insert(
+                        (watch_root.clone(), cookie),
+                        (path.clone(), tokio::time::Instant::now()),
+                    );
                 }
             }
             (WatchEventKind::Remove, None)
@@ -108,29 +261,71 @@ fn translate_native_event(
         EventKind::Modify(ModifyKind::Name(RenameMode::To)) => {
             let resolved_new = path.clone();
             let paired = match pending_renames.lock() {
-                Ok(mut pending) => event.tracker().and_then(|cookie| pending.remove(&cookie)),
+                Ok(mut pending) => event.tracker().and_then(|cookie| {
+                    if let Some(pair) = pending.remove(&(watch_root.clone(), cookie)) {
+                        return Some(pair);
+                    }
+                    // A move across a watched-root boundary (outer <-> nested)
+                    // is one rename whose two sides land in different
+                    // containing roots. Pair a reused tracker id only when the
+                    // roots overlap; unrelated roots must never exchange one.
+                    let related = pending
+                        .keys()
+                        .find(|(root, pending_cookie)| {
+                            *pending_cookie == cookie && roots_overlap(root, &watch_root)
+                        })
+                        .cloned();
+                    related.and_then(|key| pending.remove(&key))
+                }),
                 Err(_) => None,
             };
             if let Some((old, _)) = paired {
+                let removed_file =
+                    removed_file_for(WatchEventKind::Rename, &event.kind, Some(&resolved_new));
                 return Some(WatchEvent {
-                    root: PathBuf::from("/"),
+                    root: watch_root,
                     path: old,
                     kind: WatchEventKind::Rename,
                     new_path: Some(resolved_new),
+                    removed_file,
                 });
             }
             // Unpaired `To` without `From`: treat as upsert at this path.
             (WatchEventKind::Create, None)
         }
-        EventKind::Modify(_) => (WatchEventKind::Modify, None),
+        // FSEvents and kqueue report both sides of a rename as `Name(Any)`;
+        // the side that is gone is the old path, so it is a removal.
+        EventKind::Modify(ModifyKind::Name(RenameMode::Any))
+            if unlabelled_rename_side_is_gone(&path) =>
+        {
+            (WatchEventKind::Remove, None)
+        }
+        // A raced modify-then-delete can surface as Modify for a path that is
+        // already gone. Only a proven NotFound is translated to Remove; other
+        // stat errors stay Modify (unknown != deleted).
+        EventKind::Modify(_) => match std::fs::symlink_metadata(&path) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                (WatchEventKind::Remove, None)
+            }
+            _ => (WatchEventKind::Modify, None),
+        },
         EventKind::Remove(_) => (WatchEventKind::Remove, None),
         EventKind::Any | EventKind::Other => (WatchEventKind::Modify, None),
     };
+    // notify labels removals differently by backend: Linux/inotify may label a
+    // file removal as RemoveKind::File; macOS/FSEvents may label File/Folder;
+    // Windows ReadDirectoryChangesW and kqueue commonly report RemoveKind::Any.
+    // The path is already gone, so kind can be unlabelled — `removed_file_for`
+    // applies host-default heuristics (non-Windows: treat unlabelled gone path
+    // as file to avoid stale nodes; Windows: keep folder rule). Any
+    // stat/TOCTOU uncertainty is handled inside the helpers above.
+    let removed_file = removed_file_for(kind, &event.kind, new_path.as_deref());
     Some(WatchEvent {
-        root: PathBuf::from("/"),
+        root: watch_root,
         path,
         kind,
         new_path,
+        removed_file,
     })
 }
 
@@ -203,12 +398,23 @@ pub struct WatchEvent {
     pub path: PathBuf,
     pub kind: WatchEventKind,
     pub new_path: Option<PathBuf>,
+    /// True when the old path should be treated as a removed file (not a
+    /// folder): a `Remove` labelled as a file; an unlabelled remove/rename
+    /// side on non-Windows hosts (host default heuristic); a `Rename` whose
+    /// destination is a regular file/symlink; or a raced Modify->NotFound.
+    /// False for folder removals, unknown stat errors (not proof), and
+    /// Windows unlabelled removals. This is intentionally a narrow bool
+    /// (known-file vs unknown/folder), not a full epistemic enum.
+    pub removed_file: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct PathEffect {
     pub path: PathBuf,
     pub upsert: bool,
+    /// Carried from `WatchEvent::removed_file` for the removed path (a
+    /// rename's old path); never set on an upsert.
+    pub removed_file: bool,
 }
 
 #[async_trait]
@@ -216,6 +422,12 @@ pub trait WatchEventSource: Send + Sync {
     async fn recv(&self) -> Option<WatchEvent>;
     fn watch_root(&self, root: &Path) -> Result<(), String>;
     fn unwatch_root(&self, root: &Path) -> Result<(), String>;
+    /// Roots whose events were dropped because the staging channel was full.
+    /// Draining the returned set transfers the overflow marker to the core.
+    /// Sources without bounded staging have no overflow to report.
+    fn take_dropped_roots(&self) -> Vec<PathBuf> {
+        Vec::new()
+    }
 }
 
 pub trait WatchRegistrationStore: Send + Sync {
@@ -253,10 +465,12 @@ pub fn normalize_event(event: WatchEvent) -> Vec<PathEffect> {
         WatchEventKind::Create | WatchEventKind::Modify => vec![PathEffect {
             path: event.path,
             upsert: true,
+            removed_file: false,
         }],
         WatchEventKind::Remove => vec![PathEffect {
             path: event.path,
             upsert: false,
+            removed_file: event.removed_file,
         }],
         WatchEventKind::Rename => {
             let new_path = event.new_path.clone().unwrap_or_else(|| event.path.clone());
@@ -264,10 +478,12 @@ pub fn normalize_event(event: WatchEvent) -> Vec<PathEffect> {
                 PathEffect {
                     path: event.path,
                     upsert: false,
+                    removed_file: event.removed_file,
                 },
                 PathEffect {
                     path: new_path,
                     upsert: true,
+                    removed_file: false,
                 },
             ]
         }
@@ -318,10 +534,13 @@ pub struct NotifyEventSource {
     tx: tokio::sync::mpsc::Sender<WatchEvent>,
     rx: tokio::sync::Mutex<tokio::sync::mpsc::Receiver<WatchEvent>>,
     queued_paths: Arc<Mutex<HashSet<PathBuf>>>,
-    watched_roots: Mutex<HashSet<PathBuf>>,
+    // Roots of events dropped on channel overflow; drained by the core so a
+    // dropped event can still force its root to be re-ingested.
+    dropped_roots: Arc<Mutex<HashSet<PathBuf>>>,
+    watched_roots: Arc<Mutex<HashSet<PathBuf>>>,
     // Shared with the notify callback; the field itself is never re-read here.
     #[allow(dead_code)]
-    pending_renames: Arc<Mutex<HashMap<usize, (PathBuf, tokio::time::Instant)>>>,
+    pending_renames: Arc<Mutex<PendingRenameMap>>,
 }
 
 impl NotifyEventSource {
@@ -329,16 +548,27 @@ impl NotifyEventSource {
     /// watcher with a background task that forwards events into the channel.
     pub fn new() -> anyhow::Result<Self> {
         let (tx, rx) = tokio::sync::mpsc::channel(MAX_QUEUED_EVENTS);
-        let pending_renames: Arc<Mutex<HashMap<usize, (PathBuf, tokio::time::Instant)>>> =
-            Arc::new(Mutex::new(HashMap::new()));
+        let pending_renames: Arc<Mutex<PendingRenameMap>> = Arc::new(Mutex::new(HashMap::new()));
+        let watched_roots: Arc<Mutex<HashSet<PathBuf>>> = Arc::new(Mutex::new(HashSet::new()));
         let queued_paths: Arc<Mutex<HashSet<PathBuf>>> = Arc::new(Mutex::new(HashSet::new()));
+        let dropped_roots: Arc<Mutex<HashSet<PathBuf>>> = Arc::new(Mutex::new(HashSet::new()));
         let pending_renames_clone = Arc::clone(&pending_renames);
+        let watched_roots_clone = Arc::clone(&watched_roots);
         let queued_paths_clone = Arc::clone(&queued_paths);
+        let dropped_roots_clone = Arc::clone(&dropped_roots);
         let tx_clone = tx.clone();
         let watcher = notify::recommended_watcher(move |res: Result<Event, Error>| {
             if let Ok(ev) = res {
-                if let Some(watch_event) = translate_native_event(&ev, &pending_renames_clone) {
-                    enqueue_coalesced(&tx_clone, &queued_paths_clone, watch_event);
+                if let Some(watch_event) =
+                    translate_native_event(&ev, &pending_renames_clone, &watched_roots_clone)
+                {
+                    enqueue_coalesced(
+                        &tx_clone,
+                        &queued_paths_clone,
+                        &dropped_roots_clone,
+                        &watched_roots_clone,
+                        watch_event,
+                    );
                 }
             }
         })?;
@@ -347,7 +577,8 @@ impl NotifyEventSource {
             tx,
             rx: tokio::sync::Mutex::new(rx),
             queued_paths,
-            watched_roots: Mutex::new(HashSet::new()),
+            dropped_roots,
+            watched_roots,
             pending_renames,
         })
     }
@@ -362,6 +593,13 @@ impl WatchEventSource for NotifyEventSource {
             queued.remove(&key);
         }
         Some(event)
+    }
+
+    fn take_dropped_roots(&self) -> Vec<PathBuf> {
+        self.dropped_roots
+            .lock()
+            .map(|mut roots| roots.drain().collect())
+            .unwrap_or_default()
     }
 
     fn watch_root(&self, root: &Path) -> Result<(), String> {
@@ -862,11 +1100,21 @@ impl IngestWatchService {
 
     fn ensure_runtime(&self, namespace: &str, canonical: &Path) -> anyhow::Result<Registration> {
         let key = (namespace.to_string(), canonical.to_path_buf());
-        {
+        let existing = {
             let state = self.lock_state()?;
-            if let Some(runtime) = state.roots.get(&key) {
-                return Ok(runtime.registration.clone());
+            state
+                .roots
+                .get(&key)
+                .map(|runtime| (runtime.registration.clone(), !runtime.watch_active))
+        };
+        if let Some((registration, retry_activation)) = existing {
+            if retry_activation {
+                // A stored-but-inactive row is a previously failed activation;
+                // retry before handing the runtime back.
+                self.activate(canonical)?;
+                self.mark_watch_active(&key, true)?;
             }
+            return Ok(registration);
         }
         let registration = Registration {
             namespace: namespace.to_string(),
@@ -1110,7 +1358,14 @@ impl IngestWatchService {
                 let eligible_effects: Vec<&PathEffect> = effects
                     .iter()
                     .filter(|effect| {
-                        crate::parser::ingest::is_ingest_eligible_path(&effect.path, canonical)
+                        if effect.removed_file {
+                            crate::parser::ingest::is_ingest_eligible_removed_file(
+                                &effect.path,
+                                canonical,
+                            )
+                        } else {
+                            crate::parser::ingest::is_ingest_eligible_path(&effect.path, canonical)
+                        }
                     })
                     .collect();
                 if eligible_effects.is_empty() {
@@ -1266,9 +1521,20 @@ impl IngestWatchService {
             retries.remove(key);
         }
         let (namespace, canonical) = (key.0.clone(), key.1.clone());
-        let path_str = canonical.to_string_lossy().to_string();
-        let outcome = match self.trigger.trigger(&namespace, &path_str).await {
-            Ok(outcome) => outcome,
+        // Re-validate the stored registration-time root at fire time: a root
+        // swapped for an out-of-bound path while events were pending must not
+        // reach ingestion.
+        let outcome = match self.canonical_or_err(&canonical) {
+            Ok(path) => {
+                let path_str = path.to_string_lossy().to_string();
+                match self.trigger.trigger(&namespace, &path_str).await {
+                    Ok(outcome) => outcome,
+                    Err(err) => TriggerOutcome {
+                        state: TriggerState::Failed,
+                        error: Some(err.to_string()),
+                    },
+                }
+            }
             Err(err) => TriggerOutcome {
                 state: TriggerState::Failed,
                 error: Some(err.to_string()),
@@ -1295,7 +1561,7 @@ impl IngestWatchService {
                     let delay = next_backoff(runtime.backoff_attempt);
                     runtime.backoff_attempt += 1;
                     runtime.next_retry_unix = Some(unix_now_secs() + delay.as_secs());
-                    retry_at = Some(started + delay);
+                    retry_at = Some(finished + delay);
                 }
             }
             root_exists
@@ -1355,11 +1621,38 @@ impl IngestWatchService {
         Ok(())
     }
 
+    /// Re-arm roots whose events were dropped on channel overflow. A dropped
+    /// event never reaches `ingest_event`, so without this the root stays stale
+    /// until an unrelated event happens to arrive for it.
+    pub fn fold_dropped_roots(
+        &self,
+        roots: Vec<PathBuf>,
+        now: tokio::time::Instant,
+    ) -> anyhow::Result<()> {
+        for root in roots {
+            let synthetic = WatchEvent {
+                root: root.clone(),
+                path: root,
+                kind: WatchEventKind::Modify,
+                new_path: None,
+                removed_file: false,
+            };
+            self.ingest_event(synthetic, now)?;
+        }
+        Ok(())
+    }
+
     /// Daemon event loop: receive events, fold them into bursts, fire due
     /// roots, honor backoff deadlines, and stop promptly on shutdown.
     pub async fn run(self: Arc<Self>, mut shutdown: oneshot::Receiver<()>) -> anyhow::Result<()> {
         self.reconcile().await?;
         loop {
+            // Overflow drops never reached ingest_event; fold their roots back
+            // in so the root is re-ingested once capacity returns.
+            let dropped = self.events.take_dropped_roots();
+            if !dropped.is_empty() {
+                self.fold_dropped_roots(dropped, tokio::time::Instant::now())?;
+            }
             let due = self.due_keys(tokio::time::Instant::now());
             for key in due {
                 self.fire(&key).await?;
@@ -1472,12 +1765,152 @@ mod tests {
             path: PathBuf::from("/tmp/fresh-root/src/lib.rs"),
             kind,
             new_path: None,
+            removed_file: false,
         }
+    }
+
+    /// Regression for #384: a channel-full drop must leave a durable marker for
+    /// the dropped event's root instead of silently discarding it.
+    #[test]
+    fn overflow_drop_records_the_dropped_root() {
+        let (tx, _rx) = tokio::sync::mpsc::channel(1);
+        let queued = Mutex::new(HashSet::new());
+        let dropped = Mutex::new(HashSet::new());
+        let watched = Mutex::new(HashSet::new());
+        let root_a = PathBuf::from("/tmp/root-a");
+        let root_b = PathBuf::from("/tmp/root-b");
+
+        // Fill the single slot with a distinct event from root A.
+        enqueue_coalesced(
+            &tx,
+            &queued,
+            &dropped,
+            &watched,
+            WatchEvent {
+                root: root_a.clone(),
+                path: root_a.join("one.rs"),
+                kind: WatchEventKind::Modify,
+                new_path: None,
+                removed_file: false,
+            },
+        );
+        // The next distinct event (root B) is dropped on overflow.
+        enqueue_coalesced(
+            &tx,
+            &queued,
+            &dropped,
+            &watched,
+            WatchEvent {
+                root: root_b.clone(),
+                path: root_b.join("two.rs"),
+                kind: WatchEventKind::Modify,
+                new_path: None,
+                removed_file: false,
+            },
+        );
+
+        let marked = dropped.lock().unwrap();
+        assert!(
+            marked.contains(&root_b),
+            "dropped root must be marked dirty"
+        );
+        assert!(
+            !marked.contains(&root_a),
+            "enqueued root must not be marked"
+        );
+    }
+
+    /// A-N1: a rename spanning an outer and a nested watched root has two
+    /// sides. When it is dropped on overflow both roots must be re-armed; the
+    /// event carries one root, so both sides are resolved from their paths.
+    #[test]
+    fn overflow_drop_of_cross_root_rename_rearms_both_roots() {
+        let outer = PathBuf::from("/tmp/rename-outer");
+        let inner = outer.join("nested");
+        let watched = Mutex::new(HashSet::from([outer.clone(), inner.clone()]));
+
+        // `event.root` names the destination for a paired From/To rename and
+        // the source for RenameMode::Both; both directions must mark both
+        // roots.
+        for (path, new_path) in [
+            (inner.join("moved.rs"), outer.join("moved.rs")),
+            (outer.join("moved.rs"), inner.join("moved.rs")),
+        ] {
+            let (tx, _rx) = tokio::sync::mpsc::channel(1);
+            let queued = Mutex::new(HashSet::new());
+            let dropped = Mutex::new(HashSet::new());
+
+            // Fill the single slot.
+            enqueue_coalesced(
+                &tx,
+                &queued,
+                &dropped,
+                &watched,
+                WatchEvent {
+                    root: outer.clone(),
+                    path: outer.join("filler.rs"),
+                    kind: WatchEventKind::Modify,
+                    new_path: None,
+                    removed_file: false,
+                },
+            );
+            enqueue_coalesced(
+                &tx,
+                &queued,
+                &dropped,
+                &watched,
+                WatchEvent {
+                    root: outer.clone(),
+                    path: path.clone(),
+                    kind: WatchEventKind::Rename,
+                    new_path: Some(new_path.clone()),
+                    removed_file: false,
+                },
+            );
+
+            let marked = dropped.lock().unwrap();
+            assert!(
+                marked.contains(&outer),
+                "outer root must be marked for {path:?} -> {new_path:?}"
+            );
+            assert!(
+                marked.contains(&inner),
+                "nested root must be marked for {path:?} -> {new_path:?}"
+            );
+        }
+    }
+
+    /// Regression for #384: folding a dropped root back into the core marks it
+    /// dirty and arms a burst, so it is re-ingested even with no further events.
+    #[test]
+    fn folded_dropped_root_is_marked_dirty_and_armed() {
+        let dir = tempfile::tempdir().unwrap();
+        let service = service_for(&dir, dir.path().to_path_buf());
+        let root = dir.path().join("src");
+        service.register("NeuroStrata", &root).unwrap();
+        assert!(!service.status(None).roots[0].dirty);
+
+        service
+            .fold_dropped_roots(vec![root.clone()], tokio::time::Instant::now())
+            .unwrap();
+
+        let report = service.status(None);
+        assert!(report.roots[0].dirty, "dropped root must be marked dirty");
+        assert_eq!(report.roots[0].pending_paths_count, 1);
+        let key = ("NeuroStrata".to_string(), root.clone());
+        assert!(
+            service.bursts.lock().unwrap().contains_key(&key),
+            "dropped root must arm a re-ingest burst"
+        );
+        assert!(service
+            .due_keys(tokio::time::Instant::now() + QUIET_PERIOD + Duration::from_millis(1))
+            .contains(&key));
     }
 
     #[test]
     fn ingest_read_events_are_not_translated_into_watch_events() {
         let pending = Mutex::new(HashMap::new());
+        let roots = Mutex::new(HashSet::new());
         let path = PathBuf::from("/tmp/fresh-root/src/lib.rs");
         let ignored = [
             EventKind::Access(notify::event::AccessKind::Read),
@@ -1498,7 +1931,7 @@ mod tests {
                 attrs: Default::default(),
             };
             assert!(
-                translate_native_event(&ev, &pending).is_none(),
+                translate_native_event(&ev, &pending, &roots).is_none(),
                 "read-side native event must not re-trigger ingest: {kind:?}"
             );
         }
@@ -1507,7 +1940,349 @@ mod tests {
             paths: vec![path],
             attrs: Default::default(),
         };
-        assert!(translate_native_event(&write, &pending).is_some());
+        assert!(translate_native_event(&write, &pending, &roots).is_some());
+    }
+
+    /// A file-labelled removal is always a file; a folder is never one; an
+    /// unlabelled removal follows the host default (file on non-Windows).
+    #[test]
+    fn translate_native_remove_keeps_only_a_known_file_kind() {
+        let pending = Mutex::new(HashMap::new());
+        let roots = Mutex::new(HashSet::new());
+        let path = PathBuf::from("/tmp/fresh-root/scripts/build");
+        for (kind, expected) in [
+            (RemoveKind::File, true),
+            (RemoveKind::Folder, false),
+            (RemoveKind::Any, cfg!(not(windows))),
+            (RemoveKind::Other, cfg!(not(windows))),
+        ] {
+            let ev = Event {
+                kind: EventKind::Remove(kind),
+                paths: vec![path.clone()],
+                attrs: Default::default(),
+            };
+            let translated = translate_native_event(&ev, &pending, &roots).unwrap();
+            assert_eq!(translated.kind, WatchEventKind::Remove);
+            assert_eq!(translated.removed_file, expected, "{kind:?}");
+        }
+    }
+
+    /// A rename whose destination is a regular file marks the old path as a
+    /// removed file, so moving `scripts/build` into `target/` drops its node.
+    /// A folder destination, or one that is already gone, keeps the folder rule.
+    #[test]
+    fn translate_native_rename_marks_the_old_path_a_file_when_the_destination_is_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let old = dir.path().join("scripts").join("build");
+        let file_dest = dir.path().join("target").join("build");
+        let folder_dest = dir.path().join("target").join("build-dir");
+        std::fs::create_dir_all(file_dest.parent().unwrap()).unwrap();
+        std::fs::write(&file_dest, "#!/bin/sh\n").unwrap();
+        std::fs::create_dir_all(&folder_dest).unwrap();
+        let gone_dest = dir.path().join("target").join("gone");
+        let roots = Mutex::new(HashSet::from([dir.path().to_path_buf()]));
+        for (dest, expected) in [
+            (&file_dest, true),
+            (&folder_dest, false),
+            (&gone_dest, cfg!(not(windows))),
+        ] {
+            let both = Event {
+                kind: EventKind::Modify(ModifyKind::Name(RenameMode::Both)),
+                paths: vec![old.clone(), dest.clone()],
+                attrs: Default::default(),
+            };
+            let pending = Mutex::new(HashMap::new());
+            let translated = translate_native_event(&both, &pending, &roots).unwrap();
+            assert_eq!(translated.kind, WatchEventKind::Rename);
+            assert_eq!(translated.removed_file, expected, "{dest:?}");
+
+            let from = Event::new(EventKind::Modify(ModifyKind::Name(RenameMode::From)))
+                .add_path(old.clone())
+                .set_tracker(7);
+            let to = Event::new(EventKind::Modify(ModifyKind::Name(RenameMode::To)))
+                .add_path(dest.clone())
+                .set_tracker(7);
+            assert!(translate_native_event(&from, &pending, &roots).is_some());
+            let paired = translate_native_event(&to, &pending, &roots).unwrap();
+            assert_eq!(paired.kind, WatchEventKind::Rename);
+            assert_eq!(paired.path, old);
+            assert_eq!(paired.removed_file, expected, "paired {dest:?}");
+        }
+    }
+
+    /// A symlink destination is an entry, not a folder and not a hole: the
+    /// classification reads `symlink_metadata`, so a link to a directory or a
+    /// dangling link still marks the rename's old path as a file.
+    #[cfg(unix)]
+    #[test]
+    fn translate_native_rename_classifies_a_symlink_destination_as_an_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        let old = dir.path().join("scripts").join("build");
+        let target_dir = dir.path().join("target");
+        std::fs::create_dir_all(&target_dir).unwrap();
+        let link_to_dir = target_dir.join("link-dir");
+        std::os::unix::fs::symlink(&target_dir, &link_to_dir).unwrap();
+        let dangling = target_dir.join("dangling");
+        std::os::unix::fs::symlink(dir.path().join("missing"), &dangling).unwrap();
+        let roots = Mutex::new(HashSet::new());
+        for dest in [&link_to_dir, &dangling] {
+            let both = Event {
+                kind: EventKind::Modify(ModifyKind::Name(RenameMode::Both)),
+                paths: vec![old.clone(), dest.clone()],
+                attrs: Default::default(),
+            };
+            let pending = Mutex::new(HashMap::new());
+            let translated = translate_native_event(&both, &pending, &roots).unwrap();
+            assert!(
+                translated.removed_file,
+                "a symlink destination is an entry: {dest:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn translate_native_rename_cookies_are_scoped_to_watched_root() {
+        let root_a = PathBuf::from("/tmp/watch-root-a");
+        let root_b = PathBuf::from("/tmp/watch-root-b");
+        let roots = Mutex::new(HashSet::from([root_a.clone(), root_b.clone()]));
+        let pending = Mutex::new(HashMap::new());
+
+        let from_a = Event::new(EventKind::Modify(ModifyKind::Name(RenameMode::From)))
+            .add_path(root_a.join("src/a_old.rs"))
+            .set_tracker(42);
+        let to_b = Event::new(EventKind::Modify(ModifyKind::Name(RenameMode::To)))
+            .add_path(root_b.join("src/b_new.rs"))
+            .set_tracker(42);
+        let to_a = Event::new(EventKind::Modify(ModifyKind::Name(RenameMode::To)))
+            .add_path(root_a.join("src/a_new.rs"))
+            .set_tracker(42);
+
+        assert!(translate_native_event(&from_a, &pending, &roots).is_some());
+        // A To event in root_b with the same tracker ID must not steal root_a's From cookie.
+        let unpaired_b = translate_native_event(&to_b, &pending, &roots).unwrap();
+        assert_eq!(unpaired_b.kind, WatchEventKind::Create);
+        assert_eq!(unpaired_b.path, root_b.join("src/b_new.rs"));
+        assert!(unpaired_b.new_path.is_none());
+        assert_eq!(unpaired_b.root, root_b);
+
+        // root_a's To event still pairs cleanly with root_a's From event.
+        let paired_a = translate_native_event(&to_a, &pending, &roots).unwrap();
+        assert_eq!(paired_a.kind, WatchEventKind::Rename);
+        assert_eq!(paired_a.path, root_a.join("src/a_old.rs"));
+        assert_eq!(paired_a.new_path, Some(root_a.join("src/a_new.rs")));
+        assert_eq!(paired_a.root, root_a);
+    }
+
+    /// F3: one rename may cross an outer/nested root boundary. Each side is then
+    /// reported in its own containing root, so pairing must look across
+    /// overlapping roots in both directions (while the sibling-root guard above
+    /// still refuses unrelated ones).
+    #[test]
+    fn translate_native_rename_pairs_across_nested_watched_roots() {
+        let outer = PathBuf::from("/tmp/watch-outer");
+        let inner = outer.join("nested");
+        let roots = Mutex::new(HashSet::from([outer.clone(), inner.clone()]));
+
+        for (old, new) in [
+            (inner.join("src/moved.rs"), outer.join("src/moved.rs")),
+            (outer.join("src/moved.rs"), inner.join("src/moved.rs")),
+        ] {
+            let pending = Mutex::new(HashMap::new());
+            let from = Event::new(EventKind::Modify(ModifyKind::Name(RenameMode::From)))
+                .add_path(old.clone())
+                .set_tracker(11);
+            let to = Event::new(EventKind::Modify(ModifyKind::Name(RenameMode::To)))
+                .add_path(new.clone())
+                .set_tracker(11);
+            assert!(translate_native_event(&from, &pending, &roots).is_some());
+            let paired = translate_native_event(&to, &pending, &roots).unwrap();
+            assert_eq!(paired.kind, WatchEventKind::Rename, "{old:?} -> {new:?}");
+            assert_eq!(paired.path, old);
+            assert_eq!(paired.new_path, Some(new));
+        }
+    }
+
+    /// F4: a translated cross-root rename must reach the core with both roots
+    /// armed, not just the destination's.
+    #[test]
+    fn translated_cross_root_rename_arms_both_registered_roots() {
+        let dir = tempfile::tempdir().unwrap();
+        let outer = dunce::canonicalize(dir.path()).unwrap();
+        let inner = outer.join("nested");
+        std::fs::create_dir_all(&inner).unwrap();
+        let service = service_for(&dir, outer.clone());
+        service.register("NeuroStrata", &outer).unwrap();
+        service.register("NeuroStrata", &inner).unwrap();
+
+        let roots = Mutex::new(HashSet::from([outer.clone(), inner.clone()]));
+        let pending = Mutex::new(HashMap::new());
+        let old = inner.join("old.rs");
+        let new = outer.join("new.rs");
+        let from = Event::new(EventKind::Modify(ModifyKind::Name(RenameMode::From)))
+            .add_path(old.clone())
+            .set_tracker(5);
+        let to = Event::new(EventKind::Modify(ModifyKind::Name(RenameMode::To)))
+            .add_path(new.clone())
+            .set_tracker(5);
+        assert!(translate_native_event(&from, &pending, &roots).is_some());
+        let translated = translate_native_event(&to, &pending, &roots).unwrap();
+        assert_eq!(translated.kind, WatchEventKind::Rename);
+        assert_eq!(translated.root, outer);
+
+        let now = tokio::time::Instant::now();
+        service.ingest_event(translated, now).unwrap();
+        let due = service.due_keys(now + QUIET_PERIOD);
+        let armed: HashSet<PathBuf> = due.into_iter().map(|(_, path)| path).collect();
+        assert!(
+            armed.contains(&outer),
+            "destination root must be armed: {armed:?}"
+        );
+        assert!(
+            armed.contains(&inner),
+            "source root must be armed: {armed:?}"
+        );
+    }
+
+    /// The root an event is attributed to is the longest watched root that
+    /// contains it; the "/" fallback is only for no match, and a poisoned
+    /// lock still yields the real roots (C-N2).
+    #[test]
+    fn containing_watched_root_picks_longest_match_and_recovers_poisoned_lock() {
+        let outer = PathBuf::from("/tmp/watch-outer");
+        let inner = outer.join("nested");
+        let path = inner.join("src/lib.rs");
+        let roots = Mutex::new(HashSet::from([outer.clone(), inner.clone()]));
+        assert_eq!(containing_watched_root(&path, &roots), inner);
+
+        // A panicking holder poisons the lock; the set is still readable.
+        let shared = std::sync::Arc::new(Mutex::new(HashSet::from([outer.clone()])));
+        let clone = std::sync::Arc::clone(&shared);
+        let _ = std::thread::spawn(move || {
+            let _guard = clone.lock().unwrap();
+            panic!("poison the watched-roots lock");
+        })
+        .join();
+        assert!(shared.is_poisoned());
+        assert_eq!(
+            containing_watched_root(&outer.join("src/lib.rs"), &shared),
+            outer
+        );
+
+        // No roots at all: the documented fallback.
+        let empty = Mutex::new(HashSet::new());
+        assert_eq!(containing_watched_root(&path, &empty), PathBuf::from("/"));
+    }
+    /// P2-2a: a raced modify-then-delete of a skipped-name file (scripts/build)
+    /// surfaces as Modify but the path is already gone. Only NotFound is
+    /// translated to Remove; host default marks removed_file.
+    #[test]
+    fn translate_native_modify_not_found_becomes_remove_for_skipped_name_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let gone = dir.path().join("scripts").join("build");
+        // Path does not exist.
+        let roots = Mutex::new(HashSet::from([dir.path().to_path_buf()]));
+        let pending = Mutex::new(HashMap::new());
+        let ev = Event {
+            kind: EventKind::Modify(ModifyKind::Data(notify::event::DataChange::Content)),
+            paths: vec![gone.clone()],
+            attrs: Default::default(),
+        };
+        let translated = translate_native_event(&ev, &pending, &roots).unwrap();
+        assert_eq!(translated.kind, WatchEventKind::Remove);
+        assert_eq!(translated.removed_file, cfg!(not(windows)));
+    }
+
+    /// P2-2a negative: a Modify for an existing path stays Modify (no stat-based
+    /// deletion guess when the path is present).
+    #[test]
+    fn translate_native_modify_existing_path_stays_modify() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("scripts").join("build");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, "#!/bin/sh\n").unwrap();
+        let roots = Mutex::new(HashSet::from([dir.path().to_path_buf()]));
+        let pending = Mutex::new(HashMap::new());
+        let ev = Event {
+            kind: EventKind::Modify(ModifyKind::Data(notify::event::DataChange::Content)),
+            paths: vec![path],
+            attrs: Default::default(),
+        };
+        let translated = translate_native_event(&ev, &pending, &roots).unwrap();
+        assert_eq!(translated.kind, WatchEventKind::Modify);
+        assert!(!translated.removed_file);
+    }
+
+    /// P3-2a: a stat error that is not `NotFound` (here ENOTDIR through a
+    /// regular file) is unknown, not proof of a file, so the answer is false.
+    #[cfg(unix)]
+    #[test]
+    fn rename_source_was_file_non_not_found_error_is_false() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("file");
+        std::fs::write(&file, "x").unwrap();
+        let through_file = file.join("child");
+        assert!(!rename_source_was_file(&through_file));
+    }
+
+    /// P3-2b/c: a non-`NotFound` stat error is unknown, so an unlabelled
+    /// rename side must not be read as gone (which would turn a live path
+    /// into a removal).
+    #[cfg(unix)]
+    #[test]
+    fn unlabelled_rename_side_non_not_found_error_is_not_gone() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("file");
+        std::fs::write(&file, "x").unwrap();
+        let through_file = file.join("child");
+        assert!(!unlabelled_rename_side_is_gone(&through_file));
+    }
+
+    /// P3-2c at the translation boundary: a `Modify` whose stat fails for a
+    /// reason other than `NotFound` stays a `Modify` upsert, not a removal.
+    #[cfg(unix)]
+    #[test]
+    fn translate_native_modify_non_not_found_error_stays_modify() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("file");
+        std::fs::write(&file, "x").unwrap();
+        let through_file = file.join("child");
+        let roots = Mutex::new(HashSet::from([dir.path().to_path_buf()]));
+        let pending = Mutex::new(HashMap::new());
+        let ev = Event {
+            kind: EventKind::Modify(ModifyKind::Data(notify::event::DataChange::Content)),
+            paths: vec![through_file],
+            attrs: Default::default(),
+        };
+        let translated = translate_native_event(&ev, &pending, &roots).unwrap();
+        assert_eq!(translated.kind, WatchEventKind::Modify);
+        assert!(!translated.removed_file);
+    }
+
+    /// A rename's old side seen alone (moved out of the root, or the pair was
+    /// lost, or FSEvents' `Name(Any)` for a gone path) is a removal, and it
+    /// counts as a file on non-Windows hosts; Windows keeps the folder rule.
+    #[test]
+    fn translate_native_unpaired_rename_source_follows_the_host_rule() {
+        let dir = tempfile::tempdir().unwrap();
+        let old = dir.path().join("scripts").join("build");
+        let roots = Mutex::new(HashSet::new());
+        let gone_expected = cfg!(not(windows));
+        for kind in [RenameMode::From, RenameMode::Any] {
+            let event = Event::new(EventKind::Modify(ModifyKind::Name(kind))).add_path(old.clone());
+            let pending = Mutex::new(HashMap::new());
+            let translated = translate_native_event(&event, &pending, &roots).unwrap();
+            assert_eq!(translated.kind, WatchEventKind::Remove, "{kind:?}");
+            assert_eq!(translated.removed_file, gone_expected, "{kind:?}");
+        }
+        // `Name(Any)` for a path that still exists is the new side.
+        std::fs::create_dir_all(old.parent().unwrap()).unwrap();
+        std::fs::write(&old, "x").unwrap();
+        let event =
+            Event::new(EventKind::Modify(ModifyKind::Name(RenameMode::Any))).add_path(old.clone());
+        let pending = Mutex::new(HashMap::new());
+        let translated = translate_native_event(&event, &pending, &roots).unwrap();
+        assert_eq!(translated.kind, WatchEventKind::Modify);
+        assert!(!translated.removed_file);
     }
 
     #[test]
@@ -1534,11 +2309,22 @@ mod tests {
             path: PathBuf::from("/tmp/fresh-root/src/lib.rs"),
             kind: WatchEventKind::Rename,
             new_path: Some(PathBuf::from("/tmp/fresh-root/src/lib_v2.rs")),
+            removed_file: false,
         };
-        let effects = normalize_event(event);
+        let effects = normalize_event(event.clone());
         assert_eq!(effects.len(), 2);
         assert!(!effects[0].upsert);
+        assert!(!effects[0].removed_file);
         assert_eq!(effects[0].path, PathBuf::from("/tmp/fresh-root/src/lib.rs"));
+        let file_rename = normalize_event(WatchEvent {
+            removed_file: true,
+            ..event
+        });
+        assert!(
+            file_rename[0].removed_file,
+            "old side carries the file kind"
+        );
+        assert!(!file_rename[1].removed_file, "an upsert never does");
         assert!(effects[1].upsert);
         assert_eq!(
             effects[1].path,
@@ -1625,6 +2411,12 @@ mod tests {
         Arc::new(JsonFileRegistrationStore::new(
             dir.path().join("watch_registrations.json"),
         ))
+    }
+
+    /// A path spelled for a hand-written JSON string: Windows backslashes
+    /// are escapes in JSON.
+    fn json_escape_path(path: &Path) -> String {
+        path.display().to_string().replace('\\', "\\\\")
     }
 
     fn service_for(dir: &tempfile::TempDir, startup_root: PathBuf) -> IngestWatchService {
@@ -1719,8 +2511,11 @@ mod tests {
     #[test]
     fn register_refuses_paths_outside_startup_root() {
         let dir = tempfile::tempdir().unwrap();
-        let service = service_for(&dir, dir.path().to_path_buf());
-        let inside = dir.path().join("src");
+        // The OS may hand out a short (8.3) temp path; the service stores the
+        // canonical spelling, so compare against that.
+        let base = dunce::canonicalize(dir.path()).unwrap();
+        let service = service_for(&dir, base.clone());
+        let inside = base.join("src");
         let registration = service.register("NeuroStrata", &inside).unwrap();
         assert_eq!(registration.canonical_path, inside);
         assert!(service
@@ -1731,8 +2526,11 @@ mod tests {
     #[test]
     fn status_reports_clean_root_after_register() {
         let dir = tempfile::tempdir().unwrap();
-        let service = service_for(&dir, dir.path().to_path_buf());
-        let root = dir.path().join("src");
+        // The OS may hand out a short (8.3) temp path; the service stores the
+        // canonical spelling, so compare against that.
+        let base = dunce::canonicalize(dir.path()).unwrap();
+        let service = service_for(&dir, base.clone());
+        let root = base.join("src");
         service.register("NeuroStrata", &root).unwrap();
         let report = service.status(None);
         assert_eq!(report.roots.len(), 1);
@@ -1759,14 +2557,17 @@ mod tests {
     #[tokio::test]
     async fn start_activates_only_j6_authorized_persisted_registrations() {
         let dir = tempfile::tempdir().unwrap();
+        // The OS may hand out a short (8.3) temp path; the service stores the
+        // canonical spelling, so compare against that.
+        let base = dunce::canonicalize(dir.path()).unwrap();
         let path = dir.path().join("watch_registrations.json");
-        let in_root = dir.path().join("src");
+        let in_root = base.join("src");
         let doc = format!(
             r#"{{"schema_version":1,"registrations":[{{"namespace":"NeuroStrata","canonical_path":"{}","created_at_unix":1763596800,"updated_at_unix":1763596800}},{{"namespace":"NeuroStrata","canonical_path":"/tmp","created_at_unix":1763596800,"updated_at_unix":1763596800}}]}}"#,
-            in_root.display()
+            json_escape_path(&in_root)
         );
         std::fs::write(&path, doc).unwrap();
-        let service = service_for(&dir, dir.path().to_path_buf());
+        let service = service_for(&dir, base.clone());
         service.start().await.unwrap();
         let report = service.status(None);
         assert_eq!(report.roots.len(), 1);
@@ -1790,8 +2591,8 @@ mod tests {
         let path = dir.path().join("watch_registrations.json");
         let in_root = dir.path().join("src");
         std::fs::create_dir_all(&in_root).unwrap();
-        let resolved = in_root.canonicalize().unwrap();
-        let raw = format!("{}/src/../src", dir.path().display());
+        let resolved = dunce::canonicalize(&in_root).unwrap();
+        let raw = format!("{}/src/../src", json_escape_path(dir.path()));
         let doc = format!(
             r#"{{"schema_version":1,"registrations":[{{"namespace":"NeuroStrata","canonical_path":"{}","created_at_unix":1763596800,"updated_at_unix":1763596800}}]}}"#,
             raw
@@ -1809,61 +2610,96 @@ mod tests {
     #[tokio::test]
     async fn notify_event_source_real_watcher_reports_events() {
         let dir = tempfile::tempdir().unwrap();
+
+        // Every operation gets a distinct path, and all but the Create target
+        // exist BEFORE the watcher starts. The source coalesces by path while an
+        // event is queued, so a fresh Create for the same path could swallow
+        // the Modify/Remove/Rename that follows it. Pre-creating those paths
+        // leaves their queue keys free for the operation under test. Events for
+        // other paths are discarded by correlation — no quiet-interval "settle"
+        // is treated as proof that a late delivery cannot arrive (review #389).
+        let modified = dir.path().join("modified.txt");
+        let removed = dir.path().join("removed.txt");
+        let old = dir.path().join("old.txt");
+        let new = dir.path().join("new.txt");
+        std::fs::write(&modified, b"first").unwrap();
+        std::fs::write(&removed, b"gone soon").unwrap();
+        std::fs::write(&old, b"old").unwrap();
+
         let source = NotifyEventSource::new().expect("notify watcher available");
         source.watch_root(dir.path()).expect("watch temp dir");
 
-        // Helper to wait for specific event kind
-        async fn recv(source: &NotifyEventSource, want: WatchEventKind) -> WatchEvent {
+        // Wait for an event whose kind AND path match this operation. A late
+        // delivery from an earlier operation has a different path and is
+        // discarded instead of being mistaken for the current step's result.
+        async fn recv_for(
+            source: &NotifyEventSource,
+            kinds: &[WatchEventKind],
+            path: &std::path::Path,
+        ) -> WatchEvent {
+            let mut discarded: Vec<(WatchEventKind, std::path::PathBuf)> = Vec::new();
             loop {
-                let ev = tokio::time::timeout(std::time::Duration::from_secs(2), source.recv())
-                    .await
-                    .unwrap_or_else(|_| panic!("event timeout waiting for {want:?}"))
-                    .expect("event");
-                if ev.kind == want {
+                let ev =
+                    match tokio::time::timeout(std::time::Duration::from_secs(2), source.recv())
+                        .await
+                    {
+                        Ok(Some(ev)) => ev,
+                        Ok(None) => {
+                            panic!("event channel closed waiting for {kinds:?} on {path:?}")
+                        }
+                        Err(_) => panic!(
+                        "event timeout waiting for {kinds:?} on {path:?}; discarded: {discarded:?}"
+                    ),
+                    };
+                if kinds.contains(&ev.kind) && ev.path == path {
                     return ev;
                 }
-                // Drain intermediate events (e.g., Modify/Access from same write)
+                discarded.push((ev.kind, ev.path));
             }
         }
 
-        // Create a file
-        let file = dir.path().join("test.txt");
-        std::fs::write(&file, b"hello").unwrap();
-
-        // Poll for create event
-        let ev = recv(&source, WatchEventKind::Create).await;
+        // Create.
+        let created = dir.path().join("created.txt");
+        std::fs::write(&created, b"hello").unwrap();
+        let ev = recv_for(&source, &[WatchEventKind::Create], &created).await;
         assert_eq!(ev.kind, WatchEventKind::Create);
-        assert_eq!(ev.path, file);
+        assert_eq!(ev.path, created);
 
-        // Modify the file - exact kind may vary by platform/backend; accept any
-        std::fs::write(&file, b"world").unwrap();
-        let ev = recv(&source, WatchEventKind::Modify).await;
-        assert_eq!(ev.path, file);
-        // Accept Modify, Create (truncate+write may look like recreate), or Remove+Create
-        assert!(matches!(
-            ev.kind,
-            WatchEventKind::Modify | WatchEventKind::Create | WatchEventKind::Remove
-        ));
+        // Modify — exact kind may vary by platform/backend; accept any that
+        // indicates a change to this path.
+        std::fs::write(&modified, b"second").unwrap();
+        let ev = recv_for(
+            &source,
+            &[
+                WatchEventKind::Modify,
+                WatchEventKind::Create,
+                WatchEventKind::Remove,
+            ],
+            &modified,
+        )
+        .await;
+        assert_eq!(ev.path, modified);
 
-        // Delete the file
-        std::fs::remove_file(&file).unwrap();
-        let ev = recv(&source, WatchEventKind::Remove).await;
-        // Accept any kind that indicates the path is gone; on some platforms a
-        // modify+remove pair may arrive shifted, so we just verify the path matches.
-        assert_eq!(ev.path, file);
+        // Remove.
+        std::fs::remove_file(&removed).unwrap();
+        let ev = recv_for(&source, &[WatchEventKind::Remove], &removed).await;
+        assert_eq!(ev.path, removed);
 
-        // Rename test: create old, rename to new
-        let old = dir.path().join("old.txt");
-        let new = dir.path().join("new.txt");
-        std::fs::write(&old, b"old").unwrap();
-        // Wait for create
-        let _ = recv(&source, WatchEventKind::Create).await;
-        // Rename
+        // Rename old -> new.
         std::fs::rename(&old, &new).unwrap();
-        let ev = recv(&source, WatchEventKind::Rename).await;
-        assert_eq!(ev.kind, WatchEventKind::Rename);
-        assert_eq!(ev.path, old);
-        assert_eq!(ev.new_path, Some(new.clone()));
+        if cfg!(windows) {
+            // The Windows backend reports a rename as From/To events with no
+            // tracker cookie, so it arrives as Remove(old) then Create(new).
+            let ev = recv_for(&source, &[WatchEventKind::Remove], &old).await;
+            assert_eq!(ev.path, old);
+            let ev = recv_for(&source, &[WatchEventKind::Create], &new).await;
+            assert_eq!(ev.path, new);
+        } else {
+            let ev = recv_for(&source, &[WatchEventKind::Rename], &old).await;
+            assert_eq!(ev.kind, WatchEventKind::Rename);
+            assert_eq!(ev.path, old);
+            assert_eq!(ev.new_path, Some(new.clone()));
+        }
 
         // Verify new file exists with content
         let content = std::fs::read_to_string(&new).unwrap();
@@ -1971,7 +2807,7 @@ mod tests {
     ) -> (IngestWatchService, PathBuf) {
         let root = dir.path().join("root");
         std::fs::create_dir_all(&root).unwrap();
-        let canonical = root.canonicalize().unwrap();
+        let canonical = dunce::canonicalize(&root).unwrap();
         let store: Arc<dyn WatchRegistrationStore> = Arc::new(JsonFileRegistrationStore::new(
             dir.path().join("watch_registrations.json"),
         ));
@@ -1995,6 +2831,7 @@ mod tests {
             path,
             kind,
             new_path: None,
+            removed_file: false,
         }
     }
 
@@ -2057,6 +2894,55 @@ mod tests {
         );
     }
 
+    /// A deleted file named like a skipped folder wakes the watcher when the
+    /// backend says it was a file; a folder or unknown removal does not.
+    #[tokio::test]
+    async fn removed_file_named_like_a_skipped_folder_is_pending() {
+        let dir = tempfile::tempdir().unwrap();
+        let (service, canonical) = service_with(&dir, Arc::new(RecordingTrigger::default()));
+        service.register("NeuroStrata", &canonical).unwrap();
+        let gone = canonical.join("scripts").join("build");
+        let t0 = tokio::time::Instant::now();
+        let mut folder_or_unknown = source_event(&canonical, gone.clone(), WatchEventKind::Remove);
+        service.ingest_event(folder_or_unknown.clone(), t0).unwrap();
+        assert_eq!(service.status(None).roots[0].pending_paths_count, 0);
+        folder_or_unknown.removed_file = true;
+        service.ingest_event(folder_or_unknown, t0).unwrap();
+        assert_eq!(service.status(None).roots[0].pending_paths_count, 1);
+    }
+
+    /// P2-2a/P2-3 discriminating: a Modify event for a deleted scripts/build
+    /// (modify-then-delete race) is translated to Remove+removed_file and
+    /// becomes remove-pending through the real service ingest_event path.
+    #[tokio::test]
+    async fn modify_not_found_for_skipped_name_file_becomes_remove_pending() {
+        let dir = tempfile::tempdir().unwrap();
+        let (service, canonical) = service_with(&dir, Arc::new(RecordingTrigger::default()));
+        service.register("NeuroStrata", &canonical).unwrap();
+        let gone = canonical.join("scripts").join("build");
+        let t0 = tokio::time::Instant::now();
+        let roots = Mutex::new(HashSet::from([canonical.clone()]));
+        let pending = Mutex::new(HashMap::new());
+        let ev = Event {
+            kind: EventKind::Modify(ModifyKind::Data(notify::event::DataChange::Content)),
+            paths: vec![gone.clone()],
+            attrs: Default::default(),
+        };
+        let translated = translate_native_event(&ev, &pending, &roots).unwrap();
+        assert_eq!(translated.kind, WatchEventKind::Remove);
+        assert_eq!(translated.removed_file, cfg!(not(windows)));
+        service.ingest_event(translated, t0).unwrap();
+        // Windows reports removed_file=false here, so the gone
+        // scripts/build is rejected by ordinary eligibility and nothing
+        // goes pending; elsewhere removed_file=true bypasses the
+        // skipped-name check and the path goes remove-pending.
+        let expected_pending = if cfg!(windows) { 0 } else { 1 };
+        assert_eq!(
+            service.status(None).roots[0].pending_paths_count,
+            expected_pending
+        );
+    }
+
     #[tokio::test]
     async fn loop_c_ineligible_paths_never_enter_pending() {
         let dir = tempfile::tempdir().unwrap();
@@ -2095,6 +2981,7 @@ mod tests {
                     path: eligible.clone(),
                     kind: WatchEventKind::Rename,
                     new_path: Some(ineligible.clone()),
+                    removed_file: false,
                 },
                 tokio::time::Instant::now(),
             )
@@ -2120,6 +3007,7 @@ mod tests {
                     path: old.clone(),
                     kind: WatchEventKind::Rename,
                     new_path: Some(new.clone()),
+                    removed_file: false,
                 },
                 tokio::time::Instant::now(),
             )
@@ -2220,7 +3108,7 @@ mod tests {
         let first = canonical.clone();
         let second = canonical.join("other");
         std::fs::create_dir_all(&second).unwrap();
-        let second = second.canonicalize().unwrap();
+        let second = dunce::canonicalize(&second).unwrap();
         service.register("NsA", &first).unwrap();
         service.register("NsB", &second).unwrap();
         service.reconcile().await.unwrap();
@@ -2309,13 +3197,16 @@ mod tests {
     #[tokio::test]
     async fn start_continues_when_a_persisted_root_cannot_be_activated() {
         let dir = tempfile::tempdir().unwrap();
+        // The OS may hand out a short (8.3) temp path; the service stores the
+        // canonical spelling, so compare against that.
+        let base = dunce::canonicalize(dir.path()).unwrap();
         let registry = dir.path().join("watch_registrations.json");
-        let good = dir.path().join("good");
-        let stale = dir.path().join("stale");
+        let good = base.join("good");
+        let stale = base.join("stale");
         let doc = format!(
             r#"{{"schema_version":1,"registrations":[{{"namespace":"NeuroStrata","canonical_path":"{}","created_at_unix":1763596800,"updated_at_unix":1763596800}},{{"namespace":"NeuroStrata","canonical_path":"{}","created_at_unix":1763596800,"updated_at_unix":1763596800}}]}}"#,
-            good.display(),
-            stale.display()
+            json_escape_path(&good),
+            json_escape_path(&stale)
         );
         std::fs::write(&registry, doc).unwrap();
         let store: Arc<dyn WatchRegistrationStore> =
@@ -2327,7 +3218,7 @@ mod tests {
             }),
             store,
             Arc::new(NoopTrigger),
-            dir.path().to_path_buf(),
+            base.clone(),
             Vec::new(),
         );
         service
@@ -2426,18 +3317,204 @@ mod tests {
     async fn native_event_queue_is_bounded_and_coalesces_duplicate_paths() {
         let (tx, rx) = tokio::sync::mpsc::channel(4);
         let queued = Mutex::new(HashSet::new());
+        let dropped = Mutex::new(HashSet::new());
+        let watched = Mutex::new(HashSet::new());
         let ev = |path: &str| WatchEvent {
             root: PathBuf::from("/tmp/fresh-root"),
             path: PathBuf::from(path),
             kind: WatchEventKind::Modify,
             new_path: None,
+            removed_file: false,
         };
-        enqueue_coalesced(&tx, &queued, ev("/tmp/fresh-root/src/a.rs"));
-        enqueue_coalesced(&tx, &queued, ev("/tmp/fresh-root/src/a.rs"));
+        enqueue_coalesced(
+            &tx,
+            &queued,
+            &dropped,
+            &watched,
+            ev("/tmp/fresh-root/src/a.rs"),
+        );
+        enqueue_coalesced(
+            &tx,
+            &queued,
+            &dropped,
+            &watched,
+            ev("/tmp/fresh-root/src/a.rs"),
+        );
         assert_eq!(rx.len(), 1, "duplicate path coalesced");
         for i in 0..32 {
-            enqueue_coalesced(&tx, &queued, ev(&format!("/tmp/fresh-root/src/{i}.rs")));
+            enqueue_coalesced(
+                &tx,
+                &queued,
+                &dropped,
+                &watched,
+                ev(&format!("/tmp/fresh-root/src/{i}.rs")),
+            );
         }
         assert!(rx.len() <= 4, "native event queue is bounded");
+        assert!(
+            !dropped.lock().unwrap().is_empty(),
+            "overflow drops must mark their root"
+        );
+    }
+
+    /// Regression for #396: the J6 caller-path check is applied at
+    /// registration/registry load, but must also be re-applied when a pending
+    /// root fires, so a root swapped for an out-of-bound path is never ingested.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn fire_reresolves_j6_caller_path_before_ingesting() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let root = dir.path().join("src");
+        std::fs::create_dir_all(&root).unwrap();
+        let canonical = dunce::canonicalize(&root).unwrap();
+        let store: Arc<dyn WatchRegistrationStore> = Arc::new(JsonFileRegistrationStore::new(
+            dir.path().join("watch_registrations.json"),
+        ));
+        let trigger = Arc::new(RecordingTrigger::default());
+        let service = IngestWatchService::new(
+            Box::new(TestEventSource::channel()),
+            store,
+            trigger.clone(),
+            dunce::canonicalize(dir.path()).unwrap(),
+            Vec::new(),
+        );
+        service.register("NeuroStrata", &canonical).unwrap();
+        let key = root_key(&canonical);
+        let t0 = tokio::time::Instant::now();
+        service
+            .ingest_event(
+                source_event(&canonical, canonical.join("a.rs"), WatchEventKind::Create),
+                t0,
+            )
+            .unwrap();
+        assert!(service.status(None).roots[0].dirty);
+
+        // Swap the registered root for an out-of-bound symlink while pending.
+        std::fs::remove_dir_all(&canonical).unwrap();
+        std::os::unix::fs::symlink(outside.path(), &canonical).unwrap();
+
+        service.fire(&key).await.unwrap();
+        assert_eq!(
+            trigger.call_count(),
+            0,
+            "out-of-bound root must not reach the trigger"
+        );
+        let status = service.status(None).roots[0].clone();
+        assert!(
+            status.dirty,
+            "refused fire must leave the root dirty for retry"
+        );
+        assert!(
+            service
+                .retry_at
+                .lock()
+                .unwrap()
+                .get(&key)
+                .cloned()
+                .is_some(),
+            "refused fire must arm a backoff retry"
+        );
+    }
+
+    // Trigger that fails after a delay longer than the first backoff step, so a
+    // retry armed from the pre-trigger start instant is already elapsed once the
+    // failure is known.
+    struct SlowFailTrigger;
+
+    #[async_trait]
+    impl IngestTrigger for SlowFailTrigger {
+        async fn trigger(
+            &self,
+            _namespace: &str,
+            _canonical_path: &str,
+        ) -> anyhow::Result<TriggerOutcome> {
+            tokio::time::sleep(Duration::from_millis(2000)).await;
+            Err(anyhow::anyhow!("injected failure"))
+        }
+    }
+
+    /// Regression for #397: a failed fire must arm the retry from completion
+    /// time, not from the pre-trigger start time.
+    #[tokio::test]
+    async fn fire_failed_retry_schedules_from_completion_not_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let (service, canonical) = service_with(&dir, Arc::new(SlowFailTrigger));
+        service.register("NeuroStrata", &canonical).unwrap();
+        let key = root_key(&canonical);
+        service
+            .ingest_event(
+                source_event(&canonical, canonical.join("a.rs"), WatchEventKind::Create),
+                tokio::time::Instant::now(),
+            )
+            .unwrap();
+
+        service.fire(&key).await.unwrap();
+        let retry_at = service.retry_at.lock().unwrap().get(&key).cloned();
+        assert!(retry_at.is_some(), "failed fire must arm a retry");
+        let retry_at = retry_at.expect("failed fire must arm a retry");
+        assert!(
+            retry_at > tokio::time::Instant::now(),
+            "retry must be scheduled from completion time, got {retry_at:?}"
+        );
+    }
+
+    struct RecoveringWatchSource {
+        inner: TestEventSource,
+        remaining_refusals: std::sync::atomic::AtomicUsize,
+    }
+
+    #[async_trait]
+    impl WatchEventSource for RecoveringWatchSource {
+        async fn recv(&self) -> Option<WatchEvent> {
+            self.inner.recv().await
+        }
+        fn watch_root(&self, root: &Path) -> Result<(), String> {
+            if self
+                .remaining_refusals
+                .fetch_sub(1, std::sync::atomic::Ordering::SeqCst)
+                > 0
+            {
+                return Err("stale root unavailable".to_string());
+            }
+            self.inner.watch_root(root)
+        }
+        fn unwatch_root(&self, root: &Path) -> Result<(), String> {
+            self.inner.unwatch_root(root)
+        }
+    }
+
+    /// Regression for #398: ensure_runtime must retry activation of a
+    /// stored-but-inactive root instead of returning it as-is.
+    #[tokio::test]
+    async fn ensure_runtime_retries_inactive_stored_root_activation() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dunce::canonicalize(dir.path()).unwrap();
+        let root = base.join("src");
+        std::fs::create_dir_all(&root).unwrap();
+        let registry = dir.path().join("watch_registrations.json");
+        let doc = format!(
+            r#"{{"schema_version":1,"registrations":[{{"namespace":"NeuroStrata","canonical_path":"{}","created_at_unix":1763596800,"updated_at_unix":1763596800}}]}}"#,
+            json_escape_path(&root)
+        );
+        std::fs::write(&registry, doc).unwrap();
+        let store: Arc<dyn WatchRegistrationStore> =
+            Arc::new(JsonFileRegistrationStore::new(registry));
+        let source = RecoveringWatchSource {
+            inner: TestEventSource::channel(),
+            remaining_refusals: std::sync::atomic::AtomicUsize::new(1),
+        };
+        let service = IngestWatchService::new(
+            Box::new(source),
+            store,
+            Arc::new(NoopTrigger),
+            base.clone(),
+            Vec::new(),
+        );
+        service.start().await.unwrap();
+        assert!(!service.status(None).roots[0].watch_active);
+
+        service.ensure_runtime("NeuroStrata", &root).unwrap();
+        assert!(service.status(None).roots[0].watch_active);
     }
 }

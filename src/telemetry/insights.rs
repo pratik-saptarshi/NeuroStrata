@@ -103,8 +103,6 @@ pub struct InsightsResponse {
     pub removed: Option<bool>,
 }
 
-static INSIGHT_REGISTRY_MUTEX: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-
 fn normalize_insight_slug(raw: &str) -> Result<String, String> {
     let trimmed = raw.trim().to_ascii_lowercase();
     if trimmed.is_empty() {
@@ -183,7 +181,9 @@ pub async fn save_custom_insight(
     namespace: &str,
     mut def: InsightDefinition,
 ) -> Result<InsightDefinition, String> {
-    let _guard = INSIGHT_REGISTRY_MUTEX.lock().await;
+    // The registry row's one lock: a cached-root or domain write between
+    // this read and the upsert below would otherwise be reverted.
+    let _guard = crate::registry::REGISTRY_ROW_LOCK.lock().await;
     def.name = normalize_insight_slug(&def.name)?;
     if def.title.trim().is_empty() {
         def.title = def.name.clone();
@@ -286,7 +286,9 @@ pub async fn remove_custom_insight(
     namespace: &str,
     raw_name: &str,
 ) -> Result<bool, String> {
-    let _guard = INSIGHT_REGISTRY_MUTEX.lock().await;
+    // The registry row's one lock: a cached-root or domain write between
+    // this read and the upsert below would otherwise be reverted.
+    let _guard = crate::registry::REGISTRY_ROW_LOCK.lock().await;
     let slug = normalize_insight_slug(raw_name)?;
     if is_builtin_insight_slug(&slug) {
         return Err(format!("built-in insight '{slug}' cannot be removed"));
@@ -1175,10 +1177,11 @@ pub async fn execute_insights(
     request: &InsightsRequest,
     trusted_principal: Option<&str>,
 ) -> Result<InsightsResponse, String> {
+    crate::server::check_namespace_arg(&request.namespace)?;
     let namespace = crate::server::resolve_namespace(store, &request.namespace).await;
     let action = request.action.trim().to_ascii_lowercase();
     let principal = resolve_principal(
-        trusted_principal.unwrap_or("admin"),
+        trusted_principal.unwrap_or(&crate::server::current_authenticated_principal()),
         request.principal.as_deref(),
     );
 
@@ -1694,5 +1697,123 @@ mod tests {
             .points
             .iter()
             .any(|p| p.generation == Some(7)));
+    }
+
+    /// Custom-insight writers read, change and upsert the registry row, so
+    /// they wait for the row lock every other registry-row writer takes; a
+    /// cached-root write in between would otherwise be reverted.
+    #[tokio::test]
+    async fn custom_insight_writers_wait_for_the_registry_row_lock() {
+        let store: Arc<dyn VectorStore> = Arc::new(crate::guard::testkit::MockStore::new());
+        let ns = "example-project";
+        let def = InsightDefinition {
+            name: "lock-probe".to_string(),
+            title: "Lock probe".to_string(),
+            query_kind: InsightQueryKind::Lexical,
+            query: "fn".to_string(),
+            path_prefix: None,
+            created_at: 100,
+        };
+        let held = crate::registry::REGISTRY_ROW_LOCK.lock().await;
+        let save = tokio::time::timeout(
+            std::time::Duration::from_millis(200),
+            save_custom_insight(&store, ns, def.clone()),
+        )
+        .await;
+        assert!(
+            save.is_err(),
+            "save_custom_insight ran while the row lock was held"
+        );
+        let remove = tokio::time::timeout(
+            std::time::Duration::from_millis(200),
+            remove_custom_insight(&store, ns, "lock-probe"),
+        )
+        .await;
+        assert!(
+            remove.is_err(),
+            "remove_custom_insight ran while the row lock was held"
+        );
+        drop(held);
+        save_custom_insight(&store, ns, def)
+            .await
+            .expect("saves once the lock is free");
+        assert_eq!(
+            remove_custom_insight(&store, ns, "lock-probe").await,
+            Ok(true)
+        );
+    }
+
+    /// §2.7: a non-admin authenticated caller cannot become admin by putting
+    /// `principal: "admin"` in the request; admin-owned rows stay invisible.
+    #[tokio::test]
+    async fn insights_non_admin_cannot_impersonate_admin_via_request_principal() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store: Arc<dyn VectorStore> =
+            Arc::new(LadybugStore::new(dir.path().join("db"), 384).expect("store init"));
+        let ns = "InsightsPrincipalNs";
+        store.init(ns).await.unwrap();
+        store
+            .upsert(
+                ns,
+                "sym-admin-owned",
+                vec![0.1; 384],
+                MemoryPayload {
+                    content: "pub fn admin_only() {}".to_string(),
+                    location: "src/priv.rs".to_string(),
+                    location_lines: "1-9".to_string(),
+                    memory_type: "code_ast".to_string(),
+                    metadata: json!({
+                        "domain": "code_ast",
+                        "symbol": "admin_only",
+                        "symbol_kind": "functions",
+                        "visible_to": ["admin"],
+                    }),
+                    user_id: "admin".to_string(),
+                    agent_name: None,
+                },
+            )
+            .await
+            .unwrap();
+
+        let req = InsightsRequest {
+            namespace: ns.to_string(),
+            action: "snapshot".to_string(),
+            name: None,
+            title: None,
+            query_kind: None,
+            query: None,
+            path_prefix: None,
+            project_root: None,
+            from_ts: None,
+            to_ts: None,
+            backfill_points: None,
+            principal: Some("admin".to_string()),
+        };
+
+        let impersonated = execute_insights(&store, &req, Some("bob"))
+            .await
+            .expect("snapshot");
+        let cov = impersonated
+            .series
+            .iter()
+            .find(|s| s.name == "governance_coverage_pct")
+            .unwrap();
+        assert!(
+            (cov.current_value - 100.0).abs() < 1e-6,
+            "bob sees no rows, so nothing is ungoverned: {}",
+            cov.current_value
+        );
+        assert!(cov.top_offenders.is_empty());
+
+        let as_admin = execute_insights(&store, &req, Some("admin"))
+            .await
+            .expect("snapshot");
+        let cov = as_admin
+            .series
+            .iter()
+            .find(|s| s.name == "governance_coverage_pct")
+            .unwrap();
+        assert!((cov.current_value - 0.0).abs() < 1e-6);
+        assert!(cov.top_offenders.iter().any(|o| o.contains("src/priv.rs")));
     }
 }

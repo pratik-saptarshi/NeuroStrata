@@ -49,6 +49,59 @@ pub fn check(predicate: &str, user: &str, resource: &str) -> bool {
     predicate == user || predicate == resource || user == "admin"
 }
 
+/// Returns the process/request-authenticated principal for this runtime.
+/// Precedence:
+/// 1. NEUROSTRATA_PRINCIPAL env var, trimmed, non-empty => exact value.
+/// 2. If NEUROSTRATA_STRICT_REBAC is set (non-empty and not "0"/"false"), return
+///    "anonymous" (strict mode is fail-closed and overrides any config default).
+/// 3. Config.default_principal (from ~/.config/neurostrata/config.json), trimmed,
+///    non-empty => exact value (fail-soft on missing/invalid file).
+/// 4. "anonymous" when nothing is configured (no implicit admin bypass).
+///
+/// Note: `src/rebac.rs` is compiled standalone into `tests/shacl_validation_test.rs` via `#[path = "../src/rebac.rs"]`,
+/// so `src/rebac.rs` MUST NOT depend on `crate::config` (which is not included in `tests/shacl_validation_test.rs`).
+pub fn current_authenticated_principal() -> String {
+    if let Ok(v) = std::env::var("NEUROSTRATA_PRINCIPAL") {
+        let trimmed = v.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_string();
+        }
+    }
+    let strict = std::env::var("NEUROSTRATA_STRICT_REBAC")
+        .ok()
+        .map(|v| {
+            let t = v.trim();
+            !t.is_empty() && t != "0" && !t.eq_ignore_ascii_case("false")
+        })
+        .unwrap_or(false);
+    if strict {
+        return "anonymous".to_string();
+    }
+    if let Some(cfg_principal) = read_default_principal_from_config_json() {
+        return cfg_principal;
+    }
+    "anonymous".to_string()
+}
+
+fn read_default_principal_from_config_json() -> Option<String> {
+    static DEFAULT_PRINCIPAL: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    DEFAULT_PRINCIPAL
+        .get_or_init(|| {
+            let home = std::env::var_os("HOME")
+                .or_else(|| std::env::var_os("USERPROFILE"))
+                .map(std::path::PathBuf::from)?;
+            let path = home.join(".config").join("neurostrata").join("config.json");
+            let raw = std::fs::read_to_string(path).ok()?;
+            let val: serde_json::Value = serde_json::from_str(&raw).ok()?;
+            val.get("default_principal")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        })
+        .clone()
+}
+
 /// §5.3 — principal resolution; admin honors client claim, others ignored.
 pub fn resolve_principal(
     authenticated_principal: &str,
@@ -56,7 +109,8 @@ pub fn resolve_principal(
 ) -> String {
     if authenticated_principal == "admin" {
         client_requested_principal
-            .filter(|s| !s.trim().is_empty())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
             .unwrap_or("admin")
             .to_string()
     } else {
@@ -297,8 +351,14 @@ pub fn can_publish_to_mesh(metadata: &Value, peer_principals: &[String]) -> bool
     acl.iter().any(|e| peer_principals.iter().any(|p| p == e))
 }
 
+/// Shared lock for tests that mutate process-global env vars (`NEUROSTRATA_*`,
+/// `HOME`/`USERPROFILE`). Daemon tests also take this lock so env-mutating
+/// principal tests do not race across modules.
 #[cfg(test)]
-mod tests {
+pub(crate) static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(test)]
+pub(crate) mod tests {
     use super::*;
 
     // §5.2 allowed — owner, stranger, wildcard, admin, empty user, unrestricted, restricted.
@@ -385,9 +445,108 @@ mod tests {
     #[test]
     fn resolve_principal_admin_honors() {
         assert_eq!(resolve_principal("admin", Some("eve")), "eve");
-        assert_eq!(resolve_principal("admin", Some("  eve  ")), "  eve  "); // filter trims empty only, not whitespace
+        assert_eq!(resolve_principal("admin", Some("  eve  ")), "eve"); // trimmed
         assert_eq!(resolve_principal("admin", Some("")), "admin");
         assert_eq!(resolve_principal("admin", None), "admin");
+        assert_eq!(resolve_principal("admin", Some("   ")), "admin");
+    }
+
+    pub(crate) struct EnvGuard {
+        key: &'static str,
+        prev: Option<String>,
+    }
+    impl EnvGuard {
+        pub(crate) fn set(key: &'static str, val: &str) -> Self {
+            let prev = std::env::var(key).ok();
+            std::env::set_var(key, val);
+            Self { key, prev }
+        }
+        pub(crate) fn unset(key: &'static str) -> Self {
+            let prev = std::env::var(key).ok();
+            std::env::remove_var(key);
+            Self { key, prev }
+        }
+    }
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            if let Some(v) = &self.prev {
+                std::env::set_var(self.key, v);
+            } else {
+                std::env::remove_var(self.key);
+            }
+        }
+    }
+
+    /// Isolates `HOME`/`USERPROFILE` so tests do not read the real user config.
+    pub(crate) struct HomeGuard {
+        _dir: tempfile::TempDir,
+        prev_home: Option<String>,
+        prev_userprofile: Option<String>,
+    }
+    impl HomeGuard {
+        pub(crate) fn empty() -> Self {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let prev_home = std::env::var("HOME").ok();
+            let prev_userprofile = std::env::var("USERPROFILE").ok();
+            std::env::set_var("HOME", dir.path());
+            std::env::set_var("USERPROFILE", dir.path());
+            Self {
+                _dir: dir,
+                prev_home,
+                prev_userprofile,
+            }
+        }
+        pub(crate) fn with_default_principal(principal: &str) -> Self {
+            let g = Self::empty();
+            let cfg_dir = g._dir.path().join(".config").join("neurostrata");
+            std::fs::create_dir_all(&cfg_dir).expect("mkdir config");
+            std::fs::write(
+                cfg_dir.join("config.json"),
+                format!(r#"{{"default_principal":"{}"}}"#, principal),
+            )
+            .expect("write config");
+            g
+        }
+    }
+    impl Drop for HomeGuard {
+        fn drop(&mut self) {
+            if let Some(v) = &self.prev_home {
+                std::env::set_var("HOME", v);
+            } else {
+                std::env::remove_var("HOME");
+            }
+            if let Some(v) = &self.prev_userprofile {
+                std::env::set_var("USERPROFILE", v);
+            } else {
+                std::env::remove_var("USERPROFILE");
+            }
+        }
+    }
+
+    #[test]
+    fn current_authenticated_principal_trims_and_ignores_empty() {
+        let _lock = ENV_LOCK.lock().unwrap();
+        let _home = HomeGuard::empty();
+        let _p = EnvGuard::set("NEUROSTRATA_PRINCIPAL", "  alice  ");
+        let _s = EnvGuard::unset("NEUROSTRATA_STRICT_REBAC");
+        assert_eq!(current_authenticated_principal(), "alice");
+    }
+
+    // resolve_mcp_principal removed (dead in production; server::resolve_request_principal
+    // is the request-path resolver). F12: split responsibilities documented at server resolver.
+    // Coverage for resolve_request_principal lives in src/server.rs #[cfg(test)] mod tests
+    // (kept out of rebac.rs because integration-test shims compile this module without mod server).
+
+    /// #683: when nothing is configured, the default is non-privileged.
+    #[test]
+    fn default_principal_without_config_or_env_is_not_admin() {
+        let _lock = ENV_LOCK.lock().unwrap();
+        let _home = HomeGuard::empty();
+        let _p = EnvGuard::unset("NEUROSTRATA_PRINCIPAL");
+        let _s = EnvGuard::unset("NEUROSTRATA_STRICT_REBAC");
+        let principal = current_authenticated_principal();
+        assert_ne!(principal, "admin");
+        assert_eq!(principal, "anonymous");
     }
 
     // §5.6 / §5.7 backward compatibility — visible_to absent → allowed.

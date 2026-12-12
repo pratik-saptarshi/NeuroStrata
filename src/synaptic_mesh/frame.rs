@@ -575,11 +575,15 @@ mod tests {
             rdf: None,
             relationships: vec![],
             update_id: Uuid::new_v4(),
+            bus_seq: None,
+            bus_generation: None,
+            applied_origins: Default::default(),
             origin_mesh_epoch: 2,
             trust: Trust::Trusted,
             signature: None,
             signer_did: Some(did.clone()),
             public_key: None,
+            signature_scheme: None,
             patch: None,
         };
         let mut leaky_frame = frame.clone();

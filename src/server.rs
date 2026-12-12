@@ -102,7 +102,7 @@ pub(crate) fn annotate_daemon_memory_error(msg: &str) -> String {
         || lower.contains("out of memory")
         || lower.contains("cannot allocate memory")
     {
-        let advice = " [NEUROSTRATA_ADVICE[daemon_memory]: raise NEUROSTRATA_BUFFER_POOL_MB or storage_hygiene.buffer_pool_mb and restart the daemon]";
+        let advice = " [NEUROSTRATA_ADVICE[daemon_memory]: raise NEUROSTRATA_BUFFER_POOL_BYTES or store.buffer_pool_bytes and restart the daemon]";
         if !msg.contains("NEUROSTRATA_ADVICE[daemon_memory]") {
             return format!("{msg}{advice}");
         }
@@ -125,6 +125,50 @@ impl JsonRpcResponse<Value> {
     }
 }
 
+tokio::task_local! {
+    static REQUEST_AUTHENTICATED_PRINCIPAL: String;
+}
+
+pub(crate) fn current_authenticated_principal() -> String {
+    REQUEST_AUTHENTICATED_PRINCIPAL
+        .try_with(|p| p.clone())
+        .unwrap_or_else(|_| crate::rebac::current_authenticated_principal())
+}
+
+/// Production MCP/HTTP request-path principal resolver.
+///
+/// Uses the request-scoped authenticated principal (`current_authenticated_principal`)
+/// plus `rebac::resolve_principal` for delegation rules. This is distinct from
+/// `rebac::current_authenticated_principal()`'s config/env fallback (used when no
+/// request context is installed, e.g. CLI/tests): server request auth is the
+/// source of truth for request handling; rebac config fallback is only for
+/// non-request contexts.
+/// Test-only seam for the delegated request principal. Production code enters
+/// this same scope inside `process_mcp_request_with_watch_and_principal`, so a
+/// test that needs a delegated identity uses the same path the daemon uses.
+#[cfg(test)]
+pub(crate) async fn with_authenticated_principal_for_test<F>(
+    principal: &str,
+    future: F,
+) -> F::Output
+where
+    F: std::future::Future,
+{
+    REQUEST_AUTHENTICATED_PRINCIPAL
+        .scope(principal.to_string(), future)
+        .await
+}
+
+pub(crate) fn resolve_request_principal(client_requested_principal: Option<&str>) -> String {
+    let auth = current_authenticated_principal();
+    crate::rebac::resolve_principal(
+        &auth,
+        client_requested_principal
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty()),
+    )
+}
+
 pub async fn process_mcp_request_with_watch(
     request: JsonRpcRequest,
     emb: Arc<dyn Embedder>,
@@ -133,6 +177,7 @@ pub async fn process_mcp_request_with_watch(
     deduplication_checker: Option<Arc<crate::judgment::DeduplicationChecker>>,
     bus: Arc<crate::events::ThalamicBus>,
     watch: Option<Arc<crate::ingest_watch::IngestWatchService>>,
+    delivered: crate::context::delivered::DeliveredLedger,
 ) -> Value {
     _with_watch(
         request,
@@ -142,8 +187,37 @@ pub async fn process_mcp_request_with_watch(
         deduplication_checker,
         bus,
         watch,
+        delivered,
     )
     .await
+}
+
+pub async fn process_mcp_request_with_watch_and_principal(
+    request: JsonRpcRequest,
+    emb: Arc<dyn Embedder>,
+    store: Arc<dyn VectorStore>,
+    ingests: Arc<crate::ingest_jobs::IngestJobs>,
+    deduplication_checker: Option<Arc<crate::judgment::DeduplicationChecker>>,
+    bus: Arc<crate::events::ThalamicBus>,
+    watch: Option<Arc<crate::ingest_watch::IngestWatchService>>,
+    delivered: crate::context::delivered::DeliveredLedger,
+    authenticated_principal: String,
+) -> Value {
+    REQUEST_AUTHENTICATED_PRINCIPAL
+        .scope(authenticated_principal, async move {
+            _with_watch(
+                request,
+                emb,
+                store,
+                ingests,
+                deduplication_checker,
+                bus,
+                watch,
+                delivered,
+            )
+            .await
+        })
+        .await
 }
 
 // Compatibility wrapper retained for existing callers and tests; the daemon
@@ -165,6 +239,8 @@ pub async fn process_mcp_request(
         deduplication_checker,
         bus,
         None,
+        // No daemon behind this wrapper, so nothing outlives the call.
+        crate::context::delivered::DeliveredLedger::default(),
     )
     .await
 }
@@ -177,6 +253,7 @@ async fn _with_watch(
     deduplication_checker: Option<Arc<crate::judgment::DeduplicationChecker>>,
     bus: Arc<crate::events::ThalamicBus>,
     watch: Option<Arc<crate::ingest_watch::IngestWatchService>>,
+    delivered: crate::context::delivered::DeliveredLedger,
 ) -> Value {
     let id = request.id.clone();
     // Echo the negotiated JSON-RPC version so a malformed envelope is visible
@@ -216,7 +293,7 @@ async fn _with_watch(
                 "tools": [
                     {
                         "name": "neurostrata_add_memory",
-                        "description": "Store a domain fact, knowledge-base entry, architectural rule, project pattern, procedure, or task insight. NeuroStrata is a general-purpose, project-oriented memory and ontology system — memories do not require code or documents and can capture pure conversational or domain knowledge. Task recognition: if the content contains a task-shaped statement (TODO:, 'we should also', 'later we need to', 'remaining work:', 'defer'/'deferred'), consider neurostrata_task_create instead of or in addition to storing it as a memory.",
+                        "description": "Store a domain fact, knowledge-base entry, architectural rule, project pattern, procedure, or task insight. NeuroStrata is a general-purpose, project-oriented memory and ontology system — memories do not require code or documents and can capture pure conversational or domain knowledge. Keep one topic per memory, with its conditions, exceptions and reason; leave out status, next steps, ids, dates and history, unless they are part of the fact; those belong in your task or progress tracking, not in memories. Task recognition: if the content contains a task-shaped statement (TODO:, 'we should also', 'later we need to', 'remaining work:', 'defer'/'deferred'), consider neurostrata_task_create instead of or in addition to storing it as a memory.",
                         "inputSchema": {
                             "type": "object",
                             "properties": {
@@ -265,13 +342,15 @@ async fn _with_watch(
                     },
                     {
                         "name": "neurostrata_get_snapshot",
-                        "description": "Get a pre-computed cognitive snapshot of the most important active rules, facts, procedures, and tasks for a project (whether a pure conversational knowledge base, domain ontology, document workspace, or codebase). Use this immediately upon starting a new task to ground yourself in the project's knowledge and constraints before acting.",
+                        "description": "Get a pre-computed cognitive snapshot of the most important active rules, facts, procedures, and tasks for a project (whether a pure conversational knowledge base, domain ontology, document workspace, or codebase). Use this immediately upon starting a new task to ground yourself in the project's knowledge and constraints before acting. A caller-supplied non-blank session_id scopes once-per-context delivery; optional agent_id gives a subagent its own delivered set. The top-five body rows are sent once per context and backfilled with unseen ranked rows, omitted ids are named in a `### Already delivered (N): ...` line, and a blank or absent session_id stays stateless.",
                         "inputSchema": {
                             "type": "object",
                             "properties": {
                                 "namespace": { "type": "string", "description": "The exact project name (e.g., 'NeuroStrata') or 'global'." },
                                 "domain": { "type": ["string", "array"], "items": { "type": "string" }, "description": "Optional domain slug(s) to surface in the domain strap, regardless of access_count." },
                                 "project_root": { "type": "string", "description": "Optional absolute path to the project root. Used for git-hook hygiene and cached in the registry row." },
+                                "session_id": { "type": "string", "description": "Optional caller session id. When provided, active-task selection prefers this session's own claim before worktree fallback." },
+                                "agent_id": { "type": "string", "description": "Optional id of the subagent making the call; a subagent has its own context, so its own delivered set." },
                                 "include_archived": { "type": "boolean", "description": "Include archived/tombstoned rows in the snapshot (audit escape hatch)." },
                                 "query": { "type": "string", "description": "Optional query string. When provided, procedures whose trigger matches the query are surfaced." },
                                 "task_id": { "type": "string", "description": "Optional task id. When provided, procedures whose trigger matches the task are surfaced." }
@@ -357,7 +436,7 @@ async fn _with_watch(
                     },
                     {
                         "name": "neurostrata_search_memory",
-                        "description": "Search the project's long-term memory and knowledge base for domain facts, rules, entities, procedures, and structural anchors.",
+                        "description": "Search the project's long-term memory and knowledge base for domain facts, rules, entities, procedures, and structural anchors. Default 'hybrid' mode fuses exact LadybugDB vector distance scan (array_distance cosine distance), code-aware Tantivy BM25 lexical ranking, symbol/path grades, and bounded 1-2 hop graph expansion via Reciprocal Rank Fusion (RRF).",
                         "inputSchema": {
                             "type": "object",
                             "properties": {
@@ -366,7 +445,7 @@ async fn _with_watch(
                                 "include_tasks": { "type": "boolean", "description": "Include memory_type 'task' rows in the results. They are excluded by default so task titles do not pollute rule recall." },
                                 "domain": { "type": ["string", "array"], "items": { "type": "string" }, "description": "Optional domain filter. A slug, or a list of slugs. Normalized to lowercase-kebab. A filter that matches nothing is skipped rather than emptying the results, and the report says which happened." },
                                 "exact": { "type": "boolean", "description": "Run a deterministic exact-name pre-pass before the vector scan. Default true." },
-                                "mode": { "type": "string", "enum": ["hybrid", "vector", "lexical", "lexical-inhouse"], "description": "Search track. 'hybrid' (default) fuses HNSW embeddings, code-aware Tantivy BM25, symbol grades, and graph expansion via Reciprocal Rank Fusion; 'vector' uses embeddings with lexical blend; 'lexical' uses the disk-backed Tantivy full-text engine; 'lexical-inhouse' uses the deterministic in-memory lexical engine." },
+                                "mode": { "type": "string", "enum": ["hybrid", "vector", "lexical", "lexical-inhouse"], "description": "Search track. 'hybrid' (default) fuses exact vector distance scan (array_distance, no ANN/HNSW index), code-aware Tantivy BM25, symbol grades, and 1-2 hop graph expansion via Reciprocal Rank Fusion; 'vector' uses embedding distance with lexical blend; 'lexical' uses disk-backed Tantivy full-text; 'lexical-inhouse' uses deterministic in-memory lexical engine." },
                                 "principal": { "type": "string", "description": "Resolved authenticated principal for row-level visible_to checks. The local surface defaults to 'admin'." },
                                 "facets": { "type": ["string", "array"], "items": { "type": "string" }, "description": "Filter results by epistemic facet (e.g. failed-attempt, enforced-rule, architecture-decision)." },
                                 "domains": { "type": ["string", "array"], "items": { "type": "string" }, "description": "Filter by domain slug(s) (OR)." },
@@ -381,7 +460,9 @@ async fn _with_watch(
                                 "include_code_ast": { "type": "boolean", "default": true, "description": "Include structural code AST memories even when memory_type is not explicitly set to structural." },
                                 "include_archived": { "type": "boolean", "description": "When true, include archived memories in search results." },
                                 "include_references": { "type": "boolean", "description": "When true, append edge_sources provenance citations for each returned memory. Defaults to false." },
-                                "include_related": { "type": "boolean", "description": "DEPRECATED alias for include_references. Emits a warning; do not use in new prompts." }
+                                "include_related": { "type": "boolean", "description": "DEPRECATED alias for include_references. Emits a warning; do not use in new prompts." },
+                                 "offset": { "type": "integer", "minimum": 0, "description": "Continuation index into a frozen lexical page. Submit with 'snapshot' from the lexical_page line; do not compute it yourself. Best-effort: process-local; valid only while unread rows below next_offset remain, within the snapshot's 120-second TTL and the cap of at most 8 snapshots." },
+                                 "snapshot": { "type": "string", "description": "Opaque continuation token from the lexical_page line. Binds the offset to a frozen result set so concurrent writes cannot shift page boundaries. Best-effort scope: process-local only; at most 8 snapshots retained, each with a 120-second TTL; eviction (oldest first) or process restart invalidates tokens. Stale or expired tokens are rejected with a restart-without-snapshot error for client recovery. No persistence of snapshot state across processes." }
                             },
                             "required": ["query", "namespace"]
                         }
@@ -445,6 +526,7 @@ async fn _with_watch(
                                 "memory_types": { "type": "array", "items": { "type": "string" }, "description": "Memory types to return. Default [\"rule\",\"fact\",\"procedure\"]." },
                                 "exclude_ids": { "type": "array", "items": { "type": "string" }, "description": "Optional ids to exclude from the results." },
                                 "limit": { "type": "integer", "description": "Max results. Default 5, max 20." },
+                                "max_chars": { "type": "integer", "minimum": 0, "description": "Optional bound on the memories' text, in characters. Memories are never cut: in rank order each one that fits goes in memories whole, and each one that does not goes in not_shown as a pointer (id, memory_type, path, note) to fetch with neurostrata_get_memory. Absent means every memory comes back whole." },
                                 "include_ast_edges": { "type": "boolean", "description": "Also bundle 1-hop related memories (DEPENDS_ON/SUPERSEDES/RELATES_TO) and a compact AST neighborhood summary (symbols/callers/callees/imports/importers/blast_radius_count). Default true." },
                                 "staged_file_count": { "type": "integer", "minimum": 0, "default": 0, "description": "Optional count of files in the current edit scope. At 3 or more, adds a T_DIFF recommendation to neurostrata_diff_tour. Absent means no diff-tour trigger." },
                                 "diff_text": { "type": "string", "description": "Optional staged unified diff text supplied by the caller. When staged_file_count is 3 or more, this is the diff_text bound to the T_DIFF prescription for neurostrata_diff_tour; absent or empty means T_DIFF is withheld with a suppressed_reason rather than dispatching an empty diff." }
@@ -485,13 +567,13 @@ async fn _with_watch(
                     },
                     {
                         "name": "neurostrata_supersede_memory",
-                        "description": "Correct a memory that is wrong or out of date. Stores your new text as a new memory and retires the old one, which keeps its original wording as history and stops being returned by search. Re-embeds, so search matches the new wording and not the words you replaced.",
+                        "description": "Correct a memory that is wrong or out of date. Stores your new text as a new memory and retires the old one, which keeps its original wording as history and stops being returned by search. Re-embeds, so search matches the new wording and not the words you replaced. The reply ends with a similar_memories line: a JSON list of up to 5 other live memories in the namespace whose text reads like the same claim (id, memory_type, first_sentence, similarity), [] when there are none; read each one whole and supersede or archive each one that states the same claim.",
                         "inputSchema": {
                             "type": "object",
                             "properties": {
                                 "id": { "type": "string", "description": "The id of the memory being corrected. Get it from a search result or neurostrata_get_memory." },
                                 "namespace": { "type": "string", "description": "The namespace the memory lives in." },
-                                "content": { "type": "string", "description": "The corrected text, written in full. It replaces the old wording rather than being appended to it." },
+                                "content": { "type": "string", "description": "The corrected text, written in full. It replaces the old wording rather than being appended to it. As in neurostrata_add_memory: one topic, with its conditions, exceptions and reason; leave out status, next steps, ids, dates and history, unless they are part of the fact." },
                                 "governs": { "type": "array", "items": { "type": "string" }, "description": "Replacement structural pointers. Passed = replaces the inherited value wholesale; absent = the old value carries over and the reply names it." },
                                 "related_to": { "type": "array", "items": { "type": "string" }, "description": "Replacement related_to ids. Passed = replaces; absent = carries over and is reported." },
                                 "contained_by": { "type": "array", "items": { "type": "string" }, "description": "Replacement contained_by ids. Passed = replaces; absent = carries over and is reported." },
@@ -545,13 +627,14 @@ async fn _with_watch(
                                 "blocked_by": { "type": "array", "items": { "type": "string" }, "description": "Ids of tasks this one waits on; a ready task has none unfinished." },
                                 "user_id": { "type": "string", "description": "Optional user identifier for audit receipts." },
                                 "agent_name": { "type": "string", "description": "Optional agent identifier for audit receipts." },
+                                "include_metadata": { "type": "boolean", "description": "Defaults to false: each memory in auto_retrieved_context is one short row (id, memory_type, location, snippet, banners, a code row's symbol string, and a rule or fact's refs entries that name a symbol, as {file, symbol} objects as in the memory's metadata). Pass true to get every memory's full row with its metadata. subagent_prompt_injection is the same either way." },
                             },
                             "required": ["namespace", "title"]
                         }
                     },
                     {
                         "name": "neurostrata_task_claim",
-                        "description": "Claim a task for this session (open -> in_progress). Refused while another live session holds it; a stale claim (no update for 60 minutes) is released and taken over.",
+                        "description": "Claim a task for this session (open -> in_progress). Refused while another live session holds it; a stale claim (no call from its holder for 60 minutes; for a claim made before claims were recorded, no task update for 60 minutes) is released and taken over. takeover: true with a reason and holder_session_id (the holding session, as the refusal names it) takes a live claim at once: use it only when the owner says the holding session is gone. A subagent of the holding session counts as the holder. A successful claim's reply (a refusal is an error and carries neither) lists the memories tied to the task in task_decisions and recent ruling notes from related tasks in related_rulings, as task_get does.",
                         "inputSchema": {
                             "type": "object",
                             "properties": {
@@ -559,17 +642,22 @@ async fn _with_watch(
                                 "namespace": { "type": "string", "description": "The exact project name." },
                                 "assignee": { "type": "string", "description": "Who is doing the work (the agent or operator name)." },
                                 "session_id": { "type": "string", "description": "Unique id of this session; the exclusivity check compares it against the holder's." },
+                                "agent_id": { "type": "string", "description": "Optional id of the subagent making the call, beside its session's session_id. Recorded as the holder's agent only when the subagent claims a task no one holds." },
+                                "takeover": { "type": "boolean", "description": "Take another session's live claim at once. Only on the owner's word, when the holding session is gone; needs reason. Defaults to false." },
+                                "reason": { "type": "string", "description": "Why the claim is taken over; recorded in the claim's history. Required with takeover." },
+                                "holder_session_id": { "type": "string", "description": "The session whose claim is taken over, as the refusal names it. Required with takeover: the takeover is refused if another session holds the claim by then." },
                                 "worktree": { "type": "string", "description": "Optional caller worktree path for strict push-gate scoping." },
                                 "branch": { "type": "string", "description": "Optional caller git branch for strict push-gate scoping." },
                                 "project_root": { "type": "string", "description": "Optional caller project root path used to capture worktree and branch scope." },
                                 "event_id": { "type": "string", "description": "Optional idempotency event ID for the claim receipt." },
+                                "include_metadata": { "type": "boolean", "description": "Defaults to false: each memory in auto_retrieved_context is one short row (id, memory_type, location, snippet, banners, a code row's symbol string, and a rule or fact's refs entries that name a symbol, as {file, symbol} objects as in the memory's metadata). Pass true to get every memory's full row with its metadata. subagent_prompt_injection is the same either way. A repeat claim by the session that already holds the task returns no context." },
                             },
                             "required": ["id", "namespace", "assignee", "session_id"]
                         }
                     },
                     {
                         "name": "neurostrata_task_update",
-                        "description": "Update a task: title (the rename surface: rewrites the task's content and re-embeds it, with the old and new wording appended to history), status (open/in_progress/blocked), a note appended to history (the Breath prompt lands here), priority, assignee, labels, or blockers. 'done' is rejected here on purpose: finish with neurostrata_task_complete.",
+                        "description": "Update a task: title (the rename surface: rewrites the task's content and re-embeds it, with the old and new wording appended to history), status (open/in_progress/blocked; while another session holds a live claim on the task, only that session may change it), a note appended to history (the Breath prompt lands here; open to every session), priority, assignee, labels, or blockers. The reply's task leaves out the description; neurostrata_task_get returns it. 'done' is rejected here on purpose: finish with neurostrata_task_complete. Notes are not searched: when a note records a decision or ruling, also save it with neurostrata_add_memory as a rule or fact (metadata.waits_on names the task it waits on). When a note reads as a ruling, the reply's ruling_nudge also names up to three stored rules or facts the ruling may change, found by searching the note: supersede the one it changes, with the exception and the owner's reason.",
                         "inputSchema": {
                             "type": "object",
                             "properties": {
@@ -583,14 +671,28 @@ async fn _with_watch(
                                 "add_labels": { "type": "array", "items": { "type": "string" }, "description": "Labels to add without replacing the existing ones." },
                                 "blocked_by": { "type": "array", "items": { "type": "string" }, "description": "Replaces the blocker list outright (an empty array clears it)." },
                                 "session_id": { "type": "string", "description": "Caller session ID to verify claim ownership." },
+                                "agent_id": { "type": "string", "description": "Optional id of the subagent making the call, beside its session's session_id. Recorded as the holder's agent only when the update claims a task no one holds (open -> in_progress)." },
                                 "event_id": { "type": "string", "description": "Optional idempotency event ID for the update receipt." },
                             },
                             "required": ["id", "namespace"]
                         }
                     },
                     {
+                        "name": "neurostrata_task_get",
+                        "description": "Read one task without claiming it: status, holder (assignee, session_id), branch, worktree, blockers and its latest notes, plus history_count, and task_decisions: the live rules and facts whose waits_on or extracted_from names the task, whole, and related_rulings: notes the ruling detector flags from other tasks sharing a non-blank label or a parent with this one (or its parent or children), retired and archived tasks skipped, last 14 days (a note stamped more than 5 minutes in the future is skipped), newest first, at most 5, each whole with task_id, title, task_status (a done task's ruling is kept and marked done) and at. include_history: true returns every note. Use it to check a task another session holds, a finished task, or a blocker; a claim is a write and cannot stand in for a read.",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {
+                                "id": { "type": "string", "description": "The task id, e.g. 'myproj-x7q2'." },
+                                "namespace": { "type": "string", "description": "The exact project name." },
+                                "include_history": { "type": "boolean", "description": "Return every note in the task's history instead of the latest five." }
+                            },
+                            "required": ["id", "namespace"]
+                        }
+                    },
+                    {
                         "name": "neurostrata_task_list",
-                        "description": "List tasks in a namespace. ready: true is the actionable backlog (open and every blocker done); done tasks are hidden unless include_done; retired rows (superseded or expired) are history and hidden unless include_retired.",
+                        "description": "List tasks in a namespace. ready: true is the actionable backlog (open and every blocker done); done tasks are hidden unless include_done; retired rows (superseded or expired) are history and hidden unless include_retired. Each row gives the number of notes in its history as history_count; include_history: true returns the notes themselves.",
                         "inputSchema": {
                             "type": "object",
                             "properties": {
@@ -599,26 +701,29 @@ async fn _with_watch(
                                 "assignee": { "type": "string", "description": "Only tasks claimed by this assignee." },
                                 "ready": { "type": "boolean", "description": "Only actionable work: open (not retired), with every blocker done. A retired blocker counts as done -- it is history, unless the row at the end of its supersession chain still carries the work." },
                                 "include_done": { "type": "boolean", "description": "Include finished tasks in the unfiltered listing." },
-                                "include_retired": { "type": "boolean", "description": "Include retired rows (superseded or expired) in the listing. They come back labelled retired: true -- history, not work." }
+                                "include_retired": { "type": "boolean", "description": "Include retired rows (superseded or expired) in the listing. They come back labelled retired: true -- history, not work." },
+                                "include_history": { "type": "boolean", "description": "Return each task's full note history instead of history_count. Defaults to false." },
+                                "include_prompt_injection": { "type": "boolean", "description": "Defaults to true: each in_progress row carries subagent_prompt_injection, rebuilt from current memories with one search per task. Pass false when only the rows are needed (which task is active); the listing then runs no search." }
                             },
                             "required": ["namespace"]
                         }
                     },
                     {
                         "name": "neurostrata_task_complete",
-                        "description": "Finish a task (-> done). Lock 2: succeeds only when at least one memory is extracted from it first -- pass memory.content (what did this task teach?), link_memory_id, or write the extraction yourself with neurostrata_add_memory and metadata extracted_from: [id]. Otherwise it fails with -32603 naming both ways to comply.",
+                        "description": "Finish a task (-> done). While another session holds a live claim on the task, only that session (or its subagents) may finish it. Lock 2: succeeds only when at least one memory is extracted from it first -- pass memory.content (what did this task teach?), link_memory_id, or write the extraction yourself with neurostrata_add_memory and metadata extracted_from: [id]. Otherwise it fails with -32603 naming both ways to comply.",
                         "inputSchema": {
                             "type": "object",
                             "properties": {
                                 "id": { "type": "string", "description": "The task id to complete." },
                                 "namespace": { "type": "string", "description": "The exact project name." },
-                                "reason": { "type": "string", "description": "What closed it; recorded on the done transition." },
+                                "resolution": { "type": "string", "enum": ["done", "wont_do"], "description": "How the task closed: 'done' (default, requires an extracted memory via Lock 2) or 'wont_do' (requires a non-empty reason; transitions to done without requiring an extracted memory)." },
+                                "reason": { "type": "string", "description": "What closed it; recorded on the done transition (required when resolution is 'wont_do')." },
                                 "register_domain": { "type": "boolean", "description": "Set to true ONLY if memory.metadata.domain is genuinely new for this namespace; the registry rejects any other unregistered domain. It applies to memory.metadata.domain and is a no-op when the memory carries no domain." },
                                 "memory": {
                                     "type": "object",
                                     "description": "Write the extraction inline; it lands with the completion, through the same pipeline as neurostrata_add_memory.",
                                     "properties": {
-                                        "content": { "type": "string", "description": "What did you learn? What rule does this task prove?" },
+                                        "content": { "type": "string", "description": "What did you learn? What rule does this task prove? One topic, with its conditions and reason; leave out what was done, status, dates and ids, unless they are part of the fact (those go in the task notes)." },
                                         "memory_type": { "type": "string", "description": "Defaults to 'fact'." },
                                         "metadata": { "type": "object", "description": "Optional key-value map persisted exactly as neurostrata_add_memory persists one (e.g. source {kind, ref, captured_at} for a Source-necessary rule); extracted_from is stamped with this task if absent." },
                                         "locations": { "type": "array", "items": { "type": "object" }, "description": "Optional file/symbol location anchors (same as neurostrata_add_memory; omit for conversational or documentless knowledge-base memories)." }
@@ -628,6 +733,7 @@ async fn _with_watch(
                                 "follow_up_tasks": { "type": "array", "items": { "type": "object", "properties": { "title": { "type": "string" }, "description": { "type": "string" }, "task_type": { "type": "string", "enum": ["task", "bug", "feature", "epic"] }, "priority": { "type": "integer", "enum": [0,1,2,3,4] }, "labels": { "type": "array", "items": { "type": "string" } } }, "required": ["title"] }, "description": "Optional list of follow-up tasks to create after this task is done. Each becomes an open task with spawned_from=parent and a related_to edge." },
                                 "link_memory_id": { "type": "string", "description": "Bind an already-written memory to this task via EXTRACTED_FROM. Its vector is reused as-is; linking never re-embeds." },
                                 "session_id": { "type": "string", "description": "Caller session ID to verify claim ownership." },
+                                "agent_id": { "type": "string", "description": "Optional id of the subagent making the call, beside its session's session_id. Accepted for symmetry with claim and update and secret-scanned like them, but it does not change completion's holder check: that check is by session alone, so any subagent of the holder session counts as the holder." },
                                 "user_id": { "type": "string", "description": "Optional user identifier for audit receipts." },
                                 "agent_name": { "type": "string", "description": "Optional agent identifier for audit receipts." },
                                 "event_id": { "type": "string", "description": "Optional idempotency event ID for the completion receipt." },
@@ -1253,20 +1359,30 @@ async fn _with_watch(
                             "type": "object",
                             "properties": {
                                 "namespace": { "type": "string", "description": "Project namespace." },
-                                "query": { "type": "string", "description": "Optional search query." },
+                                "query": { "type": "string", "description": "Optional search query. Without one (absent or blank) no search runs: the plan holds the requested files' governing rules, facts and procedures, plus memories that cite the files in refs or location." },
+                                "include_code_ast": { "type": "boolean", "default": false, "description": "Let ingested code and document rows (code_ast, doc_section) fill the plan as search hits. Off by default; has no effect without a query." },
                                 "file_path": { "type": "string", "description": "Optional governed file path." },
-                                "files": { "type": "array", "items": { "type": "string" }, "description": "Optional governed file paths." },
-                                "max_items": { "type": "integer", "description": "Max items (default 10)." },
-                                "max_bytes": { "type": "integer", "description": "Approx byte budget (converted to tokens at ~4 bytes/token; defaults to max_items * 1024 bytes)." },
+                                "files": { "type": "array", "items": { "type": "string" }, "description": "Optional governed file paths. With trigger file_touch: the files the tool call touches, as neurostrata_memories_for_file takes a path." },
+                                "max_items": { "type": "integer", "description": "Max items (default 10). Rules that govern the requested files are dealt first, one per file in turns, each sent whole; a rule that does not fit is listed in not_shown as a pointer to fetch with neurostrata_get_memory." },
+                                "max_bytes": { "type": "integer", "description": "Approx byte budget (converted to tokens at ~4 bytes/token; defaults to max_items * 1024 bytes). Governing rules and search hits share it; nothing is cut, a rule that does not fit becomes a pointer in not_shown." },
                                 "exclude_stale": { "type": "boolean", "default": false, "description": "Exclude memories marked stale from the context plan." },
                                 "file_paths": { "type": "array", "items": { "type": "string" }, "description": "Alias for files." },
+                                "project_root": { "type": "string", "description": "Optional absolute path of the caller's worktree, as on neurostrata_memories_for_file: it places absolute file paths and reads each file's governing rules from that worktree's ingest generation." },
                                 "target_namespace": { "type": "string", "description": "Optional cross-scope target namespace when authorized." },
                                 "turn_used": { "type": "integer", "description": "Bytes already used in the current turn budget." },
                                 "session_used": { "type": "integer", "description": "Bytes already used in the current session budget." },
                                 "turn_tokens_used": { "type": "integer", "description": "Tokens already used in the current turn budget (alias accepted with turn_used)." },
                                 "session_tokens_used": { "type": "integer", "description": "Tokens already used in the current session budget (alias accepted with session_used)." },
                                 "deny_egress": { "type": "boolean", "description": "When true, restrict planning to local-only context (no external egress)." },
-                                "format": { "type": "string", "enum": ["json", "text"], "description": "Output format." }
+                                "format": { "type": "string", "enum": ["json", "text"], "description": "Output format." },
+                                "trigger": { "type": "string", "description": "\"file_touch\": the governing memories of the files one tool call touches, for a harness plugin. Each of files is looked up as neurostrata_memories_for_file looks up a path (limit 5, no AST neighborhood); the memories are dealt across the files in turns, whole within max_bytes (default 6,500 characters) or as pointers. The reply's files holds one memories_for_file-shaped entry per file (path, resolved_path, memories each with delivery_key, not_shown, error when its lookup failed). Only trigger, namespace, files, max_bytes, project_root, session_id, agent_id, request_id, forget_request, pending, settled, and stateless are read." },
+                                "session_id": { "type": "string", "description": "file_touch only: the caller's session. The daemon leaves out what it sent the session whole this epoch, naming the ids in already_delivered, and remembers what it sends whole now. Without it the call is stateless." },
+                                "agent_id": { "type": "string", "description": "file_touch only: a subagent's id; a subagent has its own context, so its own delivered set." },
+                                "pending": { "type": "boolean", "description": "file_touch only: the guard may still deny this call (a mutating tool). What it sends keeps no other call from sending the same memories until it is settled, or for 60 seconds. Requires request_id." },
+                                "stateless": { "type": "boolean", "description": "file_touch only: session_id only credits the lookup; nothing is left out or recorded as delivered." },
+                                "settled": { "type": "array", "items": { "type": "string" }, "description": "file_touch only: request_id values of pending calls the guard allowed; what they sent now counts as delivered." },
+                                "request_id": { "type": "string", "description": "file_touch only: names this request, so a caller that gives up waiting can send forget_request with it, or settle it; required when pending is true." },
+                                "forget_request": { "type": ["string", "array"], "items": { "type": "string" }, "description": "file_touch only: a request_id (or several) whose reply never reached the agent: what it recorded is forgotten, and if it has not finished it records nothing." }
                             },
                             "required": ["namespace"]
                         }
@@ -1621,6 +1737,8 @@ async fn _with_watch(
                         .get("arguments")
                         .cloned()
                         .unwrap_or(serde_json::json!({}));
+                    let is_file_touch = name == "neurostrata_context_plan"
+                        && arguments.get("trigger").and_then(Value::as_str) == Some("file_touch");
 
                     crate::synaptic_mesh::attention::global_attention_filter()
                         .record_mcp_tool_call(name, &arguments);
@@ -1652,7 +1770,13 @@ async fn _with_watch(
                             result_text = handle_get_memory(arguments, store.clone()).await;
                         }
                         "neurostrata_get_snapshot" => {
-                            match handle_get_snapshot(arguments, store.clone()).await {
+                            match get_snapshot_with_delivery(
+                                arguments,
+                                store.clone(),
+                                delivered.clone(),
+                            )
+                            .await
+                            {
                                 Ok(text) => result_text = text,
                                 Err(msg) => {
                                     // Encoding failures must be JSON-RPC errors with
@@ -1687,27 +1811,45 @@ async fn _with_watch(
                                 .get("namespace")
                                 .and_then(|v| v.as_str())
                                 .unwrap_or("global");
-                            let ns = resolve_namespace(&store, ns_raw).await;
+                            // The path is required input independent of the
+                            // catalog: check it before resolve_namespace spends
+                            // a namespace listing on a call that cannot run.
                             let scip_path = arguments
                                 .get("scip_path")
                                 .and_then(|v| v.as_str())
                                 .unwrap_or("");
-                            if scip_path.is_empty() {
+                            if crate::traits::is_reserved_ingest_destination(ns_raw) {
+                                result_text = format!(
+                                    "Error: ingest destination uses the reserved internal staging namespace '{}'; choose a different namespace",
+                                    ns_raw
+                                );
+                            } else if scip_path.is_empty() {
                                 result_text = "Error: scip_path is required".to_string();
+                            } else if let Err(e) = check_namespace_arg(ns_raw) {
+                                result_text = e;
                             } else {
-                                match crate::parser::scip::ingest_scip_index(
-                                    store.clone(),
-                                    &ns,
-                                    std::path::Path::new(scip_path),
-                                )
-                                .await
-                                {
-                                    Ok(report) => {
-                                        result_text = serde_json::to_string_pretty(&report)
-                                            .unwrap_or_else(|_| format!("{:?}", report));
-                                    }
-                                    Err(e) => {
-                                        result_text = format!("Error ingesting SCIP index: {e}");
+                                let ns = resolve_namespace(&store, ns_raw).await;
+                                if crate::traits::is_reserved_ingest_destination(&ns) {
+                                    result_text = format!(
+                                        "Error: ingest destination uses the reserved internal staging namespace '{}'; choose a different namespace",
+                                        ns
+                                    );
+                                } else {
+                                    match crate::parser::scip::ingest_scip_index(
+                                        store.clone(),
+                                        &ns,
+                                        std::path::Path::new(scip_path),
+                                    )
+                                    .await
+                                    {
+                                        Ok(report) => {
+                                            result_text = serde_json::to_string_pretty(&report)
+                                                .unwrap_or_else(|_| format!("{:?}", report));
+                                        }
+                                        Err(e) => {
+                                            result_text =
+                                                format!("Error ingesting SCIP index: {e}");
+                                        }
                                     }
                                 }
                             }
@@ -1774,6 +1916,10 @@ async fn _with_watch(
                                 store.clone(),
                             )
                             .await;
+                        }
+                        "neurostrata_task_get" => {
+                            result_text =
+                                crate::task::handle_task_get(arguments, store.clone()).await;
                         }
                         "neurostrata_task_list" => {
                             result_text =
@@ -2010,8 +2156,11 @@ async fn _with_watch(
                                 handle_export_wasm_snapshot(&arguments, store.clone()).await;
                         }
                         "neurostrata_context_plan" => {
-                            result_text =
-                                handle_context_plan(&arguments, emb.clone(), store.clone()).await;
+                            result_text = if is_file_touch {
+                                file_touch_plan(&arguments, &store, &delivered).await
+                            } else {
+                                handle_context_plan(&arguments, emb.clone(), store.clone()).await
+                            };
                         }
                         "neurostrata_action" => {
                             result_text =
@@ -2123,7 +2272,16 @@ async fn _with_watch(
                     // in-scope graph/ontology tool, derived from the REAL
                     // outcome the handler just returned — never a hardcoded
                     // success/0/[]. GRAPH_TOOLS is the single source of truth,
-                    // so all eight tools get identical coverage.
+                    // so all eight tools get identical coverage. A file touch
+                    // records the memories_for_file receipt it replaces, so
+                    // what it sent whole still earns reflection credit.
+                    let file_touch_text = is_file_touch
+                        .then(|| crate::task::tool_receipts::file_touch_receipt_text(&result_text))
+                        .flatten();
+                    let (name, receipt_text) = match &file_touch_text {
+                        Some(text) => ("neurostrata_memories_for_file", text.as_str()),
+                        None => (name, result_text.as_str()),
+                    };
                     if crate::task::snapshot_readiness::GRAPH_TOOLS.contains(&name) {
                         // `arguments` was moved into the handler; read the
                         // original params value instead.
@@ -2133,10 +2291,18 @@ async fn _with_watch(
                             // still records a receipt under "global" — MCP
                             // post-dispatch receipt completeness is 100%.
                             // Daemon REST/CLI are out of scope (spec §2).
-                            let ns_arg = args_ref
-                                .and_then(|a| a.get("namespace"))
-                                .and_then(Value::as_str)
-                                .unwrap_or("global");
+                            //
+                            // An ABSENT argument keeps that global default. A
+                            // PRESENT malformed or non-string argument is a
+                            // refused address: resolve nothing and record
+                            // nothing, exactly as the handler did before it
+                            // touched the store.
+                            let ns_arg: Option<&str> = match args_ref {
+                                // No arguments object at all: the documented
+                                // default still gets its receipt.
+                                None => Some("global"),
+                                Some(a) => crate::domain::optional_namespace_arg(a, "global").ok(),
+                            };
                             let query_raw = args_ref
                                 .and_then(|a| {
                                     a.get("query")
@@ -2158,59 +2324,66 @@ async fn _with_watch(
                                 .and_then(Value::as_str)
                                 .map(str::trim)
                                 .filter(|s| !s.is_empty());
-                            let ns = resolve_namespace(&store, ns_arg).await;
-                            // R7: the real handler response carries §5
-                            // next_actions/next_hop_calls with trigger ids and
-                            // action ids. Thread them into the receipt so task
-                            // validation can find applicable escalations with
-                            // no caller-supplied signals.
-                            let mut fields = crate::task::tool_receipts::attach_trigger_context(
-                                crate::task::tool_receipts::build_dispatch_receipt(
-                                    uuid::Uuid::new_v4().to_string(),
-                                    chrono::Utc::now().timestamp(),
-                                    crate::task::current_session_id(),
-                                    ns.clone(),
-                                    name.to_string(),
-                                    query_raw,
-                                    &result_text,
-                                    error_response.is_some(),
-                                    dispatch_started.elapsed().as_millis() as u64,
-                                ),
-                                &result_text,
-                            );
-                            // Task 11 Fix 2b: a failed taxonomy call carries no
-                            // handler `operation`, so recover the requested op
-                            // from args (bounded string only; no raw args stored).
-                            fields.operation =
-                                crate::task::tool_receipts::taxonomy_operation_fallback(
-                                    &fields.operation,
-                                    name == "neurostrata_taxonomy",
-                                    args_ref,
+                            // A malformed caller namespace was refused by the
+                            // handler before it touched the store; the receipt
+                            // layer must not resolve (and thereby list) that
+                            // namespace afterwards. There is nothing honest to
+                            // record for a call the handler never placed.
+                            if let Some(ns_arg) = ns_arg {
+                                let ns = resolve_namespace(&store, ns_arg).await;
+                                // R7: the real handler response carries §5
+                                // next_actions/next_hop_calls with trigger ids and
+                                // action ids. Thread them into the receipt so task
+                                // validation can find applicable escalations with
+                                // no caller-supplied signals.
+                                let mut fields = crate::task::tool_receipts::attach_trigger_context(
+                                    crate::task::tool_receipts::build_dispatch_receipt(
+                                        uuid::Uuid::new_v4().to_string(),
+                                        chrono::Utc::now().timestamp(),
+                                        receipt_session(args_ref),
+                                        ns.clone(),
+                                        name.to_string(),
+                                        query_raw,
+                                        receipt_text,
+                                        error_response.is_some(),
+                                        dispatch_started.elapsed().as_millis() as u64,
+                                    ),
+                                    receipt_text,
                                 );
-                            // R7 proof: mint a digest-only proof under the
-                            // trigger actually followed. `related` serves two
-                            // triggers with identical args, so only an
-                            // explicit `followed_trigger_id` (copied from the
-                            // prescribed `next_action.args`) can bind it; no
-                            // hint => abstain, never default. Reuse the
-                            // existing `followed_action_ids` field; no raw
-                            // args are written into the ledger.
-                            let followed_hint = args_ref
-                                .and_then(|a| a.get("followed_trigger_id"))
-                                .and_then(Value::as_str);
-                            if let Some((proof_id, followed_trigger)) = mint_followed_action_id(
-                                name,
-                                fields.operation.as_str(),
-                                args_ref,
-                                followed_hint,
-                                &ns,
-                            ) {
-                                fields.followed_action_ids = vec![proof_id];
-                                if fields.trigger_id.trim().is_empty() {
-                                    fields.trigger_id = followed_trigger;
+                                // Task 11 Fix 2b: a failed taxonomy call carries no
+                                // handler `operation`, so recover the requested op
+                                // from args (bounded string only; no raw args stored).
+                                fields.operation =
+                                    crate::task::tool_receipts::taxonomy_operation_fallback(
+                                        &fields.operation,
+                                        name == "neurostrata_taxonomy",
+                                        args_ref,
+                                    );
+                                // R7 proof: mint a digest-only proof under the
+                                // trigger actually followed. `related` serves two
+                                // triggers with identical args, so only an
+                                // explicit `followed_trigger_id` (copied from the
+                                // prescribed `next_action.args`) can bind it; no
+                                // hint => abstain, never default. Reuse the
+                                // existing `followed_action_ids` field; no raw
+                                // args are written into the ledger.
+                                let followed_hint = args_ref
+                                    .and_then(|a| a.get("followed_trigger_id"))
+                                    .and_then(Value::as_str);
+                                if let Some((proof_id, followed_trigger)) = mint_followed_action_id(
+                                    name,
+                                    fields.operation.as_str(),
+                                    args_ref,
+                                    followed_hint,
+                                    &ns,
+                                ) {
+                                    fields.followed_action_ids = vec![proof_id];
+                                    if fields.trigger_id.trim().is_empty() {
+                                        fields.trigger_id = followed_trigger;
+                                    }
                                 }
+                                crate::task::record_tool_receipt(&store, fields, caller_root).await;
                             }
-                            crate::task::record_tool_receipt(&store, fields, caller_root).await;
                         }
                     } else if matches!(
                         name,
@@ -2218,7 +2391,11 @@ async fn _with_watch(
                             | "neurostrata_chat_ask"
                             | "neurostrata_context_plan"
                             | "neurostrata_provenance_for"
-                    ) {
+                    ) && !is_file_touch
+                    {
+                        // A file touch records each file it looks up, as
+                        // memories_for_file does; its control calls record
+                        // nothing.
                         // Legacy `queries[]` compatibility for tools that used
                         // to be recorded here but are outside GRAPH_TOOLS.
                         // `record_graph_query_with_root` is now legacy-only —
@@ -2344,15 +2521,22 @@ pub(crate) async fn handle_data_connector(
     store: Arc<dyn VectorStore>,
     bus: Arc<crate::events::ThalamicBus>,
 ) -> String {
-    // Validate present namespace/principal: must be a non-blank string without surrounding whitespace
-    if let Some(ns) = arguments.get("namespace") {
-        match ns.as_str() {
-            None => return serde_json::json!({"ok": false, "error": "namespace must be a string"}).to_string(),
-            Some(s) if s.trim().is_empty() => return serde_json::json!({"ok": false, "error": "namespace must not be blank"}).to_string(),
-            Some(s) if s.trim() != s => return serde_json::json!({"ok": false, "error": "namespace must not have leading or trailing whitespace"}).to_string(),
-            _ => {}
+    // Validate the namespace argument before the connector or the store runs.
+    // The historical blank/padded detail is kept inside the typed refusal: the
+    // data-connector surface publishes those two sentences as its contract.
+    let namespace = match crate::domain::optional_namespace_arg(arguments, "global") {
+        Ok(ns) => ns,
+        Err(e) => {
+            let detail = match arguments.get("namespace").and_then(|v| v.as_str()) {
+                Some(s) if s.trim().is_empty() => "ERROR [NAMESPACE]: namespace must not be blank",
+                Some(s) if s.trim() != s => {
+                    "ERROR [NAMESPACE]: namespace must not have leading or trailing whitespace"
+                }
+                _ => return serde_json::json!({"ok": false, "error": e.to_string()}).to_string(),
+            };
+            return serde_json::json!({"ok": false, "error": detail}).to_string();
         }
-    }
+    };
     if let Some(pr) = arguments.get("principal") {
         match pr.as_str() {
             None => return serde_json::json!({"ok": false, "error": "principal must be a string"}).to_string(),
@@ -2361,10 +2545,6 @@ pub(crate) async fn handle_data_connector(
             _ => {}
         }
     }
-    let namespace = arguments
-        .get("namespace")
-        .and_then(|v| v.as_str())
-        .unwrap_or("global");
     let Some(args) = arguments.get("args") else {
         return serde_json::json!({"ok": false, "error": "args object required"}).to_string();
     };
@@ -2390,101 +2570,186 @@ pub(crate) async fn handle_data_connector(
 
 #[cfg(test)]
 pub(crate) mod context_plan_benchmark_instrumentation {
+    //! Counts for one measured `context_plan` request. The counters live in a
+    //! tokio task-local, so only reads made inside [`measure`]'s future are
+    //! counted: other tests running at the same time (many read the registry
+    //! root) can no longer add to them.
     use std::collections::BTreeSet;
-    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::{Arc, Mutex};
 
-    static ENABLED: AtomicBool = AtomicBool::new(false);
-    static REGISTRY_ROOT_READS: AtomicU64 = AtomicU64::new(0);
-    static STORE_MEMORY_MULTIFORM_OPS: AtomicU64 = AtomicU64::new(0);
-    static AST_FORM_QUERIES: AtomicU64 = AtomicU64::new(0);
-    static BRIDGE_ENRICHMENT_PASSES: AtomicU64 = AtomicU64::new(0);
-    static LOGICAL_FILES_ENRICHED: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
-
-    pub(crate) struct DisableOnDrop;
-
-    impl Drop for DisableOnDrop {
-        fn drop(&mut self) {
-            ENABLED.store(false, Ordering::Relaxed);
-            reset_counts();
-        }
+    #[derive(Default)]
+    struct Counts {
+        registry_root_reads: AtomicU64,
+        store_memory_multiform_ops: AtomicU64,
+        ast_form_queries: AtomicU64,
+        bridge_enrichment_passes: AtomicU64,
+        logical_files_enriched: Mutex<BTreeSet<String>>,
     }
 
-    fn reset_counts() {
-        REGISTRY_ROOT_READS.store(0, Ordering::Relaxed);
-        STORE_MEMORY_MULTIFORM_OPS.store(0, Ordering::Relaxed);
-        AST_FORM_QUERIES.store(0, Ordering::Relaxed);
-        BRIDGE_ENRICHMENT_PASSES.store(0, Ordering::Relaxed);
-        LOGICAL_FILES_ENRICHED
+    tokio::task_local! {
+        static COUNTS: Arc<Counts>;
+    }
+
+    /// What one measured request counted.
+    pub(crate) struct Measured {
+        pub(crate) snapshot: serde_json::Value,
+        pub(crate) logical_files_enriched: BTreeSet<String>,
+    }
+
+    /// Run `fut` with fresh counters and return its output with what it
+    /// counted.
+    pub(crate) async fn measure<F: std::future::Future>(fut: F) -> (F::Output, Measured) {
+        let counts = Arc::new(Counts::default());
+        let output = COUNTS.scope(counts.clone(), fut).await;
+        let files = counts
+            .logical_files_enriched
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .clear();
+            .clone();
+        let snapshot = serde_json::json!({
+            "registry_root_reads_per_request": counts.registry_root_reads.load(Ordering::Relaxed),
+            "store_memory_multiform_ops_per_request": counts.store_memory_multiform_ops.load(Ordering::Relaxed),
+            "ast_form_queries_per_request": counts.ast_form_queries.load(Ordering::Relaxed),
+            "bridge_enrichment_passes_per_request": counts.bridge_enrichment_passes.load(Ordering::Relaxed),
+            "logical_files_enriched_per_request": files.len(),
+        });
+        (
+            output,
+            Measured {
+                snapshot,
+                logical_files_enriched: files,
+            },
+        )
     }
 
-    pub(crate) fn enable() -> DisableOnDrop {
-        reset_counts();
-        ENABLED.store(true, Ordering::Relaxed);
-        DisableOnDrop
-    }
-
-    pub(crate) fn begin_request() {
-        reset_counts();
+    fn bump(pick: impl FnOnce(&Counts) -> &AtomicU64) {
+        let _ = COUNTS.try_with(|counts| pick(counts).fetch_add(1, Ordering::Relaxed));
     }
 
     pub(crate) fn record_registry_root_read() {
-        if ENABLED.load(Ordering::Relaxed) {
-            REGISTRY_ROOT_READS.fetch_add(1, Ordering::Relaxed);
-        }
+        bump(|c| &c.registry_root_reads);
     }
 
     pub(crate) fn record_store_memory_multiform_op() {
-        if ENABLED.load(Ordering::Relaxed) {
-            STORE_MEMORY_MULTIFORM_OPS.fetch_add(1, Ordering::Relaxed);
-        }
+        bump(|c| &c.store_memory_multiform_ops);
     }
 
     pub(crate) fn record_ast_form_query() {
-        if ENABLED.load(Ordering::Relaxed) {
-            AST_FORM_QUERIES.fetch_add(1, Ordering::Relaxed);
-        }
+        bump(|c| &c.ast_form_queries);
     }
 
     pub(crate) fn record_bridge_enrichment_pass() {
-        if ENABLED.load(Ordering::Relaxed) {
-            BRIDGE_ENRICHMENT_PASSES.fetch_add(1, Ordering::Relaxed);
-        }
+        bump(|c| &c.bridge_enrichment_passes);
     }
 
     pub(crate) fn record_logical_file_enriched(path: &str) {
-        if ENABLED.load(Ordering::Relaxed) {
-            LOGICAL_FILES_ENRICHED
+        let _ = COUNTS.try_with(|counts| {
+            counts
+                .logical_files_enriched
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .insert(crate::parser::ingest::normalize_node_path(path));
-        }
-    }
-
-    pub(crate) fn logical_files_enriched() -> BTreeSet<String> {
-        LOGICAL_FILES_ENRICHED
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
-    }
-
-    pub(crate) fn snapshot() -> serde_json::Value {
-        let logical_files_enriched = logical_files_enriched().len();
-        serde_json::json!({
-            "registry_root_reads_per_request": REGISTRY_ROOT_READS.load(Ordering::Relaxed),
-            "store_memory_multiform_ops_per_request": STORE_MEMORY_MULTIFORM_OPS.load(Ordering::Relaxed),
-            "ast_form_queries_per_request": AST_FORM_QUERIES.load(Ordering::Relaxed),
-            "bridge_enrichment_passes_per_request": BRIDGE_ENRICHMENT_PASSES.load(Ordering::Relaxed),
-            "logical_files_enriched_per_request": logical_files_enriched,
-        })
+        });
     }
 }
 
 #[allow(dead_code)]
 fn handle_context_plan_marker_do_not_remove() {}
+
+/// The freshness of a memory in a context plan, from its metadata: the
+/// stored file hash against the governed file on disk, its verification
+/// and its decision status. One computation for search hits and file
+/// lookup hits, so `exclude_stale` judges both the same way. A relative
+/// governed path is read under `root`, the caller's worktree when it gave
+/// one, so a rule is judged against the checkout it was read from.
+fn context_item_freshness(
+    metadata: &Value,
+    has_governed_path: bool,
+    root: &std::path::Path,
+) -> crate::context::model::Freshness {
+    let sha = |key: &str| metadata.get(key).and_then(|v| v.as_str()).map(String::from);
+    let stored_file_sha256 = sha("file_sha256");
+    // Copying the stored hash into `current_*` compared a value to itself,
+    // so file drift could never be detected. Instead, hash the governed
+    // file fresh off disk when the memory names a real one.
+    let governed_path = metadata
+        .get("file_path")
+        .and_then(|v| v.as_str())
+        .or_else(|| {
+            metadata
+                .get("location")
+                .and_then(|v| v.as_str())
+                .map(|loc| loc.split(':').next().unwrap_or(loc))
+        })
+        .map(|p| p.to_string())
+        // A virtual symbol URI governs no on-disk file to hash.
+        .filter(|p| !p.contains("://") && !p.starts_with("urn:") && !p.is_empty());
+    let current_file_sha256 = match governed_path {
+        Some(p) if stored_file_sha256.is_some() => {
+            let resolved = if std::path::Path::new(p.as_str()).is_absolute() {
+                std::path::PathBuf::from(p)
+            } else {
+                root.join(p.as_str())
+            };
+            match std::fs::read(&resolved) {
+                Ok(bytes) => Some({
+                    use sha2::{Digest, Sha256};
+                    hex::encode(Sha256::digest(&bytes))
+                }),
+                // A governed file that can no longer be read is honestly
+                // reported as un-hashed (missing), not as unchanged.
+                Err(e) => {
+                    tracing::debug!(
+                        "hash_governed_file failed to read {}: {e}",
+                        resolved.display()
+                    );
+                    None
+                }
+            }
+        }
+        // No governed file path: the stored hash remains the best known
+        // state and currency stays as-is.
+        _ => stored_file_sha256.clone(),
+    };
+    crate::context::freshness::compute_freshness(&crate::context::freshness::FreshnessInputs {
+        stored_file_sha256: stored_file_sha256.clone(),
+        current_file_sha256,
+        stored_span_sha256: sha("span_sha256"),
+        current_span_sha256: metadata
+            .get("span_sha256")
+            .and_then(|v| v.as_str())
+            .map(String::from),
+        verification_status: metadata
+            .get("verification")
+            .and_then(|v| v.get("status"))
+            .and_then(|v| v.as_str())
+            .map(String::from),
+        index_coverage: Some(crate::context::model::Coverage::Complete),
+        decision_status: metadata
+            .get("decision")
+            .and_then(|v| v.get("status"))
+            .and_then(|v| v.as_str())
+            .map(String::from),
+        has_governed_path,
+    })
+}
+
+/// What a governing rule hit is attached to, or `None` for a `RELATES_TO`
+/// match, which is related to the file but does not govern it, and for a
+/// citation (`CitesFile`), which names the file without a link to it.
+fn governs_for(
+    kind: crate::graph_read::memories_for_file::GraphMatchKind,
+) -> Option<crate::context::model::Governs> {
+    use crate::context::model::Governs;
+    use crate::graph_read::memories_for_file::GraphMatchKind;
+    match kind {
+        GraphMatchKind::ExactSymbol | GraphMatchKind::SymbolTwoHop => Some(Governs::Symbol),
+        GraphMatchKind::ExactFile | GraphMatchKind::MetadataFallback => Some(Governs::File),
+        GraphMatchKind::AncestorDirectory => Some(Governs::Folder),
+        GraphMatchKind::Related | GraphMatchKind::CitesFile => None,
+    }
+}
 
 async fn handle_context_plan(
     arguments: &Value,
@@ -2504,6 +2769,15 @@ async fn handle_context_plan(
         .and_then(|v| v.as_str())
         .unwrap_or("");
     let file_path = arguments.get("file_path").and_then(|v| v.as_str());
+    // The caller's worktree, as on neurostrata_memories_for_file: it places
+    // absolute paths and pins each file lookup to that worktree's generation.
+    let caller_root = arguments.get("project_root").and_then(|v| v.as_str());
+    // Where relative governed paths are read to judge freshness.
+    let freshness_root: std::path::PathBuf = caller_root
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(crate::daemon::resolve_project_root);
+    let caller_source: Option<String> =
+        caller_root.map(|root| crate::parser::ingest::source_key_for(std::path::Path::new(root)));
     // Dedupe requested work at construction time by the same normalized path
     // key the lookup/form layer uses, keeping first-seen order and the caller's
     // original spelling for the synthetic source item below.
@@ -2554,7 +2828,16 @@ async fn handle_context_plan(
 
     // Cross-scope authorization before any backend call: a caller may not even
     // probe another namespace's memories through the plan unless authorized.
-    let target_ns = arguments.get("target_namespace").and_then(|v| v.as_str());
+    // Issue #514: resolve case-variant namespaces before authorization and file
+    // governance lookups so lookup_marker, cached_project_root, memories_for_forms,
+    // and AST neighborhood all read the canonical namespace spelling.
+    let namespace = resolve_namespace(&store, namespace).await;
+    let namespace = namespace.as_str();
+    let resolved_target_ns = match arguments.get("target_namespace").and_then(|v| v.as_str()) {
+        Some(raw) => Some(resolve_namespace(&store, raw).await),
+        None => None,
+    };
+    let target_ns = resolved_target_ns.as_deref();
     if let Some(target_ns) = target_ns {
         if !crate::context::source::cross_scope_authorized(namespace, target_ns, &[]) {
             return serde_json::json!({
@@ -2567,25 +2850,66 @@ async fn handle_context_plan(
     let effective_ns = target_ns.unwrap_or(namespace);
 
     let mut had_backend_error = false;
-    let vector = match embedder.embed(query).await {
-        Ok(v) => v,
-        Err(e) => {
-            had_backend_error = true;
-            tracing::warn!("context_plan backend error: {e}");
-            vec![0.0f32; embedder.dimensions()]
+    // Ingested code and document rows (code_ast, doc_section) fill the plan
+    // only when the caller asks for them.
+    let include_code_ast = arguments
+        .get("include_code_ast")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    // The query's embedding, kept to rank each file's governing rules by
+    // distance. Without a query (or when embedding failed) there is nothing
+    // to rank by, and the fixed order alone decides.
+    let mut query_vector: Option<Vec<f32>> = None;
+    let mut results = Vec::new();
+    // A blank query names nothing to search for, and it embeds to the same
+    // vector on every call, so a search would hand every file the same
+    // nearest rows. Without a query the plan is only what governs the
+    // requested files.
+    if !query.trim().is_empty() {
+        match embedder.embed(query).await {
+            Ok(vector) => {
+                query_vector = Some(vector.clone());
+                let ladybug = crate::traits::VectorStore::as_any(store.as_ref())
+                    .downcast_ref::<crate::store::LadybugStore>();
+                let found = match ladybug {
+                    Some(ls) => {
+                        ls.search_with_code_ast(
+                            effective_ns,
+                            vector,
+                            max_items.max(1),
+                            include_code_ast,
+                        )
+                        .await
+                    }
+                    None => store
+                        .search(effective_ns, vector, max_items.max(1), false, false)
+                        .await
+                        .map(|mut hits| {
+                            if !include_code_ast {
+                                hits.retain(|hit| {
+                                    !matches!(
+                                        hit.payload.memory_type.as_str(),
+                                        "code_ast" | "doc_section"
+                                    )
+                                });
+                            }
+                            hits
+                        }),
+                };
+                match found {
+                    Ok(hits) => results = hits,
+                    Err(e) => {
+                        had_backend_error = true;
+                        tracing::warn!("context_plan backend error: {e}");
+                    }
+                }
+            }
+            Err(e) => {
+                had_backend_error = true;
+                tracing::warn!("context_plan backend error: {e}");
+            }
         }
-    };
-    let results = match store
-        .search(effective_ns, vector, max_items.max(1), false, false)
-        .await
-    {
-        Ok(r) => r,
-        Err(e) => {
-            had_backend_error = true;
-            tracing::warn!("context_plan backend error: {e}");
-            Vec::new()
-        }
-    };
+    }
     let mut items: Vec<ContextItem> = Vec::new();
     let exclude_stale = arguments
         .get("exclude_stale")
@@ -2595,73 +2919,10 @@ async fn handle_context_plan(
         .to_string_lossy()
         .to_string();
     for res in results {
-        let metadata = &res.payload.metadata;
-        let sha = |key: &str| metadata.get(key).and_then(|v| v.as_str()).map(String::from);
-        let stored_file_sha256 = sha("file_sha256");
-        // Copying the stored hash into `current_*` compared a value to itself,
-        // so file drift could never be detected. Instead, hash the governed
-        // file fresh off disk when the memory names a real one.
-        let governed_path = metadata
-            .get("file_path")
-            .and_then(|v| v.as_str())
-            .or_else(|| {
-                metadata
-                    .get("location")
-                    .and_then(|v| v.as_str())
-                    .map(|loc| loc.split(':').next().unwrap_or(loc))
-            })
-            .map(|p| p.to_string())
-            // A virtual symbol URI governs no on-disk file to hash.
-            .filter(|p| !p.contains("://") && !p.starts_with("urn:") && !p.is_empty());
-        let current_file_sha256 = match governed_path {
-            Some(p) if stored_file_sha256.is_some() => {
-                let resolved = if std::path::Path::new(p.as_str()).is_absolute() {
-                    std::path::PathBuf::from(p)
-                } else {
-                    crate::daemon::resolve_project_root().join(p.as_str())
-                };
-                match std::fs::read(&resolved) {
-                    Ok(bytes) => Some({
-                        use sha2::{Digest, Sha256};
-                        hex::encode(Sha256::digest(&bytes))
-                    }),
-                    // A governed file that can no longer be read is honestly
-                    // reported as un-hashed (missing), not as unchanged.
-                    Err(e) => {
-                        tracing::debug!(
-                            "hash_governed_file failed to read {}: {e}",
-                            resolved.display()
-                        );
-                        None
-                    }
-                }
-            }
-            // No governed file path: the stored hash remains the best known
-            // state and currency stays as-is.
-            _ => stored_file_sha256.clone(),
-        };
-        let freshness = crate::context::freshness::compute_freshness(
-            &crate::context::freshness::FreshnessInputs {
-                stored_file_sha256: stored_file_sha256.clone(),
-                current_file_sha256,
-                stored_span_sha256: sha("span_sha256"),
-                current_span_sha256: metadata
-                    .get("span_sha256")
-                    .and_then(|v| v.as_str())
-                    .map(String::from),
-                verification_status: metadata
-                    .get("verification")
-                    .and_then(|v| v.get("status"))
-                    .and_then(|v| v.as_str())
-                    .map(String::from),
-                index_coverage: Some(crate::context::model::Coverage::Complete),
-                decision_status: metadata
-                    .get("decision")
-                    .and_then(|v| v.get("status"))
-                    .and_then(|v| v.as_str())
-                    .map(String::from),
-                has_governed_path: !res.payload.location.is_empty(),
-            },
+        let freshness = context_item_freshness(
+            &res.payload.metadata,
+            !res.payload.location.is_empty(),
+            &freshness_root,
         );
         if exclude_stale && crate::context::freshness::is_stale(&freshness) {
             continue;
@@ -2676,8 +2937,12 @@ async fn handle_context_plan(
         });
     }
     // Graph-read enrichment: when the store is LadybugStore, pull the memory
-    // hits governing each requested file path and surface them as plan items.
+    // hits governing each requested file path. Rules that govern a file are
+    // dealt by the planner ahead of the search hits, whole or as pointers;
+    // facts, procedures and RELATES_TO matches join the search hits.
     // `unsupported` backends still yield a plan -- just without this half.
+    let mut governing: Vec<Vec<crate::context::model::GoverningRule>> = Vec::new();
+    let mut governing_cut = false;
     {
         let ladybug = crate::traits::VectorStore::as_any(store.as_ref())
             .downcast_ref::<crate::store::LadybugStore>();
@@ -2697,9 +2962,10 @@ async fn handle_context_plan(
                     std::collections::HashSet::new();
                 for fp in &requested_files {
                     // Same resolution as neurostrata_memories_for_file, but
-                    // against the hoisted registry root. An absolute spelling
-                    // therefore reaches the same relative locations as its
-                    // relative twin and is recognized as the same logical file.
+                    // against the hoisted registry root and the caller's
+                    // root. An absolute spelling therefore reaches the same
+                    // relative locations as its relative twin and is
+                    // recognized as the same logical file.
                     let registry_root = match registry_root_for_lookup(
                         registry_root_read
                             .as_ref()
@@ -2707,7 +2973,7 @@ async fn handle_context_plan(
                             .map_err(|e| anyhow::anyhow!("{e}")),
                         effective_ns,
                         fp,
-                        None,
+                        caller_root,
                     ) {
                         Ok(root) => root,
                         Err(e) => {
@@ -2716,15 +2982,28 @@ async fn handle_context_plan(
                             continue;
                         }
                     };
-                    let (lookup, forms) =
-                        match lookup_path_with_registry_root(fp, None, registry_root.as_deref()) {
-                            Ok(found) => found,
-                            Err(e) => {
-                                had_backend_error = true;
-                                tracing::warn!("context_plan path lookup error: {e:#}");
-                                continue;
-                            }
-                        };
+                    let marker = lookup_marker(&store, effective_ns, fp).await;
+                    let used = marker_use(
+                        &marker,
+                        registry_root.as_deref(),
+                        registry_root_read.is_ok(),
+                        effective_ns,
+                    );
+                    log_marker_note("context_plan", used.note.as_deref());
+                    let (lookup, forms) = match lookup_path_with_registry_root(
+                        fp,
+                        caller_root,
+                        registry_root.as_deref(),
+                        used.spelling,
+                        MarkerOrder::First,
+                    ) {
+                        Ok(found) => found,
+                        Err(e) => {
+                            had_backend_error = true;
+                            tracing::warn!("context_plan path lookup error: {e:#}");
+                            continue;
+                        }
+                    };
                     let logical_key = {
                         let norm = crate::parser::ingest::normalize_node_path(&lookup.path);
                         if norm.is_empty() {
@@ -2736,16 +3015,22 @@ async fn handle_context_plan(
                     if !seen_logical_files.insert(logical_key) {
                         continue;
                     }
+                    // A plan item carries a hit's id, type and content only,
+                    // so the bridges, most of a lookup's time, are not read.
                     match memories_for_forms(
                         ls,
                         effective_ns,
-                        None,
+                        caller_source.as_deref(),
                         &forms,
                         None,
                         true,
                         &default_memory_types,
                         &[],
-                        max_items.max(1),
+                        // The file's best-ranked memories, up to the lookup's
+                        // limit, so the planner decides what fits; the plan
+                        // flags truncation when the limit cut some off.
+                        crate::graph_read::memories_for_file::MAX_LIMIT,
+                        false,
                     )
                     .await
                     {
@@ -2757,22 +3042,89 @@ async fn handle_context_plan(
                                     &lookup.path,
                                 );
                             }
+                            // The store stops at MAX_LIMIT per file; a full
+                            // page may have left governing rules out.
+                            governing_cut |= retrieval.candidate_truncated
+                                || hits.len() >= crate::graph_read::memories_for_file::MAX_LIMIT;
+                            let mut file_rules = Vec::new();
                             for hit in hits {
-                                if items.iter().any(|it| it.id == hit.id) {
+                                // Every hit here governs the requested file,
+                                // so its freshness is computed as governing a
+                                // path, whether or not the search also found
+                                // it. A stale hit is left out under
+                                // `exclude_stale` here as in the search, or it
+                                // would come back ahead of the fresh hits.
+                                let freshness =
+                                    context_item_freshness(&hit.metadata, true, &freshness_root);
+                                if exclude_stale && crate::context::freshness::is_stale(&freshness)
+                                {
                                     continue;
                                 }
-                                items.push(ContextItem {
+                                let match_governs = governs_for(hit.match_kind);
+                                // Without a query the plan holds only what
+                                // governs the file: a RELATES_TO match is
+                                // related to it, nothing more. A citation of
+                                // the file stays, as a fill item, not a
+                                // governing rule.
+                                if hit.match_kind
+                                    == crate::graph_read::memories_for_file::GraphMatchKind::Related
+                                    && query.trim().is_empty()
+                                {
+                                    continue;
+                                }
+                                let governs = match_governs.filter(|_| hit.memory_type == "rule");
+                                let freshness = Some(freshness);
+                                let item = ContextItem {
                                     id: hit.id,
                                     memory_type: hit.memory_type,
                                     content: hit.content,
-                                    freshness: None,
-                                });
+                                    freshness,
+                                };
+                                match governs {
+                                    Some(governs) => {
+                                        file_rules.push(crate::context::model::GoverningRule {
+                                            distance: None,
+                                            item,
+                                            file: fp.clone(),
+                                            governs,
+                                        })
+                                    }
+                                    None if items.iter().any(|it| it.id == item.id) => {}
+                                    None => items.push(item),
+                                }
                             }
+                            governing.push(file_rules);
                         }
                         Err(e) => {
                             had_backend_error = true;
                             tracing::warn!("context_plan backend error: {e}");
                             continue;
+                        }
+                    }
+                }
+                // Every governing rule is measured against the query, not
+                // only those the search happened to return: one store read
+                // for at most 20 rules per requested file.
+                if let Some(query_vector) = &query_vector {
+                    let ids: Vec<String> = governing
+                        .iter()
+                        .flatten()
+                        .map(|rule| rule.item.id.clone())
+                        .collect::<std::collections::BTreeSet<_>>()
+                        .into_iter()
+                        .collect();
+                    match ls
+                        .embedding_distances(effective_ns, &ids, query_vector)
+                        .await
+                    {
+                        Ok(distances) => {
+                            for rule in governing.iter_mut().flatten() {
+                                rule.distance = distances.get(&rule.item.id).copied();
+                            }
+                        }
+                        Err(e) => {
+                            had_backend_error = true;
+                            tracing::warn!("context_plan rule distance error: {e}");
                         }
                     }
                 }
@@ -2829,8 +3181,9 @@ async fn handle_context_plan(
     if let Err(reason) = req.policy.enforce() {
         return serde_json::json!({"ok": false, "error": reason}).to_string();
     }
-    let plan = service.plan_with_items(&req, items, budget, max_items);
+    let plan = service.plan_with_items(&req, governing, items, budget, max_items);
     let mut plan = plan;
+    plan.truncation |= governing_cut;
     plan.schema_version = CONTEXT_PLAN_SCHEMA_VERSION.to_string();
     plan.applied_scope = effective_ns.to_string();
     plan.event_id = "context-plan".into();
@@ -2844,6 +3197,300 @@ async fn handle_context_plan(
     } else {
         serde_json::to_string_pretty(&plan).unwrap_or_else(|_| "{}".into())
     }
+}
+
+/// The size bound of a file-touch reply when the call gives no `max_bytes`,
+/// in characters as `split_whole_within` counts them. Claude Code replaces a
+/// hook string over 10,000 characters with a 2,000-character preview.
+const FILE_TOUCH_MAX_CHARS: usize = 6500;
+/// The most files one file-touch call looks up.
+const FILE_TOUCH_MAX_FILES: usize = 6;
+/// The room kept for the one line naming what a file-touch reply left out.
+const FILE_TOUCH_OVERFLOW_CHARS: usize = 400;
+
+/// `neurostrata_context_plan` with `trigger: "file_touch"`: the governing
+/// memories of the files one tool call touches. Each file is looked up as
+/// `neurostrata_memories_for_file` looks up a path (default types, limit 5,
+/// no AST neighborhood) and recorded as that lookup is. With `session_id`,
+/// what the session already holds this epoch is left out and named in
+/// `already_delivered`, and what goes out whole is remembered. The files'
+/// memories are dealt in turns, every file's first before any file's
+/// second, whole within `max_bytes` characters or as pointers. Each file's
+/// entry has the shape of a `neurostrata_memories_for_file` reply.
+async fn file_touch_plan(
+    arguments: &Value,
+    store: &Arc<dyn VectorStore>,
+    delivered: &crate::context::delivered::DeliveredLedger,
+) -> String {
+    use crate::context::delivered::{delivery_key, EpochStart, SessionScope};
+    use crate::graph_read::memories_for_file::{
+        not_shown_entry, split_whole_within, DEFAULT_LIMIT, DEFAULT_MEMORY_TYPES,
+    };
+    let refuse = |error: String| serde_json::json!({"ok": false, "error": error}).to_string();
+    let namespace = arguments
+        .get("namespace")
+        .and_then(Value::as_str)
+        .unwrap_or("global");
+    if let Err(e) = check_namespace_arg(namespace) {
+        return refuse(e);
+    }
+    // As memories_for_file does (#514): a case variant of the namespace
+    // reads, and is remembered as, the stored one.
+    let resolved_namespace = resolve_namespace(store, namespace).await;
+    let namespace = resolved_namespace.as_str();
+    let text_arg = |key: &str| {
+        arguments
+            .get(key)
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+    };
+    let pending = arguments.get("pending").and_then(Value::as_bool) == Some(true);
+    let request = text_arg("request_id");
+    // A pending touch holds its memories back from other touches; without a
+    // request id nothing could ever settle or give it back, so it would
+    // silently become a settled record (#702). Refuse instead.
+    if pending && request.is_none() {
+        return refuse(
+            "pending requires request_id: a pending touch holds its memories back, and only a request id lets them be settled or given back"
+                .to_string(),
+        );
+    }
+    // A stateless call names its session only to credit the lookup: the
+    // ledger is neither read nor written.
+    let stateless = arguments.get("stateless").and_then(Value::as_bool) == Some(true);
+    let scope = text_arg("session_id")
+        .filter(|_| !stateless)
+        .map(|session_id| SessionScope::new(namespace, session_id, text_arg("agent_id")));
+    let mut epoch = None;
+    if let Some(scope) = &scope {
+        // One request, or several: give-backs that failed earlier are
+        // resent together with the next call.
+        let given_back: Vec<&str> = match arguments.get("forget_request") {
+            Some(Value::String(r)) => vec![r.as_str()],
+            Some(Value::Array(rs)) => rs.iter().filter_map(Value::as_str).collect(),
+            _ => Vec::new(),
+        };
+        for request in given_back.into_iter().filter(|r| !r.is_empty()) {
+            delivered.forget_request(scope, request);
+        }
+        // Pending calls the guard allowed: their keys now count.
+        if let Some(Value::Array(settled)) = arguments.get("settled") {
+            for request in settled.iter().filter_map(Value::as_str) {
+                delivered.settle(scope, request);
+            }
+        }
+        // A new epoch begins with the session's lifecycle report
+        // (POST /session/event); here the epoch is kept, or a session's
+        // first one opened.
+        epoch = Some(delivered.begin_epoch(scope, EpochStart::Resume));
+    }
+    let mut paths: Vec<&str> = Vec::new();
+    for path in arguments
+        .get("files")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(str::trim)
+    {
+        if !path.is_empty() && !paths.contains(&path) {
+            paths.push(path);
+        }
+    }
+    // Files past the cap are named in the overflow line, not looked up, so
+    // a large patch stays within the plugin's timeout.
+    let not_looked_up = paths.split_off(paths.len().min(FILE_TOUCH_MAX_FILES));
+    let Some(ls) = crate::traits::VectorStore::as_any(store.as_ref())
+        .downcast_ref::<crate::store::LadybugStore>()
+    else {
+        return serde_json::json!({"files": [], "unsupported": true}).to_string();
+    };
+    let memory_types: Vec<String> = DEFAULT_MEMORY_TYPES.iter().map(|s| s.to_string()).collect();
+    // As in `neurostrata_memories_for_file`: the caller's worktree pins the
+    // generation read and the task credited.
+    let project_root = text_arg("project_root");
+    let source =
+        project_root.map(|root| crate::parser::ingest::source_key_for(std::path::Path::new(root)));
+    let mut files: Vec<Value> = Vec::with_capacity(paths.len());
+    // Per file, its memories the session does not hold yet, in rank order.
+    let mut per_file: Vec<Vec<Value>> = Vec::with_capacity(paths.len());
+    let mut already_delivered: Vec<String> = Vec::new();
+    for path in paths {
+        let mut entry = serde_json::json!({"path": path, "memories": [], "not_shown": []});
+        let mut rows = Vec::new();
+        if crate::secrets::scan_entry_point(path, &Value::Null, "memories_for_file").is_some() {
+            entry["error"] = serde_json::json!("refused: the path looks like a secret");
+            files.push(entry);
+            per_file.push(rows);
+            continue;
+        }
+        let marker = lookup_marker(store, namespace, path).await;
+        let found = match lookup_path_for(store, namespace, path, project_root, &marker)
+            .await
+            .0
+        {
+            Ok((lookup, forms)) => {
+                if lookup.source != crate::paths::RootSource::Relative {
+                    entry["resolved_path"] = serde_json::json!(lookup.path);
+                }
+                memories_for_forms(
+                    ls,
+                    namespace,
+                    source.as_deref(),
+                    &forms,
+                    None,
+                    true,
+                    &memory_types,
+                    &[],
+                    DEFAULT_LIMIT,
+                    true,
+                )
+                .await
+            }
+            Err(e) => Err(e),
+        };
+        match found {
+            Ok(retrieval) => {
+                record_graph_query_for_caller_root(
+                    store,
+                    namespace,
+                    "neurostrata_memories_for_file",
+                    path,
+                    project_root,
+                    text_arg("session_id"),
+                )
+                .await;
+                for hit in &retrieval.hits {
+                    // Keyed on the text the agent reads, so a banner added
+                    // later (deprecated) sends the memory again.
+                    let mut row = presented_memory_value(hit);
+                    let key =
+                        delivery_key(&hit.id, row["content"].as_str().unwrap_or(&hit.content));
+                    if scope
+                        .as_ref()
+                        .is_some_and(|scope| delivered.is_delivered(scope, &key))
+                    {
+                        if !already_delivered.contains(&hit.id) {
+                            already_delivered.push(hit.id.clone());
+                        }
+                        continue;
+                    }
+                    row["delivery_key"] = serde_json::json!(key);
+                    rows.push(row);
+                }
+            }
+            // Named in the reply, never dropped without a word.
+            Err(e) => entry["error"] = serde_json::json!(format!("{e:#}")),
+        }
+        files.push(entry);
+        per_file.push(rows);
+    }
+    // Every file's first memory, then every file's second; a memory that
+    // governs two touched files is dealt once, for the first.
+    let mut owner: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    let mut dealt: Vec<Value> = Vec::new();
+    let depth = per_file.iter().map(Vec::len).max().unwrap_or(0);
+    for turn in 0..depth {
+        for (n, rows) in per_file.iter().enumerate() {
+            if let Some(row) = rows.get(turn) {
+                let id = row["id"].as_str().unwrap_or_default().to_string();
+                if !owner.contains_key(&id) {
+                    owner.insert(id, n);
+                    dealt.push(row.clone());
+                }
+            }
+        }
+    }
+    let max_chars = arguments
+        .get("max_bytes")
+        .and_then(Value::as_u64)
+        .map_or(FILE_TOUCH_MAX_CHARS, |n| n as usize);
+    // The budget covers what the plugin shows: a heading per file, the
+    // whole lines, the pointer lines and, when something is left out, one
+    // bounded overflow line.
+    let units = |s: &str| s.encode_utf16().count();
+    let headings: usize = files
+        .iter()
+        .zip(&per_file)
+        .filter(|(_, rows)| !rows.is_empty())
+        .map(|(entry, _)| {
+            let label = entry
+                .get("resolved_path")
+                .or_else(|| entry.get("path"))
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            "[NeuroStrata Governing Memories for ]
+"
+            .len()
+                + units(label)
+        })
+        .sum();
+    // The overflow line gets what is left of the budget, up to its cap.
+    let overflow_chars = if !not_looked_up.is_empty() {
+        FILE_TOUCH_OVERFLOW_CHARS.min(max_chars.saturating_sub(headings))
+    } else {
+        0
+    };
+    let budget = max_chars
+        .saturating_sub(headings)
+        .saturating_sub(overflow_chars);
+    // A memory goes whole only with room left for the pointer of every
+    // memory after it, so the lines stay within the budget; every memory
+    // left out keeps its pointer, past the budget only when the pointers
+    // alone exceed it: a rule the agent cannot see must still be named.
+    let (whole, pointers) = split_whole_within(dealt, budget);
+    let file_of = |row: &Value| owner[row["id"].as_str().unwrap_or_default()];
+    let mut sent: Vec<String> = Vec::new();
+    for row in whole {
+        sent.extend(row["delivery_key"].as_str().map(String::from));
+        let entry = &mut files[file_of(&row)];
+        if let Some(memories) = entry["memories"].as_array_mut() {
+            memories.push(row);
+        }
+    }
+    for row in pointers {
+        let entry = &mut files[file_of(&row)];
+        let pointer = not_shown_entry(&row, entry["path"].as_str().unwrap_or_default());
+        if let Some(not_shown) = entry["not_shown"].as_array_mut() {
+            not_shown.push(pointer);
+        }
+    }
+    let mut reply = serde_json::json!({"files": files});
+    if !not_looked_up.is_empty() {
+        let note = format!(
+            "[NeuroStrata] {} more files not looked up (at most {FILE_TOUCH_MAX_FILES} per call): {}. Call neurostrata_memories_for_file for each file.",
+            not_looked_up.len(),
+            not_looked_up.join(", ")
+        );
+        let mut cut = String::new();
+        for c in note.chars() {
+            if units(&cut) + c.len_utf16() + 1 > overflow_chars {
+                break;
+            }
+            cut.push(c);
+        }
+        if !cut.is_empty() {
+            reply["overflow"] = serde_json::json!(cut);
+        }
+    }
+    if let (Some(scope), Some(epoch)) = (&scope, epoch) {
+        // A caller that gives up waiting names this request in
+        // forget_request, so a reply that never arrived is not recorded.
+        // A call the guard may still deny (pending) holds its keys back
+        // from suppressing other calls until it is settled; it always has
+        // a request id (checked above).
+        delivered.record(scope, Some(epoch), request, pending, &sent);
+        reply["already_delivered"] = serde_json::json!(already_delivered);
+    }
+    reply.to_string()
+}
+
+/// A memory row as recall tools send it: the hit with the deprecation and
+/// boundary presentation attached and any banner added to its content.
+fn presented_memory_value(hit: &crate::graph_read::memories_for_file::MemoryHit) -> Value {
+    let mut value = serde_json::to_value(hit).unwrap_or(Value::Null);
+    crate::rdf::provenance::attach_presentation(&mut value, &hit.metadata, "content");
+    value
 }
 
 // Optional proxy helper to keep backwards compat with the stdio loop
@@ -3194,29 +3841,217 @@ pub async fn start_mcp_proxy(origin: DaemonOrigin) -> io::Result<()> {
 /// paths. Stored memories are read as they are, never rewritten. Fails only
 /// when the registered root cannot be read and nothing else constrains an
 /// absolute path (see [`registry_root_for_lookup`]).
+///
+/// `marker` is the path's project marker ([`lookup_marker`]); its spelling
+/// goes first. The second element is one line for the reply about the
+/// marker, when there is something to say, given whether the lookup
+/// succeeded or not (see [`marker_use`]).
 async fn lookup_path_for(
     store: &Arc<dyn VectorStore>,
     namespace: &str,
     path: &str,
     project_root: Option<&str>,
-) -> anyhow::Result<(crate::paths::LookupPath, Vec<String>)> {
-    let registry_root = registry_root_for_lookup(
-        crate::registry::cached_project_root(store, namespace).await,
-        namespace,
-        path,
-        project_root,
-    )?;
-    Ok(lookup_path_with_registry_root(
+    marker: &LookupMarker,
+) -> (
+    anyhow::Result<(crate::paths::LookupPath, Vec<String>)>,
+    Option<String>,
+) {
+    let read = crate::registry::cached_project_root(store, namespace).await;
+    let read_ok = read.is_ok();
+    let registry_root = match registry_root_for_lookup(read, namespace, path, project_root) {
+        Ok(root) => root,
+        Err(e) => return (Err(e), marker.note.clone()),
+    };
+    let used = marker_use(marker, registry_root.as_deref(), read_ok, namespace);
+    let found = lookup_path_with_registry_root(
         path,
         project_root,
         registry_root.as_deref(),
-    )?)
+        used.spelling,
+        MarkerOrder::First,
+    )
+    .map_err(anyhow::Error::from);
+    (found, used.note)
+}
+
+/// What the project marker of a looked-up path means for the lookup (spec
+/// 6.2): the marker when it names the call's namespace, else at most one
+/// line for the reply (an unreadable marker, a marker of another namespace,
+/// or a marker whose namespace could not be checked). Nothing for a
+/// relative path or a path without a marker.
+#[derive(Default)]
+struct LookupMarker {
+    found: Option<crate::root_marker::FoundMarker>,
+    note: Option<String>,
+    /// A marker file was found for the path, valid or not, so the
+    /// "no marker" hint does not apply.
+    exists: bool,
+}
+
+/// [`LookupMarker`] for `path`: the marker's namespace is matched with
+/// [`resolve_namespace`]'s case rules ([`marker_owner`]).
+async fn lookup_marker(store: &Arc<dyn VectorStore>, namespace: &str, path: &str) -> LookupMarker {
+    if !crate::paths::is_absolute_any(path) {
+        return LookupMarker::default();
+    }
+    match crate::root_marker::find_root_marker(std::path::Path::new(path)) {
+        Ok(None) => LookupMarker::default(),
+        Err((file, reason)) => LookupMarker {
+            found: None,
+            note: Some(format!(
+                "Warning: {} could not be read ({reason}); the lookup ignored it",
+                file.display()
+            )),
+            exists: true,
+        },
+        Ok(Some(found)) => {
+            let file = found.marker_dir().join(".NeuroStrata").join("config.json");
+            match marker_owner(store, namespace, &found.config.namespace).await {
+                MarkerOwner::Same => LookupMarker {
+                    found: Some(found),
+                    note: None,
+                    exists: true,
+                },
+                MarkerOwner::Other(owner) => LookupMarker {
+                    found: None,
+                    note: Some(format!(
+                        "{path} belongs to namespace {owner} ({}); these results are from {namespace}",
+                        file.display()
+                    )),
+                    exists: true,
+                },
+                MarkerOwner::Unknown(e) => LookupMarker {
+                    found: None,
+                    note: Some(format!(
+                        "Warning: could not check whether namespace {} in {} is {namespace} ({e}); the lookup ignored the marker",
+                        found.config.namespace,
+                        file.display()
+                    )),
+                    exists: true,
+                },
+            }
+        }
+    }
+}
+
+/// Whose a marker is, for [`marker_owner`].
+enum MarkerOwner {
+    /// The marker names the call's namespace.
+    Same,
+    /// The namespace that owns the marker.
+    Other(String),
+    /// The namespaces could not be listed, so a marker that differs only in
+    /// case could be either.
+    Unknown(String),
+}
+
+/// Whether a marker naming `marker_ns` names `namespace` under
+/// [`resolve_namespace`]'s case rules: case does not matter, but a stored
+/// namespace spelled exactly as the marker is that namespace. A failed
+/// namespace listing is never taken as "the same namespace".
+async fn marker_owner(
+    store: &Arc<dyn VectorStore>,
+    namespace: &str,
+    marker_ns: &str,
+) -> MarkerOwner {
+    if marker_ns == namespace {
+        return MarkerOwner::Same;
+    }
+    if marker_ns.eq_ignore_ascii_case(namespace) {
+        return match store.list_namespaces().await {
+            Ok(known) if known.iter().any(|k| k == marker_ns) => {
+                MarkerOwner::Other(marker_ns.to_string())
+            }
+            Ok(_) => MarkerOwner::Same,
+            Err(e) => MarkerOwner::Unknown(format!("{e:#}")),
+        };
+    }
+    MarkerOwner::Other(resolve_namespace(store, marker_ns).await)
+}
+
+/// Where the marker's spelling goes among a lookup's forms (spec 6.2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MarkerOrder {
+    /// First, as the lookup's primary path: memories_for_file and
+    /// context_plan, which merge the hits of every form.
+    First,
+    /// After today's forms: `related` traverses from the first form that
+    /// matches a node, so the marker spelling only adds a fallback there.
+    Last,
+}
+
+/// The marker's effect on one lookup once the cached root is read.
+struct MarkerUse<'a> {
+    /// The marker whose spelling joins the lookup.
+    spelling: Option<&'a crate::root_marker::FoundMarker>,
+    /// One line for the reply.
+    note: Option<String>,
+}
+
+/// [`MarkerUse`] for `marker`: its spelling applies only when its root is
+/// the namespace's cached root (`registry_root`). Otherwise the note says
+/// to compare them; when the cached root could not be read (`read_ok`
+/// false) there is nothing to compare, so no note.
+fn marker_use<'a>(
+    marker: &'a LookupMarker,
+    registry_root: Option<&str>,
+    read_ok: bool,
+    namespace: &str,
+) -> MarkerUse<'a> {
+    let Some(found) = marker.found.as_ref() else {
+        return MarkerUse {
+            spelling: None,
+            note: marker.note.clone(),
+        };
+    };
+    if crate::paths::marker_root_is_cached_root(found, registry_root) {
+        return MarkerUse {
+            spelling: Some(found),
+            note: None,
+        };
+    }
+    if !read_ok {
+        tracing::warn!(
+            "the cached root of {namespace} could not be read; the project marker at {} was not used",
+            found.root.display()
+        );
+        return MarkerUse {
+            spelling: None,
+            note: None,
+        };
+    }
+    // The root as it was compared: a worktree's in its main checkout.
+    let compared = crate::root_marker::in_main_checkout(&found.root);
+    let note = match registry_root {
+        Some(cached) => format!(
+            "The project marker root {} is not the cached root of {namespace} ({cached}): run `neurostrata-mcp root show` to compare them",
+            compared.display(),
+        ),
+        None => format!(
+            "The project marker root {} is not the cached root of {namespace} (none): run `neurostrata-mcp hooks install` in the project to set it",
+            compared.display(),
+        ),
+    };
+    MarkerUse {
+        spelling: None,
+        note: Some(note),
+    }
+}
+
+/// Log a marker note for a tool whose reply has no place for it
+/// (context_plan, related).
+fn log_marker_note(tool: &str, note: Option<&str>) {
+    if let Some(note) = note {
+        tracing::warn!("{tool}: {note}");
+    }
 }
 
 fn lookup_path_with_registry_root(
     path: &str,
     project_root: Option<&str>,
     registry_root: Option<&str>,
+    marker: Option<&crate::root_marker::FoundMarker>,
+    order: MarkerOrder,
 ) -> Result<(crate::paths::LookupPath, Vec<String>), crate::paths::UnresolvablePathError> {
     let resolved = crate::paths::resolve_in_scope_forms(
         path,
@@ -3224,7 +4059,29 @@ fn lookup_path_with_registry_root(
         registry_root,
         crate::paths::PathResolutionScope::File,
     )?;
-    Ok((resolved.lookup, resolved.forms))
+    let Some(found) = marker else {
+        return Ok((resolved.lookup, resolved.forms));
+    };
+    let (lookup, forms) = match order {
+        MarkerOrder::First => {
+            let lookup = crate::paths::with_marker_spelling(resolved.lookup, path, found);
+            let mut forms = vec![lookup.path.clone()];
+            forms.extend(resolved.forms);
+            (lookup, forms)
+        }
+        MarkerOrder::Last => {
+            let marked = crate::paths::with_marker_spelling(resolved.lookup.clone(), path, found);
+            let mut forms = resolved.forms;
+            forms.push(marked.path);
+            (resolved.lookup, forms)
+        }
+    };
+    let mut seen = std::collections::HashSet::new();
+    let forms = forms
+        .into_iter()
+        .filter(|f| seen.insert(crate::parser::ingest::normalize_node_path(f)))
+        .collect();
+    Ok((lookup, forms))
 }
 
 /// The `source` a rule without one gets from its `location`: the path
@@ -3342,7 +4199,8 @@ fn merge_spelling_results(
 
 /// `memories_for_file` over every spelling in `forms`, as one logical query:
 /// the store collects raw candidates per spelling, merges/ranks/dedups them
-/// globally, caps to `limit`, and enriches bridges exactly once.
+/// globally, caps to `limit`, and enriches bridges exactly once when
+/// `with_bridges` is set.
 #[allow(clippy::too_many_arguments)]
 async fn memories_for_forms(
     store: &crate::store::LadybugStore,
@@ -3354,19 +4212,35 @@ async fn memories_for_forms(
     memory_types: &[String],
     exclude_ids: &[String],
     limit: usize,
+    with_bridges: bool,
 ) -> anyhow::Result<crate::store::ladybug::MultiFormMemoryRetrieval> {
-    store
-        .memories_for_file_forms(
-            namespace,
-            source,
-            forms,
-            symbol,
-            include_ancestors,
-            memory_types,
-            exclude_ids,
-            limit,
-        )
-        .await
+    if with_bridges {
+        store
+            .memories_for_file_forms(
+                namespace,
+                source,
+                forms,
+                symbol,
+                include_ancestors,
+                memory_types,
+                exclude_ids,
+                limit,
+            )
+            .await
+    } else {
+        store
+            .memories_for_file_forms_without_bridges(
+                namespace,
+                source,
+                forms,
+                symbol,
+                include_ancestors,
+                memory_types,
+                exclude_ids,
+                limit,
+            )
+            .await
+    }
 }
 
 /// Union of AST neighborhood results across all equivalent path spellings.
@@ -3636,6 +4510,154 @@ async fn ast_neighborhood_for_forms(
     merge_ast_neighborhood_results(results)
 }
 
+/// Session attributed to a dispatch receipt: the caller's id when it supplied
+/// one, else the process-local fallback.
+fn receipt_session(args: Option<&Value>) -> String {
+    crate::task::caller_session_id(
+        args.and_then(|a| a.get("session_id"))
+            .and_then(Value::as_str),
+    )
+    .unwrap_or_else(crate::task::current_session_id)
+}
+
+/// Stamp one graph-first lookup on the caller's own in-progress task.
+///
+/// The shared recorder attributes a lookup to the lowest-id in-progress row in
+/// the namespace. With two worktrees active that credits the wrong task, so
+/// resolve the row pinned to `caller_root` (and the caller's session) first and
+/// update only that row. The `queries[]` ledger row still goes through the
+/// shared recorder, which preserves #383's pre-commit ledger contract.
+async fn record_graph_query_for_caller_root(
+    store: &Arc<dyn VectorStore>,
+    namespace: &str,
+    tool_name: &str,
+    query_hint: &str,
+    caller_root: Option<&str>,
+    caller_session: Option<&str>,
+) {
+    // A search hint is free text: redact it before it is stamped into the
+    // task's recent_queries or the session ledger, so a pasted credential
+    // cannot survive either write. The redacted form is what gets recorded,
+    // mirroring the task-side recorder.
+    let hint = crate::secrets::redact(query_hint).0;
+    if check_namespace_arg(namespace).is_err() {
+        return;
+    }
+    // Legacy queries[] row (+ test ledger entry) without a counter bump.
+    crate::task::record_session_query_path(
+        store,
+        namespace,
+        tool_name,
+        query_hint,
+        caller_root,
+        caller_session,
+    )
+    .await;
+
+    let ns = resolve_namespace(store, namespace).await;
+    let Ok(rows) = store.list(&ns, None, Some("task")).await else {
+        return;
+    };
+    let now = chrono::Utc::now().timestamp();
+    let is_active = |r: &SearchResult| {
+        crate::task::gate::is_task(r)
+            && !crate::task::gate::is_retired(&r.payload.metadata, now)
+            && crate::task::gate::task_status(r) == crate::task::machine::Status::InProgress
+    };
+    let root = caller_root.map(str::trim).filter(|s| !s.is_empty());
+    // A lookup that names its session is credited to that session's own task
+    // (the one resolver), or to none; without a session: root > lowest id.
+    // The last tier keeps the one-task (no worktree stamped) case working.
+    let session = crate::task::caller_session_id(caller_session);
+    let chosen = match session.as_deref() {
+        Some(session_id) => {
+            let caller = crate::task::resolve::Caller {
+                session_id,
+                folder: root,
+                agent_id: None,
+            };
+            let own = crate::task::resolve::active_task_for(&rows, &caller, &is_active);
+            // A lookup credited to the holder's task is working on it, so it
+            // may revive (P2-6); the folder binds the renewal (P2-9).
+            if let Some(row) =
+                own.filter(|r| crate::task::resolve::renewal_due(r, &caller, now, true))
+            {
+                crate::task::resolve::renew_seen_at(
+                    store, &ns, &row.id, session_id, now, root, true,
+                )
+                .await;
+            }
+            own
+        }
+        None => root
+            .and_then(|w| {
+                rows.iter()
+                    .find(|r| is_active(r) && crate::task::gate::task_in_worktree(r, w))
+            })
+            .or_else(|| {
+                rows.iter()
+                    .filter(|r| is_active(r))
+                    .min_by(|a, b| a.id.cmp(&b.id))
+            }),
+    };
+    let Some(chosen) = chosen else {
+        return;
+    };
+    let task_id = chosen.id.clone();
+
+    static STAMP_LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
+    let _guard = STAMP_LOCK
+        .get_or_init(|| tokio::sync::Mutex::new(()))
+        .lock()
+        .await;
+
+    // Re-read under the lock and re-check the state; the task may have left
+    // in_progress while the lookup ran.
+    if let Ok(Some((vec, mut payload))) = store.get(&ns, &task_id).await {
+        {
+            let Some(task_obj) = payload
+                .metadata
+                .get_mut("task")
+                .and_then(|v| v.as_object_mut())
+            else {
+                return;
+            };
+            if task_obj.get("status").and_then(|v| v.as_str())
+                != Some(crate::task::machine::Status::InProgress.as_str())
+            {
+                return;
+            }
+            let count = task_obj
+                .get("graph_queries_count")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(0)
+                + 1;
+            task_obj.insert("graph_queries_count".to_string(), json!(count));
+            task_obj.insert("graph_queried".to_string(), json!(true));
+            let mut recent: Vec<String> = task_obj
+                .get("recent_queries")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|x| x.as_str().map(String::from))
+                        .collect()
+                })
+                .unwrap_or_default();
+            recent.push(format!(
+                "{}:{}",
+                tool_name,
+                hint.chars().take(80).collect::<String>()
+            ));
+            if recent.len() > 10 {
+                let drop_n = recent.len() - 10;
+                recent.drain(0..drop_n);
+            }
+            task_obj.insert("recent_queries".to_string(), json!(recent));
+        }
+        let _ = store.upsert(&ns, &task_id, vec, payload).await;
+    }
+}
+
 /// The `neurostrata_memories_for_file` handler. Returns a JSON object carrying
 /// `memories` (possibly empty) and `unsupported` -- an explicit flag, because a
 /// backend without graph-read must never be mistaken for "no rules apply".
@@ -3650,6 +4672,19 @@ async fn handle_memories_for_file(arguments: Value, store: Arc<dyn VectorStore>)
         Some(p) => p,
         None => return "Missing 'path' parameter.".to_string(),
     };
+    // A successful lookup stamps this path into the caller's task metadata.
+    // Judge it before the lookup and the stamp so a secret-bearing path is
+    // refused rather than persisted in recent_queries.
+    if let Some(rejection) =
+        crate::secrets::scan_entry_point(path, &serde_json::Value::Null, "memories_for_file")
+    {
+        return rejection.to_string();
+    }
+    if let Err(e) = check_namespace_arg(namespace) {
+        return e;
+    }
+    // Issue #514: resolve case-variant namespaces before lookup_marker,
+    // lookup_path_for, memories_for_forms, and ast_neighborhood_for_forms.
     let namespace = resolve_namespace(&store, namespace).await;
 
     // Spec §6 R6.2: no pre-dispatch ledger write here. Receipts for this tool
@@ -3696,7 +4731,10 @@ async fn handle_memories_for_file(arguments: Value, store: Arc<dyn VectorStore>)
     // being touched. The root found here only relativizes the path -- it is
     // never used as `source`, so a worktree that was never ingested cannot pin
     // an empty generation.
-    let (lookup, forms) = match lookup_path_for(&store, &namespace, path, project_root).await {
+    let marker = lookup_marker(&store, &namespace, path).await;
+    let (found, marker_note) =
+        lookup_path_for(&store, &namespace, path, project_root, &marker).await;
+    let (lookup, forms) = match found {
         Ok(found) => found,
         Err(e) => {
             let graph_read = crate::traits::VectorStore::as_any(store.as_ref())
@@ -3718,10 +4756,17 @@ async fn handle_memories_for_file(arguments: Value, store: Arc<dyn VectorStore>)
                 response["resolved_from"] =
                     serde_json::json!(crate::paths::RootSource::Outside.as_str());
             }
+            if let Some(note) = marker_note {
+                response["root_hint"] = serde_json::Value::String(note);
+            }
             return response.to_string();
         }
     };
     let original_path = path;
+    // The post-dispatch receipt recorder writes `events[]` only (digests, no
+    // path string). The legacy `queries[]` row and task counter belong to this
+    // lookup, so keep the trait object before the downcast shadows `store`.
+    let ledger_store = store.clone();
 
     // The graph-read capability is optional per backend: only LadybugStore
     // implements it (spec §4.6). Anything else answers `unsupported` -- never
@@ -3750,28 +4795,68 @@ async fn handle_memories_for_file(arguments: Value, store: Arc<dyn VectorStore>)
         &memory_types,
         &exclude_ids,
         limit,
+        true,
     )
     .await
     {
         Ok(retrieval) => {
+            // §3d Graph-First: every successful lookup records the exact path
+            // in queries[] and increments the *caller's* active task's
+            // graph_queries_count so the pre-commit recorded-lookup check sees
+            // it. The post-dispatch events[] receipt alone cannot -- it keeps
+            // digests, not paths. Attribute by caller_root/session so another
+            // worktree's in-progress task is never credited with this lookup.
+            let caller_session = arguments.get("session_id").and_then(Value::as_str);
+            record_graph_query_for_caller_root(
+                &ledger_store,
+                &namespace,
+                "neurostrata_memories_for_file",
+                original_path,
+                project_root,
+                caller_session,
+            )
+            .await;
             let hits = retrieval.hits;
             // Capability C: attach the shared deprecation/boundary presentation
             // to every governed-memory row before it leaves this surface.
             // MemoryHit is a typed struct; decorate its serialized form so the
             // structured fields appear in the JSON answer without changing the
             // ranking struct.
-            let mut memory_values: Vec<serde_json::Value> = Vec::with_capacity(hits.len());
-            for hit in &hits {
-                let mut value = serde_json::to_value(hit).unwrap_or(serde_json::Value::Null);
-                crate::rdf::provenance::attach_presentation(&mut value, &hit.metadata, "content");
-                memory_values.push(value);
-            }
+            let memory_values: Vec<serde_json::Value> =
+                hits.iter().map(presented_memory_value).collect();
+            // `max_chars` bounds the text of the reply without cutting a
+            // memory: the ones that do not fit, counted as sent (banner
+            // included), come back as pointers in `not_shown`. Without it
+            // every memory is sent whole, as before.
+            let max_chars = arguments
+                .get("max_chars")
+                .and_then(|v| v.as_u64())
+                .map(|n| n as usize);
+            let (memory_values, not_shown) = match max_chars {
+                Some(max) => {
+                    crate::graph_read::memories_for_file::split_whole_within(memory_values, max)
+                }
+                None => (memory_values, Vec::new()),
+            };
             let hit_ids: Vec<String> = hits.iter().map(|h| h.id.clone()).collect();
             let mut response = serde_json::json!({
                 "memories": memory_values,
                 "unsupported": false,
                 "path": original_path,
             });
+            if max_chars.is_some() {
+                response["not_shown"] = serde_json::Value::Array(
+                    not_shown
+                        .iter()
+                        .map(|hit| {
+                            crate::graph_read::memories_for_file::not_shown_entry(
+                                hit,
+                                original_path,
+                            )
+                        })
+                        .collect(),
+                );
+            }
             if retrieval.candidate_truncated {
                 response["candidate_truncated"] = serde_json::json!(true);
             }
@@ -3780,6 +4865,19 @@ async fn handle_memories_for_file(arguments: Value, store: Arc<dyn VectorStore>)
             if lookup.source != crate::paths::RootSource::Relative {
                 response["resolved_path"] = serde_json::Value::String(lookup.path.clone());
                 response["resolved_from"] = serde_json::json!(lookup.source.as_str());
+            }
+            let no_marker_hint = || {
+                (!marker.exists)
+                    .then(|| {
+                        crate::root_marker::no_marker_hint(
+                            &namespace,
+                            std::path::Path::new(original_path),
+                        )
+                    })
+                    .flatten()
+            };
+            if let Some(hint) = marker_note.or_else(no_marker_hint) {
+                response["root_hint"] = serde_json::Value::String(hint);
             }
             let include_ast_edges = arguments
                 .get("include_ast_edges")
@@ -3955,10 +5053,58 @@ async fn handle_related(arguments: Value, store: Arc<dyn VectorStore>) -> String
         Some(n) => n,
         None => return "Missing 'id' parameter.".to_string(),
     };
+    // The caller namespace is checked strictly before resolve_namespace
+    // consults the catalog. A file-path seed is resolved by the path resolver
+    // below, so memory-id validation must wait until that step has run.
+    if let Err(e) = check_namespace_arg(namespace) {
+        return e;
+    }
     let original_seed = seed;
+    let seed_is_path = is_file_path_seed(seed);
+    // A memory/task seed is an address, not a path, so it is checked before
+    // resolve_namespace consults the catalog. File-path seeds are validated by
+    // the path resolver below, which is the only thing that can judge them.
+    if !seed_is_path {
+        if let Err(e) = crate::domain::validate_id_for_read(seed) {
+            return e.to_string();
+        }
+    }
     let namespace = resolve_namespace(&store, namespace).await;
+    // A qualified seed names its owner; a foreign prefix must not be looked up
+    // (or traversed) through this namespace.
+    if !seed_is_path {
+        if let Err(e) = crate::domain::validate_id_for_namespace(seed, &namespace) {
+            return e.to_string();
+        }
+    }
     let store_for_meta = store.clone();
     let project_root = arguments.get("project_root").and_then(|v| v.as_str());
+
+    // A memory/task seed may name a row an older release stored under a
+    // noncanonical spelling. Resolve canonical-first with a raw fallback so
+    // traversal starts at the row that exists, not at a spelling that would
+    // return an empty page.
+    let effective_seed = if seed_is_path {
+        None
+    } else {
+        match lookup_effective_row(store.as_ref(), &namespace, seed).await {
+            Ok(Some((effective, _, _))) if effective != seed => Some(effective),
+            Ok(_) => None,
+            Err(e) => {
+                return serde_json::json!({
+                    "nodes": [],
+                    "edges": [],
+                    "evidence": [],
+                    "total": 0,
+                    "truncated": false,
+                    "unsupported": false,
+                    "seed": original_seed,
+                    "error": e.to_string(),
+                })
+                .to_string();
+            }
+        }
+    };
 
     let relations: Vec<String> = match arguments.get("relations") {
         Some(Value::Array(arr)) => arr
@@ -4045,6 +5191,10 @@ async fn handle_related(arguments: Value, store: Arc<dyn VectorStore>) -> String
     // Every failure below is fail closed: the traversal is never entered.
     let mut traversal_seed = original_seed.to_string();
     let mut resolved_seed_opt: Option<String> = None;
+    if let Some(effective) = effective_seed {
+        traversal_seed = effective.clone();
+        resolved_seed_opt = Some(effective);
+    }
     if is_file_path_seed(original_seed) {
         let registry_root =
             match crate::registry::cached_project_root(&store_for_meta, &namespace).await {
@@ -4063,10 +5213,15 @@ async fn handle_related(arguments: Value, store: Arc<dyn VectorStore>) -> String
                     .to_string();
                 }
             };
+        let marker = lookup_marker(&store_for_meta, &namespace, original_seed).await;
+        let used = marker_use(&marker, registry_root.as_deref(), true, &namespace);
+        log_marker_note("related", used.note.as_deref());
         let forms = match lookup_path_with_registry_root(
             original_seed,
             project_root,
             registry_root.as_deref(),
+            used.spelling,
+            MarkerOrder::Last,
         ) {
             Ok((_, forms)) => forms,
             Err(e) => {
@@ -4500,6 +5655,23 @@ fn payload_fallback_hash(
     crate::learning::observation::PayloadHash(format!("sha256:{}", hex::encode(hasher.finalize())))
 }
 
+/// Which rows a memory is checked against for duplicates: procedures against
+/// procedures with the same trigger, everything else against domain memories.
+fn dedup_scope(payload: &MemoryPayload) -> crate::traits::DedupCandidateScope {
+    use crate::traits::DedupCandidateScope;
+    if payload.memory_type == "procedure" {
+        let trigger = payload
+            .metadata
+            .get("trigger")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        DedupCandidateScope::Procedure { trigger }
+    } else {
+        DedupCandidateScope::Domain
+    }
+}
+
 /// The write half of add_memory: init, embed, dedup check, upsert.
 /// task_complete's inline extraction runs this same pipeline (section 3.2,
 /// path 3) and the error strings stay identical across both callers.
@@ -4512,7 +5684,7 @@ pub(crate) async fn embed_dedup_and_upsert(
 ) -> Result<crate::judgment::policy::MemoryWriteReport, String> {
     use crate::judgment::canonical::canonical_duplicate_key;
     use crate::judgment::policy::{DedupDecision, DedupHint, MemoryWriteReport};
-    use crate::traits::{DedupCandidateScope, RawDistanceQuery};
+    use crate::traits::RawDistanceQuery;
 
     store.init(namespace).await.map_err(|e| {
         // The store's data-bearing identity refusal is
@@ -4533,18 +5705,7 @@ pub(crate) async fn embed_dedup_and_upsert(
     let incoming_key = canonical_duplicate_key(namespace, payload)
         .map_err(|e| format!("Failed to compute canonical key: {}", e))?;
 
-    // Determine scope.
-    let scope = if payload.memory_type == "procedure" {
-        let trigger = payload
-            .metadata
-            .get("trigger")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string();
-        DedupCandidateScope::Procedure { trigger }
-    } else {
-        DedupCandidateScope::Domain
-    };
+    let scope = dedup_scope(payload);
 
     let incoming_is_attempt = crate::attempt::is_failed_attempt(&payload.metadata);
 
@@ -4652,6 +5813,10 @@ pub(crate) async fn embed_dedup_and_upsert(
         }
     }
 
+    // Pair features for the top duplicate, captured with the observation so
+    // the trainer never has to re-derive them from payload hashes.
+    let mut top_pair_features: Option<[f32; 6]> = None;
+
     // Raw-distance candidates (model judgment path).
     if let Some(checker) = dedup {
         let limit = checker.config.max_candidates.max(1);
@@ -4702,6 +5867,21 @@ pub(crate) async fn embed_dedup_and_upsert(
                 if let Some(duplicates) = checker.check_duplicates(payload, &search_results).await {
                     if !duplicates.is_empty() {
                         let dup = &duplicates[0];
+                        if let Some(candidate) = search_results
+                            .iter()
+                            .find(|c| c.id == dup.existing_memory_id)
+                        {
+                            // Record features with the same tokenizer scoring
+                            // used, so the trainer never learns from a
+                            // different tokenization than the scorer produces.
+                            let pair_tokenizer = checker.pair_feature_tokenizer();
+                            top_pair_features =
+                                Some(crate::judgment::laya_onnx::compute_pair_features(
+                                    payload,
+                                    candidate,
+                                    pair_tokenizer.as_deref(),
+                                ));
+                        }
                         let raw_dist = filtered
                             .iter()
                             .find(|c| c.id == dup.existing_memory_id)
@@ -4857,6 +6037,7 @@ pub(crate) async fn embed_dedup_and_upsert(
                     result_memory_id: Some(new_id.clone()),
                     input_payload_hash,
                     candidates: std::mem::take(&mut observed_candidates),
+                    pair_features: top_pair_features,
                     embedder_id: emb.embedder_id().to_string(),
                     embedder_dimensions: emb.dimensions(),
                     selected_provider,
@@ -4905,12 +6086,21 @@ async fn handle_add_memory(
         Some(n) => n,
         None => return "ERROR [NAMESPACE]: 'namespace' is missing. You MUST explicitly provide the specific project namespace. NEVER default to 'global' unless instructed.".to_string(),
     };
+    // Format validation must precede any store access: resolve_namespace lists
+    // the catalog, so a rejected namespace would otherwise reach the store.
+    if let Err(e) = crate::domain::validate_namespace(namespace) {
+        return e.to_string();
+    }
+    if let Some(id) = arguments.get("id").and_then(|v| v.as_str()) {
+        if let Err(e) = crate::domain::validate_id(id) {
+            return e.to_string();
+        }
+    }
+    if let Err(e) = check_namespace_arg(namespace) {
+        return e;
+    }
     let namespace = resolve_namespace(&store, namespace).await;
     let namespace = namespace.as_str();
-
-    if namespace.contains('/') || namespace.contains('\\') {
-        return "ERROR [NAMESPACE]: The namespace cannot be a file path. It must be the exact project name (e.g., 'NeuroStrata'). Do not use slashes.".to_string();
-    }
 
     if namespace != "global" {
         if let Some(project_root) = arguments.get("project_root").and_then(|r| r.as_str()) {
@@ -4978,6 +6168,14 @@ async fn handle_add_memory(
     // Secret scan: content + metadata (recursive) before any processing.
     if let Some(rejection) = crate::secrets::scan_entry_point(content, &metadata, "add_memory") {
         return rejection.to_string();
+    }
+
+    // Caller-supplied exact_edge_targets/vault_source must not suppress AC4
+    // precheck or impersonate trusted vault provenance. Only the trusted
+    // internal vault-sync path may set these on its own rows.
+    if let Some(obj) = metadata.as_object_mut() {
+        obj.remove("exact_edge_targets");
+        obj.remove("vault_source");
     }
 
     if let Some(locations) = arguments.get("locations").and_then(|l| l.as_array()) {
@@ -5195,6 +6393,7 @@ async fn handle_add_memory(
             }
         }
 
+        let hint_location = location.clone();
         let payload = MemoryPayload {
             content: content.to_string(),
             user_id: user_id.to_string(),
@@ -5269,11 +6468,43 @@ async fn handle_add_memory(
                     None => None,
                 };
 
-                // Exact reuse / blocked exact duplicate: no new row, no Created pulse.
+                // Exact reuse / blocked exact duplicate: no new row. A prior
+                // add may have stored the matched row and then failed its
+                // durable append, so re-emit for BOTH a reused row and a
+                // blocked exact duplicate -- a stored row must never stay
+                // unsynced just because this retry wrote nothing new.
                 let Some(upsert) = upsert else {
+                    let existing_id = linked_id
+                        .clone()
+                        .or_else(|| report.dedup_hint.as_ref().map(|h| h.candidate_id.clone()))
+                        .filter(|id| !id.is_empty());
+                    let reemit = matches!(
+                        decision,
+                        DedupDecision::LinkedExisting | DedupDecision::BlockedExact
+                    );
+                    if reemit {
+                        if let Some(id) = &existing_id {
+                            if let Err(err) = bus
+                                .emit_checked(
+                                    ThalamicPulse::Created {
+                                        id: id.clone(),
+                                        namespace: namespace.to_string(),
+                                        kind: payload.memory_type.clone(),
+                                    },
+                                    &RecursionToken::root(),
+                                )
+                                .await
+                            {
+                                return format!(
+                                    "Reused existing memory {}, but its durable sync record failed: {}. Nothing new was stored; retry after the outbox is healthy.",
+                                    id, err
+                                );
+                            }
+                        }
+                    }
                     return match decision {
                         DedupDecision::LinkedExisting => {
-                            let id = linked_id.unwrap_or_default();
+                            let id = existing_id.unwrap_or_default();
                             format!(
                                 "Reused existing memory for namespace: {}\nMemory ID: {}",
                                 namespace, id
@@ -5288,15 +6519,27 @@ async fn handle_add_memory(
                         _ => "Memory was not written.".to_string(),
                     };
                 };
-                // Emit site 1 only for a newly inserted memory.
-                bus.emit(
-                    ThalamicPulse::Created {
-                        id: upsert.id.clone(),
-                        namespace: namespace.to_string(),
-                        kind: payload.memory_type.clone(),
-                    },
-                    &RecursionToken::root(),
-                );
+                // Emit site 1 only for a newly inserted memory. Class M
+                // (Wave 3): this pulse is the memory's mesh sync record, so
+                // it goes through `emit_checked` -- a failed durable append
+                // fails the report rather than letting a stored memory claim
+                // a success its sync record never made.
+                if let Err(err) = bus
+                    .emit_checked(
+                        ThalamicPulse::Created {
+                            id: upsert.id.clone(),
+                            namespace: namespace.to_string(),
+                            kind: payload.memory_type.clone(),
+                        },
+                        &RecursionToken::root(),
+                    )
+                    .await
+                {
+                    return format!(
+                        "Stored memory {} in namespace {}, but its durable event record failed: {}. The write is not confirmed; the mesh may not see this memory until a later mutation or reconciliation.",
+                        upsert.id, namespace, err
+                    );
+                }
                 let mut msg = format!("Successfully added memory for namespace: {}", namespace);
                 msg.push_str(&format!("\nMemory ID: {}", upsert.id));
                 if adopted_governs {
@@ -5341,6 +6584,12 @@ async fn handle_add_memory(
                         shape_fields.join(", ")
                     ));
                 }
+                if let Some(hint) = add_memory_hint_path(&arguments, &hint_location)
+                    .as_deref()
+                    .and_then(|p| crate::root_marker::root_hint(namespace, p))
+                {
+                    msg.push_str(&format!("\n{hint}"));
+                }
                 // TASK NUDGE: advisory when a non-task/procedure memory's content
                 // carries task-shaped markers.
                 if memory_type != "task" && memory_type != "procedure" {
@@ -5359,6 +6608,20 @@ async fn handle_add_memory(
     } else {
         "Failed to verify existing namespaces.".to_string()
     }
+}
+
+/// The folder `add_memory`'s root hint is about: `project_root`, else an
+/// absolute `location`.
+fn add_memory_hint_path(arguments: &Value, location: &str) -> Option<std::path::PathBuf> {
+    arguments
+        .get("project_root")
+        .and_then(|r| r.as_str())
+        .filter(|r| !r.trim().is_empty())
+        .map(std::path::PathBuf::from)
+        .or_else(|| {
+            let location = std::path::Path::new(location);
+            location.is_absolute().then(|| location.to_path_buf())
+        })
 }
 
 /// What to tell an agent when this namespace still holds ids written before
@@ -5808,16 +7071,294 @@ fn active_task_graph_tool_names(
     crate::task::snapshot_readiness::graph_tools_from_ledger(&doc, active_task_ids)
 }
 
+/// The memory types the snapshot does not read in bulk: the ingested code
+/// graph and the guard event log. They are most of an ingested namespace (on
+/// one store 40k of 42k rows) and almost never feed the snapshot.
+const SNAPSHOT_BULK_TYPES: &[&str] = &["code_ast", "symbol", "file", "doc_section", "guard_event"];
+
+/// Metadata keys that let a row of `SNAPSHOT_BULK_TYPES` change the snapshot
+/// text: Golden Rules (pinned), stale warnings (stale_after), the top five
+/// (access_count) and the domain strap order (valid_from). A bulk row that
+/// mentions none of them is read only when `snapshot_rows_suffice` says the
+/// knowledge rows cannot decide the top five or the strap alone.
+const SNAPSHOT_BULK_KEYS: &[&str] = &["pinned", "stale_after", "access_count", "valid_from"];
+
+/// How `get_snapshot` reads the namespace. `Full` is the single whole-namespace
+/// listing the snapshot always made before; tests use it as the reference the
+/// narrow read must match.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum SnapshotRead {
+    Narrow,
+    #[cfg_attr(not(test), allow(dead_code))]
+    Full,
+}
+
+/// The rows the snapshot keeps from what it read, in place, and the registry
+/// row's domains: drop archived rows (unless asked for), mesh-conflicting rows
+/// and the registry row. Shared by every read so they all filter alike.
+fn snapshot_visible_rows(rows: &mut Vec<SearchResult>, include_archived: bool) -> Vec<String> {
+    if !include_archived {
+        rows.retain(|r| !crate::handlers::archive_memory::is_archived(&r.payload));
+    }
+    rows.retain(|r| !crate::synaptic_mesh::conflict::is_conflicting(&r.payload));
+    let registered_domains = rows
+        .iter()
+        .find(|r| crate::registry::is_registry_row(&r.payload.metadata))
+        .map(|r| crate::registry::registry_domains(&r.payload.metadata))
+        .unwrap_or_default();
+    rows.retain(|r| !crate::registry::is_registry_row(&r.payload.metadata));
+    registered_domains
+}
+
+/// Whether a row is still live at `now`, by the same retirement check search
+/// uses (`valid_to`, or a replacement named in `superseded_by`).
+fn snapshot_row_live(r: &SearchResult, now: i64) -> bool {
+    !crate::store::ladybug::is_retired_at(&r.payload.metadata, now)
+}
+
+fn snapshot_access_count(r: &SearchResult) -> i64 {
+    r.payload
+        .metadata
+        .get("access_count")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(0)
+}
+
+fn snapshot_valid_from(r: &SearchResult) -> i64 {
+    r.payload
+        .metadata
+        .get("valid_from")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(0)
+}
+
+/// The snapshot's top-five order: access_count descending, ties by id so the
+/// order does not depend on the store's read order.
+fn sort_snapshot_by_access_count(rows: &mut [SearchResult]) {
+    rows.sort_by(|a, b| {
+        snapshot_access_count(b)
+            .cmp(&snapshot_access_count(a))
+            .then_with(|| a.id.cmp(&b.id))
+    });
+}
+
+/// The domain strap's picks from `rows` (already in top-five order): at most
+/// three rows with a domain, newest valid_from first, never one of `top5_ids`,
+/// and at most two per domain in `recent_domain` mode.
+fn select_domain_strap<'a>(
+    rows: &'a [SearchResult],
+    top5_ids: &[String],
+    mode: &str,
+    requested_slugs: &[String],
+) -> Vec<&'a SearchResult> {
+    let mut candidates: Vec<&SearchResult> = rows
+        .iter()
+        .filter(|r| !top5_ids.contains(&r.id))
+        .filter(|r| {
+            !matches!(
+                r.payload.memory_type.as_str(),
+                "directory"
+                    | "file"
+                    | "markdown"
+                    | "freshness_flag"
+                    | "guard_event"
+                    | "task"
+                    | "procedure"
+            )
+        })
+        .filter(|r| !crate::domain::domain_keys(&r.payload.metadata).is_empty())
+        .collect();
+    if mode == "explicit" {
+        candidates.retain(|r| {
+            let keys = crate::domain::domain_keys(&r.payload.metadata);
+            keys.iter().any(|k| requested_slugs.contains(k))
+        });
+    }
+    candidates.sort_by(|a, b| {
+        snapshot_valid_from(b)
+            .cmp(&snapshot_valid_from(a))
+            .then_with(|| snapshot_access_count(b).cmp(&snapshot_access_count(a)))
+            .then_with(|| a.id.cmp(&b.id))
+    });
+
+    // Select at most 3, with per-domain cap 2 in recent_domain mode.
+    let mut selected: Vec<&SearchResult> = Vec::new();
+    let mut selected_domains: Vec<String> = Vec::new();
+    for r in candidates {
+        if selected.len() >= 3 {
+            break;
+        }
+        let slug = crate::domain::domain_keys(&r.payload.metadata)
+            .into_iter()
+            .next()
+            .unwrap_or_default();
+        if mode == "recent_domain" {
+            let count = selected_domains.iter().filter(|d| *d == &slug).count();
+            if count >= 2 {
+                continue;
+            }
+        }
+        selected.push(r);
+        selected_domains.push(slug);
+    }
+    selected
+}
+
+/// Whether rows read with `SNAPSHOT_BULK_TYPES` left out (apart from rows
+/// mentioning `SNAPSHOT_BULK_KEYS`) give the same top five and domain strap
+/// as the whole namespace. `rows` are the visible rows; the check leaves out
+/// retired rows itself.
+///
+/// A left-out row has no access_count and no valid_from, so it counts as 0
+/// for both. The top five cannot reach one when at least five rows outside
+/// community summaries have access_count above 0 (every such row was read).
+/// The strap cannot reach one when it fills all three places
+/// from rows with valid_from above 0, which sort before any left-out row.
+fn snapshot_rows_suffice(
+    rows: &[SearchResult],
+    now: i64,
+    mode: &str,
+    requested_slugs: &[String],
+) -> bool {
+    let mut live: Vec<SearchResult> = rows
+        .iter()
+        .filter(|r| snapshot_row_live(r, now))
+        .cloned()
+        .collect();
+    let counted = live
+        .iter()
+        .filter(|r| r.payload.memory_type != "community_summary")
+        .filter(|r| snapshot_access_count(r) > 0)
+        .count();
+    if counted < 5 {
+        return false;
+    }
+    if mode == "explicit" && requested_slugs.is_empty() {
+        // Nothing can match: the strap is empty whatever was read.
+        return true;
+    }
+    sort_snapshot_by_access_count(&mut live);
+    let top5_ids: Vec<String> = live.iter().take(5).map(|r| r.id.clone()).collect();
+    let picks = select_domain_strap(&live, &top5_ids, mode, requested_slugs);
+    picks.len() == 3 && picks.iter().all(|r| snapshot_valid_from(r) > 0)
+}
+
+/// The visible rows of the whole namespace and the registry row's domains,
+/// for the readers that need every row (the throttled doctor pass, or a
+/// snapshot whose knowledge rows cannot decide the top five or the strap).
+async fn snapshot_full_rows(
+    store: &Arc<dyn VectorStore>,
+    namespace: &str,
+    include_archived: bool,
+) -> Result<(Vec<SearchResult>, Vec<String>), String> {
+    let mut rows = store
+        .list(namespace, None, None)
+        .await
+        .map_err(|_| "Failed to list memories or namespace does not exist.".to_string())?;
+    let registered_domains = snapshot_visible_rows(&mut rows, include_archived);
+    Ok((rows, registered_domains))
+}
+
+/// The migration notice for a narrow-read snapshot. Unqualified ids are only
+/// on ingested rows, which the narrow read leaves out; ask for them directly
+/// (none on a migrated namespace), and read the ingested rows for the total
+/// only when there are some. If either read fails, the notice comes from the
+/// whole namespace, as it did before the narrow read; only when that fails
+/// too is there no notice.
+async fn snapshot_migration_notice(
+    store: &Arc<dyn VectorStore>,
+    namespace: &str,
+    include_archived: bool,
+) -> Option<String> {
+    let narrow = async {
+        let mut stale = store.list_unqualified_ingested(namespace).await?;
+        snapshot_visible_rows(&mut stale, include_archived);
+        if stale.is_empty() {
+            return anyhow::Ok(None);
+        }
+        let mut ingested = store.list(namespace, Some("auto-ingestor"), None).await?;
+        snapshot_visible_rows(&mut ingested, include_archived);
+        Ok(unmigrated_ids_notice(namespace, &ingested))
+    };
+    match narrow.await {
+        Ok(notice) => notice,
+        Err(e) => {
+            tracing::warn!(
+                "unqualified ingested ids read failed for '{namespace}', reading the whole namespace: {e}"
+            );
+            match snapshot_full_rows(store, namespace, include_archived).await {
+                Ok((rows, _)) => unmigrated_ids_notice(namespace, &rows),
+                Err(e) => {
+                    tracing::warn!("migration notice skipped for '{namespace}': {e}");
+                    None
+                }
+            }
+        }
+    }
+}
+
 async fn handle_get_snapshot(
     arguments: Value,
     store: Arc<dyn VectorStore>,
+) -> Result<String, String> {
+    get_snapshot_with_delivery(
+        arguments,
+        store,
+        crate::context::delivered::DeliveredLedger::default(),
+    )
+    .await
+}
+
+async fn get_snapshot_with_delivery(
+    arguments: Value,
+    store: Arc<dyn VectorStore>,
+    delivered: crate::context::delivered::DeliveredLedger,
+) -> Result<String, String> {
+    get_snapshot_reading_with_delivery(arguments, store, SnapshotRead::Narrow, delivered).await
+}
+
+async fn get_snapshot_reading(
+    arguments: Value,
+    store: Arc<dyn VectorStore>,
+    read: SnapshotRead,
+) -> Result<String, String> {
+    get_snapshot_reading_with_delivery(
+        arguments,
+        store,
+        read,
+        crate::context::delivered::DeliveredLedger::default(),
+    )
+    .await
+}
+
+async fn get_snapshot_reading_with_delivery(
+    arguments: Value,
+    store: Arc<dyn VectorStore>,
+    read: SnapshotRead,
+    delivered: crate::context::delivered::DeliveredLedger,
 ) -> Result<String, String> {
     let namespace = arguments
         .get("namespace")
         .and_then(|n| n.as_str())
         .ok_or_else(|| "Missing 'namespace' parameter.".to_string())?;
+    if let Err(e) = check_namespace_arg(namespace) {
+        return Err(e);
+    }
     let namespace = resolve_namespace(&store, namespace).await;
     let namespace = namespace.as_str();
+    let session_id =
+        crate::task::caller_session_id(arguments.get("session_id").and_then(|v| v.as_str()));
+    let agent_id = arguments
+        .get("agent_id")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|a| !a.is_empty());
+    let delivery_scope = session_id
+        .as_deref()
+        .map(|sid| crate::context::delivered::SessionScope::new(namespace, sid, agent_id));
+    if let Some(scope) = &delivery_scope {
+        delivered.begin_epoch(scope, crate::context::delivered::EpochStart::Resume);
+    }
 
     // project_root: prefer explicit arg, fall back to cached registry value.
     let project_root_arg = arguments
@@ -5875,15 +7416,28 @@ async fn handle_get_snapshot(
 
     // Cache an explicitly-provided project_root into the registry row (best-effort).
     if let Some(pr) = &project_root_arg {
-        crate::registry::cache_project_root(&store, None, namespace, pr).await;
+        crate::registry::cache_project_root_unless_marked(&store, None, namespace, pr).await;
     }
 
-    // Fetch all memories first so hook hygiene can infer a git root when none
-    // was explicitly provided or cached.
-    let mut all_memories = store
-        .list(namespace, None, None)
-        .await
-        .map_err(|_| "Failed to list memories or namespace does not exist.".to_string())?;
+    // Fetch the memories first so hook hygiene can infer a git root when none
+    // was explicitly provided or cached (directory rows are always read).
+    // The ingested code graph and event log are left out unless a row of
+    // theirs carries a key the snapshot reads; `global` is read whole because
+    // its Golden Rules take any row whose content opens with a rule prefix.
+    let mut full_read = read == SnapshotRead::Full || namespace == "global";
+    let mut all_memories = if full_read {
+        store.list(namespace, None, None).await
+    } else {
+        store
+            .list_excluding_types(namespace, SNAPSHOT_BULK_TYPES, SNAPSHOT_BULK_KEYS)
+            .await
+    }
+    .map_err(|_| "Failed to list memories or namespace does not exist.".to_string())?;
+    // The store's read order changes from call to call. Every section below
+    // that walks this list in order (conflicts, stale rows, claimed tasks,
+    // the root guess, ties in the top five) must give the same reply each
+    // call, so fix the order once here.
+    all_memories.sort_by(|a, b| a.id.cmp(&b.id));
 
     // Hook hygiene: auto-heal missing/stale pre-push hook (best-effort).
     // When no project_root is available, infer one from directory memories
@@ -5899,12 +7453,12 @@ async fn handle_get_snapshot(
                     .and_then(|v| v.as_str())
             })
             .filter(|p| std::path::Path::new(p).join(".git").exists())
-            .min_by_key(|p| p.len())
+            .min_by(|a, b| a.len().cmp(&b.len()).then_with(|| a.cmp(b)))
             .map(|s| s.to_string())
     });
     let hooks_line = inferred_root
         .as_ref()
-        .map(|r| crate::task::hook_hygiene(std::path::Path::new(r)))
+        .map(|r| crate::task::hook_hygiene_with_namespace(std::path::Path::new(r), Some(namespace)))
         .unwrap_or_default();
 
     // Default recall hides tombstoned rows. The snapshot is the operator's
@@ -5916,30 +7470,56 @@ async fn handle_get_snapshot(
         .get("include_archived")
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
-    if !include_archived {
-        all_memories.retain(|r| !crate::handlers::archive_memory::is_archived(&r.payload));
-    }
     // Conflicting mesh rows are suppressed from the snapshot's effective
-    // view too (same rationale as search_memory).
-    all_memories.retain(|r| !crate::synaptic_mesh::conflict::is_conflicting(&r.payload));
-    // Capture the registry row's domains before the retain below drops it.
-    let registered_domains: Vec<String> = all_memories
-        .iter()
-        .find(|r| crate::registry::is_registry_row(&r.payload.metadata))
-        .map(|r| crate::registry::registry_domains(&r.payload.metadata))
-        .unwrap_or_default();
-    // The registry row is metadata, not knowledge: never serve it.
-    all_memories.retain(|r| !crate::registry::is_registry_row(&r.payload.metadata));
+    // view too (same rationale as search_memory). The registry row is
+    // metadata, not knowledge: never serve it (its domains are kept).
+    let mut registered_domains = snapshot_visible_rows(&mut all_memories, include_archived);
 
-    // Counted from the list the snapshot already had to fetch, so this
-    // costs nothing beyond the scan.
-    let migration = unmigrated_ids_notice(namespace, &all_memories);
+    let now = chrono::Utc::now().timestamp();
+
+    // Domain strap mode.
+    let domain_arg = arguments.get("domain");
+    let (mode, requested_slugs) = match domain_arg {
+        None => ("recent_domain", Vec::new()),
+        Some(Value::String(s)) => {
+            let slugs = crate::domain::normalize_domain_slug(s)
+                .into_iter()
+                .collect();
+            ("explicit", slugs)
+        }
+        Some(Value::Array(arr)) => {
+            let slugs: Vec<String> = arr
+                .iter()
+                .filter_map(|v| v.as_str())
+                .filter_map(crate::domain::normalize_domain_slug)
+                .collect();
+            ("explicit", slugs)
+        }
+        _ => ("explicit", Vec::new()),
+    };
+
+    // A namespace whose knowledge rows cannot decide the top five or the
+    // domain strap on their own is read whole, as before.
+    if !full_read && !snapshot_rows_suffice(&all_memories, now, mode, &requested_slugs) {
+        (all_memories, registered_domains) =
+            snapshot_full_rows(&store, namespace, include_archived).await?;
+        all_memories.sort_by(|a, b| a.id.cmp(&b.id));
+        full_read = true;
+    }
+
+    // Unqualified ids are only on ingested rows, which the narrow read leaves
+    // out; ask for them directly (none on a migrated namespace), and read the
+    // ingested rows for the total only when there are some.
+    let migration = if full_read {
+        unmigrated_ids_notice(namespace, &all_memories)
+    } else {
+        snapshot_migration_notice(&store, namespace, include_archived).await
+    };
     // Computed before the top-5 cut below: tasks are never the highest-access
     // rows, and section 6.1 requires the Zero-Action Start header on every
     // snapshot regardless of what the body holds.
     let task_head = crate::task::snapshot_prefix(&all_memories);
 
-    let now = chrono::Utc::now().timestamp();
     // Computed off the pre-truncation list too: a procedure is worth surfacing
     // whether or not it made the top-5 by access count, and a procedure nobody
     // has ever performed has the lowest access count of all.
@@ -5961,10 +7541,7 @@ async fn handle_get_snapshot(
     } else {
         crate::tools::procedure::procedures_due_strap(&all_memories, now)
     };
-    all_memories.retain(|r| match r.payload.metadata.get("valid_to") {
-        None => true,
-        Some(v) => v.is_null() || (v.as_i64().unwrap_or(0) > now),
-    });
+    all_memories.retain(|r| snapshot_row_live(r, now));
     // Capability C: advisory freshness SLA scan over ALL active visible rows,
     // computed before the top-5 truncation. Never blocks anything.
     let stale_memory_rows = crate::task::gate::stale_memory_violations(&all_memories, now);
@@ -5984,6 +7561,10 @@ async fn handle_get_snapshot(
     let golden_rules =
         crate::task::collect_golden_rules(&store, namespace, Some(&all_memories)).await;
     let golden_section = crate::task::format_golden_rules_section(&golden_rules);
+    // A session is shown where its own work stopped: the latest handoff of
+    // the tasks it holds (one it inherited on `/clear` included) and of the
+    // folder's tasks whose claim ended. Absent without a session.
+    let mut handoffs_line = String::new();
     if let Some(root_str) = &inferred_root {
         let is_active = |m: &SearchResult| {
             m.payload.memory_type == "task"
@@ -5994,27 +7575,65 @@ async fn handle_get_snapshot(
                     .and_then(|v| v.as_str())
                     == Some("in_progress")
         };
-        let matches_root = |m: &SearchResult| {
-            m.payload
-                .metadata
-                .get("task")
-                .and_then(|t| t.get("worktree"))
-                .and_then(|v| v.as_str())
-                == Some(root_str.as_str())
+        let active_task = match session_id.as_deref() {
+            Some(session) => {
+                let caller = crate::task::resolve::Caller {
+                    session_id: session,
+                    folder: Some(root_str),
+                    agent_id: arguments
+                        .get("agent_id")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|a| !a.is_empty()),
+                };
+                // The session file is this folder's: it names only a task
+                // claimed here, even when the caller holds one elsewhere.
+                let here = |m: &SearchResult| {
+                    is_active(m) && crate::task::gate::task_in_worktree(m, root_str)
+                };
+                let own = crate::task::resolve::active_task_for(&all_memories, &caller, here);
+                // A snapshot is a read path: it renews a live lease but never
+                // revives an ended claim (P2-6), and only in its folder (P2-9).
+                if let Some(row) =
+                    own.filter(|r| crate::task::resolve::renewal_due(r, &caller, now, false))
+                {
+                    crate::task::resolve::renew_seen_at(
+                        &store,
+                        namespace,
+                        &row.id,
+                        session,
+                        now,
+                        Some(root_str),
+                        false,
+                    )
+                    .await;
+                }
+                own.map(|row| row.id.clone())
+            }
+            None => crate::task::active_task_for_root(&all_memories, root_str, is_active)
+                .map(|m| m.id.clone()),
         };
-        // A task attributed to this worktree wins over an arbitrary in_progress
-        // task from a different worktree/session.
-        let active_task = all_memories
-            .iter()
-            .find(|m| is_active(m) && matches_root(m))
-            .or_else(|| all_memories.iter().find(|m| is_active(m)))
-            .map(|m| (m.id.as_str(), &m.payload));
-        crate::task::persist_active_session_file(
+        // Computed after the renewal above (P3-16): one reply must not show
+        // a task as both an ended folder claim and the caller's kept claim.
+        if let Some(session) = session_id.as_deref() {
+            let handoffs =
+                crate::task::session_events::handoffs_for(&all_memories, session, root_str, now);
+            handoffs_line = format!(
+                "handoffs: {}",
+                serde_json::to_string(&handoffs).unwrap_or_else(|_| "[]".to_string())
+            );
+        }
+        // Serialized with claims and with the cleanup after a task ends; a
+        // task is named only if its row is still in progress at write time.
+        crate::task::refresh_active_session_file(
+            &store,
             std::path::Path::new(root_str),
             namespace,
             &golden_rules,
-            active_task,
-        );
+            None,
+            active_task.as_deref(),
+        )
+        .await;
     }
     // F10: detect conflicts AFTER active-row filtering (valid_to, archived,
     // mesh-conflicting, registry) so expired rows never participate.
@@ -6053,122 +7672,35 @@ async fn handle_get_snapshot(
         }
         r
     };
-    all_memories.sort_by(|a, b| {
-        let a_count = a
-            .payload
-            .metadata
-            .get("access_count")
-            .and_then(|v| v.as_i64())
-            .unwrap_or(0);
-        let b_count = b
-            .payload
-            .metadata
-            .get("access_count")
-            .and_then(|v| v.as_i64())
-            .unwrap_or(0);
-        b_count.cmp(&a_count)
-    });
+    sort_snapshot_by_access_count(&mut all_memories);
+    // Remove community summaries from all_memories so they don't compete for top-5.
+    all_memories.retain(|r| r.payload.memory_type != "community_summary");
 
-    // The top-5 ids are captured BEFORE the strap so a row appears once.
-    let top5_ids: Vec<String> = all_memories.iter().take(5).map(|r| r.id.clone()).collect();
+    let delivery_items: Vec<crate::context::delivered::DeliveryItem> = all_memories
+        .iter()
+        .map(|r| crate::context::delivered::DeliveryItem {
+            id: r.id.clone(),
+            content: r.payload.content.clone(),
+        })
+        .collect();
+    let delivery_plan = crate::context::delivered::plan_once(
+        &delivered,
+        delivery_scope.as_ref(),
+        &delivery_items,
+        5,
+    );
 
-    // Domain strap mode.
-    let domain_arg = arguments.get("domain");
-    let (mode, requested_slugs) = match domain_arg {
-        None => ("recent_domain", Vec::new()),
-        Some(Value::String(s)) => {
-            let slugs = crate::domain::normalize_domain_slug(s)
-                .into_iter()
-                .collect();
-            ("explicit", slugs)
-        }
-        Some(Value::Array(arr)) => {
-            let slugs: Vec<String> = arr
-                .iter()
-                .filter_map(|v| v.as_str())
-                .filter_map(crate::domain::normalize_domain_slug)
-                .collect();
-            ("explicit", slugs)
-        }
-        _ => ("explicit", Vec::new()),
-    };
+    // Exclude both shown and already-delivered omitted rows from the strap so
+    // a once-per-context row never reappears in the strap (spec §3.2 step 3).
+    let mut strap_exclude_ids: Vec<String> = delivery_plan
+        .show
+        .iter()
+        .map(|item| item.id.clone())
+        .collect();
+    strap_exclude_ids.extend(delivery_plan.omitted.iter().map(|item| item.id.clone()));
 
     // Build strap candidates off the pre-truncation list.
-    let mut candidates: Vec<&crate::traits::SearchResult> = all_memories
-        .iter()
-        .filter(|r| !top5_ids.contains(&r.id))
-        .filter(|r| {
-            !matches!(
-                r.payload.memory_type.as_str(),
-                "directory"
-                    | "file"
-                    | "markdown"
-                    | "freshness_flag"
-                    | "guard_event"
-                    | "task"
-                    | "procedure"
-            )
-        })
-        .filter(|r| !crate::domain::domain_keys(&r.payload.metadata).is_empty())
-        .collect();
-    if mode == "explicit" {
-        candidates.retain(|r| {
-            let keys = crate::domain::domain_keys(&r.payload.metadata);
-            keys.iter().any(|k| requested_slugs.contains(k))
-        });
-    }
-    candidates.sort_by(|a, b| {
-        let va = a
-            .payload
-            .metadata
-            .get("valid_from")
-            .and_then(|v| v.as_i64())
-            .unwrap_or(0);
-        let vb = b
-            .payload
-            .metadata
-            .get("valid_from")
-            .and_then(|v| v.as_i64())
-            .unwrap_or(0);
-        vb.cmp(&va)
-            .then_with(|| {
-                let aac = a
-                    .payload
-                    .metadata
-                    .get("access_count")
-                    .and_then(|v| v.as_i64())
-                    .unwrap_or(0);
-                let bac = b
-                    .payload
-                    .metadata
-                    .get("access_count")
-                    .and_then(|v| v.as_i64())
-                    .unwrap_or(0);
-                bac.cmp(&aac)
-            })
-            .then_with(|| a.id.cmp(&b.id))
-    });
-
-    // Select at most 3, with per-domain cap 2 in recent_domain mode.
-    let mut selected: Vec<&crate::traits::SearchResult> = Vec::new();
-    let mut selected_domains: Vec<String> = Vec::new();
-    for r in &candidates {
-        if selected.len() >= 3 {
-            break;
-        }
-        let slug = crate::domain::domain_keys(&r.payload.metadata)
-            .into_iter()
-            .next()
-            .unwrap_or_default();
-        if mode == "recent_domain" {
-            let count = selected_domains.iter().filter(|d| *d == &slug).count();
-            if count >= 2 {
-                continue;
-            }
-        }
-        selected.push(r);
-        selected_domains.push(slug);
-    }
+    let selected = select_domain_strap(&all_memories, &strap_exclude_ids, mode, &requested_slugs);
 
     let strap_entries: Vec<Value> = selected
         .iter()
@@ -6276,34 +7808,161 @@ async fn handle_get_snapshot(
 
     let mut doctor_report: Option<String> = None;
     let mut hygiene_ok = true;
+    // The doctor resolves every row's edges and counts ingested rows, so it
+    // reads the whole namespace (it runs throttled: on a version change, every
+    // 20th session, weekly) unless the snapshot already did. If that read
+    // fails, the snapshot still answers and writes no doctor state at all:
+    // writing back the state it read could overwrite a doctor run another
+    // snapshot recorded meanwhile. The session counter therefore stays, and
+    // the next snapshot meets the same trigger and tries the doctor again.
+    let mut doctor_ran = false;
+    let mut doctor_read_failed = trigger;
+    let mut doctor_rows_vec: Option<Vec<SearchResult>> = None;
+    let mut doctor_active_generations: Option<std::collections::HashSet<u64>> = None;
     if trigger {
-        let known =
-            crate::store::ladybug::KnownIds::new(all_memories.iter().map(|m| m.id.as_str()));
-        let mut unqualified_ingested = 0usize;
-        let mut resolvable = 0usize;
-        let mut missing = 0usize;
-        let mut missing_samples: Vec<String> = Vec::new();
-        for m in &all_memories {
-            if m.payload.user_id == "auto-ingestor"
-                && !crate::parser::ingest::is_qualified(namespace, &m.id)
-            {
-                unqualified_ingested += 1;
-            }
-            for edge in crate::store::ladybug::edge_specs(&m.payload.metadata) {
-                if known.contains(&edge.target_id) {
-                    continue;
-                }
-                match known.resolve(&edge.target_id) {
-                    Some(_) => resolvable += 1,
-                    None => {
-                        missing += 1;
-                        if missing_samples.len() < 3 {
-                            missing_samples.push(edge.target_id.clone());
-                        }
+        // Bracket rows with active_generations before/after list() and retry on
+        // pointer flip, same as AC4 precheck, so classification never pairs a
+        // row snapshot with a mismatched generation set.
+        const MAX_DOCTOR_GEN_ATTEMPTS: usize = 8;
+        let mut last_err: Option<String> = None;
+        if full_read {
+            // The snapshot already loaded the whole namespace; bracket the
+            // active_generations around those rows without an extra full list.
+            let mut stable_gens: Option<std::collections::HashSet<u64>> = None;
+            for _ in 0..MAX_DOCTOR_GEN_ATTEMPTS {
+                let gen_before = match store.active_generations(namespace).await {
+                    Ok(g) => g,
+                    Err(e) => {
+                        last_err = Some(e.to_string());
+                        break;
                     }
+                };
+                let gen_after = match store.active_generations(namespace).await {
+                    Ok(g) => g,
+                    Err(e) => {
+                        last_err = Some(e.to_string());
+                        break;
+                    }
+                };
+                if gen_before == gen_after {
+                    stable_gens = Some(gen_after);
+                    break;
+                }
+            }
+            match stable_gens {
+                Some(gens) => {
+                    doctor_active_generations = Some(gens);
+                    doctor_ran = true;
+                    doctor_read_failed = false;
+                }
+                None => {
+                    tracing::warn!(
+                        "doctor pass skipped for '{namespace}': {}",
+                        last_err.unwrap_or_else(|| {
+                            format!(
+                                "generation set unstable after {MAX_DOCTOR_GEN_ATTEMPTS} attempts"
+                            )
+                        })
+                    );
+                    doctor_ran = false;
+                    doctor_read_failed = true;
+                }
+            }
+        } else {
+            let mut bracketed: Option<(Vec<SearchResult>, std::collections::HashSet<u64>)> = None;
+            for _ in 0..MAX_DOCTOR_GEN_ATTEMPTS {
+                let gen_before = match store.active_generations(namespace).await {
+                    Ok(g) => g,
+                    Err(e) => {
+                        last_err = Some(e.to_string());
+                        break;
+                    }
+                };
+                // Always read a full row set inside the generation bracket so the
+                // rows and active_generations are consistent (same as precheck).
+                let rows_res = snapshot_full_rows(&store, namespace, include_archived)
+                    .await
+                    .map(|(mut rows, _)| {
+                        rows.retain(|r| snapshot_row_live(r, now));
+                        rows
+                    });
+                let mut rows = match rows_res {
+                    Ok(r) => r,
+                    Err(e) => {
+                        last_err = Some(e.to_string());
+                        break;
+                    }
+                };
+                let gen_after = match store.active_generations(namespace).await {
+                    Ok(g) => g,
+                    Err(e) => {
+                        last_err = Some(e.to_string());
+                        break;
+                    }
+                };
+                if gen_before == gen_after {
+                    rows.sort_by(|a, b| a.id.cmp(&b.id));
+                    bracketed = Some((rows, gen_after));
+                    break;
+                }
+            }
+            match bracketed {
+                Some((rows, gens)) => {
+                    doctor_rows_vec = Some(rows);
+                    doctor_active_generations = Some(gens);
+                    doctor_ran = true;
+                    doctor_read_failed = false;
+                }
+                None => {
+                    tracing::warn!(
+                        "doctor pass skipped for '{namespace}': {}",
+                        last_err.unwrap_or_else(|| {
+                            format!(
+                                "generation set unstable after {MAX_DOCTOR_GEN_ATTEMPTS} attempts"
+                            )
+                        })
+                    );
+                    doctor_ran = false;
+                    doctor_read_failed = true;
                 }
             }
         }
+    }
+    // Only the target section needs the generation-bracketed rows. The rest
+    // of the doctor (hygiene upgrade, ontology/enrichment warnings, lifecycle
+    // delta) does not depend on generation classification, so an unstable
+    // bracket must skip its own section rather than the whole report (#714).
+    if trigger {
+        let rows: Option<&[SearchResult]> = if full_read {
+            Some(all_memories.as_slice())
+        } else {
+            doctor_rows_vec.as_deref()
+        };
+        let targets = match (rows, doctor_active_generations.as_ref()) {
+            (Some(rows), Some(active_generations)) => {
+                crate::diagnostic::classify::classify_namespace_targets(
+                    namespace,
+                    rows,
+                    active_generations,
+                )
+            }
+            // No consistent row snapshot: skip the target section, keep the
+            // rest, and leave the doctor state unadvanced.
+            _ => Default::default(),
+        };
+        let mut unqualified_ingested = 0usize;
+        if let Some(all_memories) = rows {
+            for m in all_memories.iter() {
+                if m.payload.user_id == "auto-ingestor"
+                    && !crate::parser::ingest::is_qualified(namespace, &m.id)
+                {
+                    unqualified_ingested += 1;
+                }
+            }
+        }
+        // Snapshot findings carry counts only for target classes: raw
+        // declared spellings are graph-internal spellings and stay out of
+        // caller-facing output (the local `doctor` CLI names them).
         let mut findings: Vec<String> = Vec::new();
         // If version changed, auto-upgrade namespace hygiene.
         if !last_run_version.is_empty() && last_run_version != current_version {
@@ -6333,17 +7992,16 @@ async fn handle_get_snapshot(
                 unqualified_ingested
             ));
         }
-        if resolvable > 0 {
+        if targets.declared > 0 {
             findings.push(format!(
                 "  resolvable declared targets (older form): {}",
-                resolvable
+                targets.declared
             ));
         }
-        if missing > 0 {
+        if targets.orphaned > 0 {
             findings.push(format!(
-                "  declared targets matching nothing: {} (e.g. {})",
-                missing,
-                missing_samples.join(", ")
+                "  declared targets matching nothing: {}",
+                targets.orphaned
             ));
         }
         // Ontology warnings (F21): advisory, never blocks.
@@ -6399,24 +8057,28 @@ async fn handle_get_snapshot(
             }
         }
         // Check if ingested symbol nodes predate the AST call-graph schema.
-        let symbol_count = all_memories
-            .iter()
-            .filter(|m| m.payload.user_id == "auto-ingestor" && m.payload.memory_type == "symbol")
-            .count();
-        let symbols_with_calls = all_memories
-            .iter()
-            .filter(|m| {
-                m.payload.user_id == "auto-ingestor"
-                    && m.payload.memory_type == "symbol"
-                    && m.payload.metadata.get("calls").is_some()
-            })
-            .count();
-        if symbol_count > 5 && symbols_with_calls == 0 {
-            let root_hint = inferred_root.as_deref().unwrap_or("<project_root>");
-            findings.push(format!(
-                "  UPGRADE ACTION (Code Graph): {} ingested symbols lack v{} AST call/import edges -> call neurostrata_ingest_directory (namespace: '{}', dir_path: '{}') followed by neurostrata_rebuild_communities and neurostrata_kge_train",
-                symbol_count, current_version, namespace, root_hint
-            ));
+        if let Some(all_memories) = rows {
+            let symbol_count = all_memories
+                .iter()
+                .filter(|m| {
+                    m.payload.user_id == "auto-ingestor" && m.payload.memory_type == "symbol"
+                })
+                .count();
+            let symbols_with_calls = all_memories
+                .iter()
+                .filter(|m| {
+                    m.payload.user_id == "auto-ingestor"
+                        && m.payload.memory_type == "symbol"
+                        && m.payload.metadata.get("calls").is_some()
+                })
+                .count();
+            if symbol_count > 5 && symbols_with_calls == 0 {
+                let root_hint = inferred_root.as_deref().unwrap_or("<project_root>");
+                findings.push(format!(
+                    "  UPGRADE ACTION (Code Graph): {} ingested symbols lack v{} AST call/import edges -> call neurostrata_ingest_directory (namespace: '{}', dir_path: '{}') followed by neurostrata_rebuild_communities and neurostrata_kge_train",
+                    symbol_count, current_version, namespace, root_hint
+                ));
+            }
         }
         if !findings.is_empty() {
             let mut report = String::from("DOCTOR REPORT:");
@@ -6430,24 +8092,15 @@ async fn handle_get_snapshot(
 
     // Update doctor_state.
     doctor_state["session_counter"] = serde_json::json!(session_counter);
-    if trigger {
+    if doctor_ran {
         apply_doctor_version(&mut doctor_state, current_version, hygiene_ok);
         doctor_state["last_run_ts"] = serde_json::json!(now_ts);
         doctor_state["configured_wires"] = serde_json::json!(crate::task::wiring::known_wire_ids());
         doctor_state["configured_fires_on"] =
             serde_json::json!(crate::task::wiring::VALID_FIRES_ON);
     }
-    if let (Some(vec), Some(mut payload)) = (reg_vec_opt, reg_payload_opt) {
-        if let Some(obj) = payload.metadata.as_object_mut() {
-            obj.insert("doctor_state".to_string(), doctor_state);
-        }
-        if let Err(e) = store.upsert(namespace, &rid, vec, payload).await {
-            tracing::warn!(
-                "failed to persist doctor_state into {}::{}: {e}",
-                namespace,
-                rid
-            );
-        }
+    if !doctor_read_failed && reg_vec_opt.is_some() && reg_payload_opt.is_some() {
+        crate::registry::write_doctor_state(&store, namespace, doctor_state).await;
     }
 
     // Communities (N) section (§5.6): partition community_summary out of all_memories,
@@ -6459,10 +8112,12 @@ async fn handle_get_snapshot(
             Vec::new()
         }
     };
-    // Remove community summaries from all_memories so they don't compete for top-5.
-    all_memories.retain(|r| r.payload.memory_type != "community_summary");
-
-    all_memories.truncate(5);
+    let show_ids: std::collections::HashSet<String> = delivery_plan
+        .show
+        .iter()
+        .map(|item| item.id.clone())
+        .collect();
+    all_memories.retain(|r| show_ids.contains(&r.id));
 
     let body = if all_memories.is_empty() {
         format!("No active memories found for namespace: {}", namespace)
@@ -6503,7 +8158,8 @@ async fn handle_get_snapshot(
                 .unwrap_or(0);
             access_map.insert(r.id.clone(), cnt);
         }
-        // Sort communities by size DESC (spec §5.6: size DESC, community_id ASC for snapshot top-10).
+        // Sort communities by size DESC (spec §5.6: size DESC, community_id ASC for snapshot top-10),
+        // then row id, so summaries tied on both (a missing community_id reads as 0) keep one order.
         let mut sorted: Vec<&crate::traits::SearchResult> = communities_rows.iter().collect();
         sorted.sort_by(|a, b| {
             let size_a = a
@@ -6530,7 +8186,10 @@ async fn handle_get_snapshot(
                 .get("community_id")
                 .and_then(|v| v.as_u64())
                 .unwrap_or(0);
-            size_b.cmp(&size_a).then_with(|| id_a.cmp(&id_b))
+            size_b
+                .cmp(&size_a)
+                .then_with(|| id_a.cmp(&id_b))
+                .then_with(|| a.id.cmp(&b.id))
         });
         let top10: Vec<&crate::traits::SearchResult> = sorted.into_iter().take(10).collect();
 
@@ -6571,7 +8230,8 @@ async fn handle_get_snapshot(
                 }
             }
             let mut domain_vec: Vec<(String, usize)> = domains.into_iter().collect();
-            domain_vec.sort_by(|a, b| b.1.cmp(&a.1));
+            // `domains` is a HashMap, whose order differs per process.
+            domain_vec.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
             let mut top_domains: String = domain_vec
                 .iter()
                 .take(3)
@@ -6633,23 +8293,19 @@ async fn handle_get_snapshot(
         String::new()
     };
 
-    let taxonomy_section = match crate::traits::VectorStore::as_any(store.as_ref())
-        .downcast_ref::<crate::store::ladybug::LadybugStore>()
-    {
-        Some(ls) => crate::rdf::taxonomy::render_snapshot_taxonomy_section(ls, namespace).await,
-        None => String::new(),
-    };
-
     // R5: graph/ontology readiness. Concept data comes from the same ReBAC-
-    // filtered taxonomy view the section above renders, so restricted rows are
+    // filtered taxonomy view the section renders, so restricted rows are
     // never counted or named. Tool diversity is read fail-soft from the session
     // ledger; no ledger means an honest 0, never a fabricated count.
-    let (has_thesis, concept_statuses) = match crate::traits::VectorStore::as_any(store.as_ref())
-        .downcast_ref::<crate::store::ladybug::LadybugStore>(
-    ) {
-        Some(ls) => crate::rdf::taxonomy::snapshot_taxonomy_readiness_view(ls, namespace).await,
-        None => (false, Vec::new()),
-    };
+    let (taxonomy_section, has_thesis, concept_statuses) =
+        match crate::traits::VectorStore::as_any(store.as_ref())
+            .downcast_ref::<crate::store::ladybug::LadybugStore>()
+        {
+            Some(ls) => {
+                crate::rdf::taxonomy::snapshot_taxonomy_section_and_readiness(ls, namespace).await
+            }
+            None => (String::new(), false, Vec::new()),
+        };
     let readiness_concepts: Vec<crate::task::snapshot_readiness::ReadinessConcept> =
         concept_statuses
             .into_iter()
@@ -6683,13 +8339,19 @@ async fn handle_get_snapshot(
         crate::task::receipt_ledger_root(inferred_root.as_deref(), &store, namespace).await;
     let readiness_input = crate::task::snapshot_readiness::ReadinessInput {
         concepts: readiness_concepts,
-        graph_tool_names: active_task_graph_tool_names(&ledger_root, &active_task_ids),
+        graph_tool_names: ledger_root
+            .as_deref()
+            .map(|root| active_task_graph_tool_names(root, &active_task_ids))
+            .unwrap_or_default(),
         has_thesis,
     };
     let readiness_section =
         crate::task::snapshot_readiness::render_readiness_section(&readiness_input);
 
     let mut parts: Vec<String> = vec![task_head.to_string()];
+    if !handoffs_line.is_empty() {
+        parts.push(handoffs_line);
+    }
     if !hooks_line.is_empty() {
         parts.push(hooks_line.clone());
     }
@@ -6718,13 +8380,36 @@ async fn handle_get_snapshot(
         parts.push(pending_task_candidates);
     }
     parts.push(domain_strap.to_string());
+    if !delivery_plan.omitted.is_empty() {
+        let ids: Vec<String> = delivery_plan
+            .omitted
+            .iter()
+            .map(|item| item.id.clone())
+            .collect();
+        parts.push(format!(
+            "### Already delivered ({}): {}",
+            ids.len(),
+            ids.join(", ")
+        ));
+    }
     parts.push(body.to_string());
     let snapshot = parts.join("\n");
-
-    Ok(match migration {
+    let snapshot = match migration {
         Some(notice) => format!("{}\n\n{}", snapshot, notice),
         None => snapshot,
-    })
+    };
+
+    let out = match project_root
+        .as_deref()
+        .and_then(|root| crate::root_marker::root_hint(namespace, std::path::Path::new(root)))
+    {
+        Some(hint) => format!("{snapshot}\n{hint}"),
+        None => snapshot,
+    };
+    if let Some(scope) = &delivery_scope {
+        delivered.mark_delivered(scope, &delivery_plan.keys);
+    }
+    Ok(out)
 }
 
 async fn handle_ingest_directory(
@@ -6743,8 +8428,19 @@ async fn handle_ingest_directory(
         Some(n) => n,
         None => return "ERROR: namespace missing.".to_string(),
     };
+    if let Err(e) = check_namespace_arg(namespace) {
+        return e;
+    }
     let namespace = resolve_namespace(&store, namespace).await;
     let namespace = namespace.as_str();
+    // Refuse before schema loading or a dry-run walk: an MCP preview must not
+    // read a directory on behalf of a namespace reserved for staging.
+    if crate::traits::is_reserved_ingest_destination(namespace) {
+        return format!(
+            "ERROR: ingest destination uses the reserved internal staging namespace '{}'; choose a different namespace",
+            namespace
+        );
+    }
 
     let dry_run = arguments
         .get("dry_run")
@@ -6804,14 +8500,62 @@ async fn handle_ingest_directory(
             // Genuinely trigger the live-bus PostIngestNormalize subscriber on
             // top of the AC4 direct normalize above.
             if let Some(bus) = bus {
-                bus.emit(
-                    ThalamicPulse::Created {
-                        id: format!("ingest:{namespace}"),
-                        namespace: namespace.to_string(),
-                        kind: "ingest_done".to_string(),
-                    },
-                    &RecursionToken::root(),
-                );
+                // The completion marker drives normalize/freshness subscribers;
+                // it is NOT a memory mutation (MeshOutbox skips it). A failed
+                // durable append must not be converted into a lossy delivery
+                // while ingestion still reports success.
+                if let Err(err) = bus
+                    .emit_checked(
+                        ThalamicPulse::Created {
+                            id: format!("ingest:{namespace}"),
+                            namespace: namespace.to_string(),
+                            kind: "ingest_done".to_string(),
+                        },
+                        &RecursionToken::root(),
+                    )
+                    .await
+                {
+                    return format!(
+                        "Failed to ingest directory {}: rows were stored but the mesh sync record could not be durably appended: {err}",
+                        dir_path
+                    );
+                }
+                // Emit one real `Created` per shareable row the ingest wrote.
+                // The synthetic `ingest:<ns>` id has no backing memory, so a
+                // lookup-based capture would strand it; per-row pulses carry a
+                // row the subscriber can actually read back.
+                let shareable_rows =
+                    match crate::events::subscribers::mesh_outbox::shareable_rows_for_mesh(
+                        &*store, namespace,
+                    )
+                    .await
+                    {
+                        Ok(rows) => rows,
+                        Err(err) => {
+                            return format!(
+                                "Failed to ingest directory {}: rows were stored but the shareable row list could not be read for mesh sync: {err}",
+                                dir_path
+                            );
+                        }
+                    };
+                for (row_id, kind) in shareable_rows {
+                    if let Err(err) = bus
+                        .emit_checked(
+                            ThalamicPulse::Created {
+                                id: row_id.clone(),
+                                namespace: namespace.to_string(),
+                                kind,
+                            },
+                            &RecursionToken::root(),
+                        )
+                        .await
+                    {
+                        return format!(
+                            "Failed to ingest directory {}: row {} was stored but its mesh sync record could not be durably appended: {err}",
+                            dir_path, row_id
+                        );
+                    }
+                }
             }
             // Auto-register watch on successful ingest (idempotent).
             if let Some(watch) = watch {
@@ -6828,8 +8572,11 @@ async fn handle_ingest_directory(
             } else {
                 String::new()
             };
+            let hint = crate::root_marker::root_hint(namespace, std::path::Path::new(dir_path))
+                .map(|hint| format!("\n{hint}"))
+                .unwrap_or_default();
             format!(
-                "Successfully ingested AST from {} into namespace '{}': {} files, {} symbols{}; {} declared edges relinked.",
+                "Successfully ingested AST from {} into namespace '{}': {} files, {} symbols{}; {} declared edges relinked.{}",
                 dir_path,
                 namespace,
                 progress.files_ingested,
@@ -6838,7 +8585,8 @@ async fn handle_ingest_directory(
                 progress
                     .relinked_edges
                     .map(|n| n.to_string())
-                    .unwrap_or_else(|| "no".to_string())
+                    .unwrap_or_else(|| "no".to_string()),
+                hint
             )
         }
         Err(e) => format!("Failed to ingest directory {}: {}", dir_path, e),
@@ -6854,7 +8602,19 @@ async fn handle_feedback_memory(arguments: Value, store: Arc<dyn VectorStore>) -
         Some(n) => n,
         None => return "ERROR: namespace missing.".to_string(),
     };
+    // A legacy row can be rated, but its address must be checked before the
+    // catalog read; a new write with a legacy shape is refused by the store.
+    // The caller namespace is strict; only the row id tolerates old shapes.
+    if let Err(e) = check_namespace_arg(namespace) {
+        return e;
+    }
+    if let Err(e) = crate::domain::validate_id_for_read(&id) {
+        return e.to_string();
+    }
     let namespace = resolve_namespace(&store, namespace).await;
+    if let Err(e) = crate::domain::validate_id_for_namespace(&id, &namespace) {
+        return e.to_string();
+    }
     let namespace = namespace.as_str();
     let rating = match arguments.get("rating").and_then(|v| v.as_f64()) {
         Some(r) => r,
@@ -6864,8 +8624,8 @@ async fn handle_feedback_memory(arguments: Value, store: Arc<dyn VectorStore>) -
     if rating.is_nan() || rating.is_infinite() || rating < -1.0 || rating > 1.0 {
         return "ERROR: rating must be in [-1, 1].".to_string();
     }
-    match store.get(namespace, &id).await {
-        Ok(Some((vec, mut payload))) => {
+    match lookup_effective_row(store.as_ref(), namespace, &id).await {
+        Ok(Some((effective_id, vec, mut payload))) => {
             // Reject registry rows (F23-4).
             if crate::registry::is_registry_row(&payload.metadata) {
                 return "ERROR: cannot rate registry row.".to_string();
@@ -6889,8 +8649,11 @@ async fn handle_feedback_memory(arguments: Value, store: Arc<dyn VectorStore>) -
             } else {
                 0
             };
-            match store.upsert(namespace, &id, vec, payload).await {
-                Ok(_) => serde_json::json!({"ok":true,"id":id,"namespace":namespace,"feedback_score":rating,"feedback_count":new_count}).to_string(),
+            match store
+                .upsert(namespace, &effective_id, vec, payload)
+                .await
+            {
+                Ok(_) => serde_json::json!({"ok":true,"id":effective_id,"namespace":namespace,"feedback_score":rating,"feedback_count":new_count}).to_string(),
                 Err(e) => serde_json::json!({"ok":false,"error":e.to_string()}).to_string(),
             }
         }
@@ -6908,15 +8671,26 @@ async fn handle_validate_shapes(arguments: Value, store: Arc<dyn VectorStore>) -
         Some(n) => n.to_string(),
         None => return serde_json::json!({"ok":false,"error":"namespace missing"}).to_string(),
     };
+    if let Err(e) = check_namespace_arg(&namespace) {
+        return e;
+    }
+    if let Err(e) = crate::domain::validate_id_for_read(&id) {
+        return serde_json::json!({"ok":false,"error":e.to_string()}).to_string();
+    }
     let namespace = resolve_namespace(&store, &namespace).await;
-    match store.get(&namespace, &id).await {
-        Ok(Some((_vec, payload))) => {
+    if let Err(e) = crate::domain::validate_id_for_namespace(&id, &namespace) {
+        return serde_json::json!({"ok":false,"error":e.to_string()}).to_string();
+    }
+    match lookup_effective_row(store.as_ref(), &namespace, &id).await {
+        Ok(Some((effective_id, _vec, payload))) => {
             let violations = crate::rdf::shacl::validate_memory(&payload);
             let v: Vec<serde_json::Value> = violations
                 .iter()
                 .map(|x| serde_json::json!({"field":x.field,"why":x.why}))
                 .collect();
-            serde_json::json!({"ok":true,"id":id,"namespace":namespace,"violations":v,"count":v.len()}).to_string()
+            // The reply names the row that was read: a case-variant address
+            // addressing a canonical row must not echo the caller's spelling.
+            serde_json::json!({"ok":true,"id":effective_id,"namespace":namespace,"violations":v,"count":v.len()}).to_string()
         }
         Ok(None) => serde_json::json!({"ok":false,"error":"memory not found"}).to_string(),
         Err(e) => serde_json::json!({"ok":false,"error":e.to_string()}).to_string(),
@@ -6958,7 +8732,20 @@ async fn handle_ingest_bounded(
         _ => return json!({"ok": false, "error": "candidates must be an array"}).to_string(),
     };
 
+    if let Err(e) = check_namespace_arg(namespace_raw) {
+        return e;
+    }
     let namespace = resolve_namespace(&store, namespace_raw).await;
+    if crate::traits::is_reserved_ingest_destination(&namespace) {
+        return json!({
+            "ok": false,
+            "error": format!(
+                "ingest destination uses the reserved internal staging namespace '{}'; choose a different namespace",
+                namespace
+            )
+        })
+        .to_string();
+    }
     let Some(lb) = crate::traits::VectorStore::as_any(store.as_ref())
         .downcast_ref::<crate::store::LadybugStore>()
     else {
@@ -6969,10 +8756,7 @@ async fn handle_ingest_bounded(
     // ReBAC namespace write gate. The MCP path has no separate authenticated
     // channel; "admin" is the harness principal and an explicit client
     // principal is resolved through the same path as the taxonomy surface.
-    let effective = crate::rebac::resolve_principal(
-        "admin",
-        arguments.get("principal").and_then(|v| v.as_str()),
-    );
+    let effective = resolve_request_principal(arguments.get("principal").and_then(|v| v.as_str()));
     if !crate::rebac::can_write_namespace(lb, &namespace, Some(&effective)) {
         return json!({
             "ok": false,
@@ -7084,6 +8868,36 @@ async fn handle_export_canonical_rdf(arguments: &Value, store: Arc<dyn VectorSto
                 .to_string();
         }
     };
+    if let Err(e) = check_namespace_arg(&namespace) {
+        return e;
+    }
+    // The id target is an address, so it is parsed and validated before
+    // resolve_namespace consults the catalog. A malformed id must not cost a
+    // namespace listing (or reach any store read) first.
+    let memory_id_opt: Option<String> = arguments
+        .get("memory_id")
+        .and_then(|v| v.as_str())
+        .map(String::from);
+    let memory_id_target: Option<String> = match &memory_id_opt {
+        Some(id) => {
+            // DR-2 is the address grammar; UUID is only the storage spelling.
+            // A malformed string is a typed ID refusal, and it is decided
+            // before resolve_namespace lists the catalog.
+            if let Err(e) = crate::domain::validate_id(id) {
+                // This handler's error contract is the JSON envelope, so the
+                // typed ID refusal travels inside it rather than as plain text.
+                return serde_json::json!({"ok":false,"error":e.to_string()}).to_string();
+            }
+            match Uuid::parse_str(id) {
+                Ok(u) => Some(u.to_string()),
+                Err(e) => {
+                    return serde_json::json!({"ok":false,"error":format!("invalid memory_id: {e}")})
+                        .to_string();
+                }
+            }
+        }
+        None => None,
+    };
     let namespace = resolve_namespace(&store, &namespace).await;
     let namespace_str = namespace.as_str();
     let profile = arguments
@@ -7107,22 +8921,11 @@ async fn handle_export_canonical_rdf(arguments: &Value, store: Arc<dyn VectorSto
         return serde_json::json!({"ok":false,"error":format!("unsupported format: {format}")})
             .to_string();
     }
-    let memory_id_opt: Option<String> = arguments
-        .get("memory_id")
-        .and_then(|v| v.as_str())
-        .map(String::from);
-
     // Canonical export targets: an explicit memory_id exports exactly that
     // memory; a namespace without memory_id exports every memory in the
     // namespace (the MCP tool schema declares memory_id optional).
-    let id_targets: Vec<String> = match &memory_id_opt {
-        Some(id) => vec![match Uuid::parse_str(id) {
-            Ok(u) => u.to_string(),
-            Err(e) => {
-                return serde_json::json!({"ok":false,"error":format!("invalid memory_id: {e}")})
-                    .to_string();
-            }
-        }],
+    let id_targets: Vec<String> = match memory_id_target {
+        Some(id) => vec![id],
         None => match store.list(namespace_str, None, None).await {
             Ok(rows) => rows.into_iter().map(|r| r.id).collect(),
             Err(e) => return serde_json::json!({"ok":false,"error":e.to_string()}).to_string(),
@@ -7232,6 +9035,9 @@ async fn handle_export_canonical_rdf(arguments: &Value, store: Arc<dyn VectorSto
                     initial_fires,
                     valid_to,
                     rehearsal_script,
+                    None,
+                    None,
+                    &Default::default(),
                 );
                 // Honor profile parameter: mesh = canonical N-Quads wire format; local = full MemoryPayload JSON.
                 let result_obj: serde_json::Value = match profile {
@@ -7243,6 +9049,7 @@ async fn handle_export_canonical_rdf(arguments: &Value, store: Arc<dyn VectorSto
                             "format":format,
                             "canonical_hash":digest_str,
                             "quads":nquads_text,
+                            "ordering_metadata":"none",
                         });
                         if format == "trig" {
                             // Group the canonical quads into named-graph TriG
@@ -7273,6 +9080,7 @@ async fn handle_export_canonical_rdf(arguments: &Value, store: Arc<dyn VectorSto
                             "payload":rendered,
                             "format":format,
                             "canonical_hash":digest_str,
+                            "ordering_metadata":"none",
                         })
                     }
                     other => {
@@ -7424,10 +9232,21 @@ async fn handle_validate_canonical_rdf(arguments: &Value, store: Arc<dyn VectorS
         }
     };
 
+    // DR-2 is the address grammar; UUID is only the storage spelling. A
+    // malformed string is a typed ID refusal, decided before the UUID parser
+    // and before resolve_namespace lists the catalog. The handler's error
+    // contract is the JSON envelope, so the typed refusal travels inside it.
+    if let Err(e) = crate::domain::validate_id(&memory_id) {
+        return serde_json::json!({"ok":false,"valid":false,"violations":[e.to_string()]})
+            .to_string();
+    }
     let id = match Uuid::parse_str(&memory_id) {
         Ok(u) => u,
         Err(e) => return serde_json::json!({"ok":false,"valid":false,"violations":[format!("invalid memory_id: {e}")]}).to_string(),
     };
+    if let Err(e) = check_namespace_arg(&namespace) {
+        return e;
+    }
     let namespace = resolve_namespace(&store, &namespace).await;
     let namespace = namespace.as_str();
     let id_str = id.to_string();
@@ -7578,6 +9397,9 @@ async fn handle_validate_canonical_rdf(arguments: &Value, store: Arc<dyn VectorS
                 initial_fires,
                 valid_to,
                 rehearsal_script,
+                None,
+                None,
+                &Default::default(),
             );
             let created_by_str = payload.user_id.clone();
             let superseded_uuid = superseded_by.and_then(|s| Uuid::parse_str(s).ok());
@@ -7615,11 +9437,15 @@ async fn handle_validate_canonical_rdf(arguments: &Value, store: Arc<dyn VectorS
                 }),
                 relationships: rels_converted,
                 update_id: Uuid::parse_str(&update_id).unwrap_or(id),
+                bus_seq: None,
+                bus_generation: None,
+                applied_origins: Default::default(),
                 origin_mesh_epoch,
                 trust: trust_enum,
                 signer_did: None,
                 public_key: None,
                 signature: None,
+                signature_scheme: None,
                 patch: None,
             };
             let rdf_block = RdfBlock {
@@ -7629,8 +9455,8 @@ async fn handle_validate_canonical_rdf(arguments: &Value, store: Arc<dyn VectorS
                 quads: nquads_text,
             };
             match validate_canonical_rdf(&record, &rdf_block) {
-                Ok(()) => serde_json::json!({"ok":true,"valid":true,"namespace":namespace,"memory_id":memory_id,"violations":[]}).to_string(),
-                Err(violations) => serde_json::json!({"ok":true,"valid":false,"namespace":namespace,"memory_id":memory_id,"violations":violations}).to_string(),
+                Ok(()) => serde_json::json!({"ok":true,"valid":true,"namespace":namespace,"memory_id":memory_id,"ordering_metadata":"none","violations":[]}).to_string(),
+                Err(violations) => serde_json::json!({"ok":true,"valid":false,"namespace":namespace,"memory_id":memory_id,"ordering_metadata":"none","violations":violations}).to_string(),
             }
         }
         Ok(None) => serde_json::json!({"ok":false,"valid":false,"violations":["memory not found"]})
@@ -7657,12 +9483,11 @@ pub(crate) async fn handle_sparql_query(arguments: &Value, store: Arc<dyn Vector
         _ => sparesults::QueryResultsFormat::Json,
     };
 
-    let namespace = match arguments.get("namespace").and_then(|v| v.as_str()) {
-        Some(n) if !n.is_empty() => n.to_string(),
-        // No explicit namespace: resolve the project-root ("NeuroStrata")
-        // default the same way every other handler does.
-        _ => resolve_namespace(&store, "NeuroStrata").await,
+    let namespace_arg = match crate::domain::optional_namespace_arg(arguments, "NeuroStrata") {
+        Ok(n) => n,
+        Err(e) => return serde_json::json!({"ok":false,"error":e.to_string()}).to_string(),
     };
+    let namespace = resolve_namespace(&store, namespace_arg).await;
 
     let include_retired = arguments
         .get("include_retired")
@@ -7812,6 +9637,9 @@ pub(crate) async fn handle_twin_get(arguments: &Value, store: Arc<dyn VectorStor
         return serde_json::json!({"ok":false,"error":"twin_id required"}).to_string();
     };
     let req_version = arguments.get("version").and_then(|v| v.as_u64());
+    if let Err(e) = check_namespace_arg(ns_raw) {
+        return e;
+    }
     let namespace = resolve_namespace(&store, ns_raw).await;
     if let Some(v) = req_version {
         // Async history channel first; the rows fallback keeps a namespace
@@ -7947,6 +9775,9 @@ pub(crate) async fn handle_twin_set(
         vars.insert(k.clone(), f);
     }
 
+    if let Err(e) = check_namespace_arg(ns_raw) {
+        return e;
+    }
     let namespace = resolve_namespace(&store, ns_raw).await;
     let rows_raw = match store.list(&namespace, None, None).await {
         Ok(r) => r,
@@ -8020,7 +9851,7 @@ pub(crate) async fn handle_twin_set(
     // ReBAC write gate: a caller that names a principal must actually be
     // permitted to write memory of the target row's ownership/visibility.
     if let Some(req_principal) = arguments.get("principal").and_then(|v| v.as_str()) {
-        let resolved = crate::rebac::resolve_principal(req_principal, Some(req_principal));
+        let resolved = resolve_request_principal(Some(req_principal));
         if !crate::rebac::can_write_memory(&resolved, &base_payload.user_id, &base_payload.metadata)
         {
             return serde_json::json!({"ok":false,"error":"access denied by ReBAC policy"})
@@ -8140,6 +9971,9 @@ pub(crate) async fn handle_twin_diff(arguments: &Value, store: Arc<dyn VectorSto
     let Some(to_version) = arguments.get("to_version").and_then(|v| v.as_u64()) else {
         return serde_json::json!({"ok":false,"error":"to_version required"}).to_string();
     };
+    if let Err(e) = check_namespace_arg(ns_raw) {
+        return e;
+    }
     let namespace = resolve_namespace(&store, ns_raw).await;
     match crate::digital_twin::twin_diff(
         store.as_ref(),
@@ -8167,6 +10001,9 @@ pub(crate) async fn handle_twin_list(arguments: &Value, store: Arc<dyn VectorSto
     let Some(ns_raw) = arguments.get("namespace").and_then(|v| v.as_str()) else {
         return serde_json::json!({"ok":false,"error":"namespace required"}).to_string();
     };
+    if let Err(e) = check_namespace_arg(ns_raw) {
+        return e;
+    }
     let namespace = resolve_namespace(&store, ns_raw).await;
     let twins = crate::digital_twin::list_twins(store.as_ref(), &namespace).await;
     serde_json::json!({
@@ -8189,6 +10026,9 @@ pub(crate) async fn handle_export_rdf_star(
         .get("format")
         .and_then(|v| v.as_str())
         .unwrap_or("n-triples-star");
+    if let Err(e) = check_namespace_arg(ns_raw) {
+        return e;
+    }
     let namespace = resolve_namespace(&store, ns_raw).await;
     let rows_raw = match store.list(&namespace, None, None).await {
         Ok(r) => r,
@@ -8328,20 +10168,33 @@ pub(crate) async fn handle_provenance_for(
     let Some(memory_id) = arguments.get("memory_id").and_then(|v| v.as_str()) else {
         return serde_json::json!({"ok":false,"error":"memory_id required"}).to_string();
     };
+    if let Err(e) = check_namespace_arg(ns_raw) {
+        return e;
+    }
+    if let Err(e) = crate::domain::validate_id_for_read(memory_id) {
+        return serde_json::json!({"ok":false,"error":e.to_string()}).to_string();
+    }
     let namespace = resolve_namespace(&store, ns_raw).await;
-    match store.get(&namespace, memory_id).await {
-        Ok(Some((_, payload))) => {
+    if let Err(e) = crate::domain::validate_id_for_namespace(memory_id, &namespace) {
+        return serde_json::json!({"ok":false,"error":e.to_string()}).to_string();
+    }
+    match lookup_effective_row(store.as_ref(), &namespace, memory_id).await {
+        Ok(Some((effective_id, _, payload))) => {
             let prov = crate::rdf::provenance::extract_node_provenance(&payload.metadata, 0);
-            let warnings = crate::rdf::provenance::validate_node_provenance(memory_id, &prov);
+            let warnings = crate::rdf::provenance::validate_node_provenance(&effective_id, &prov);
             let edges = crate::store::ladybug::edge_specs(&payload.metadata);
             let edge_count = edges.len();
             let assertion_iri = crate::rdf::provenance::memory_assertion_iri(
-                &namespace, memory_id, "content", 0, 1,
+                &namespace,
+                &effective_id,
+                "content",
+                0,
+                1,
             );
             serde_json::json!({
                 "ok": true,
                 "namespace": namespace,
-                "memory_id": memory_id,
+                "memory_id": effective_id,
                 "provenance": prov,
                 "edge_count": edge_count,
                 "warnings": warnings,
@@ -8441,13 +10294,21 @@ pub(crate) async fn handle_storage_status(store: Arc<dyn VectorStore>) -> String
 }
 
 pub(crate) async fn handle_graphql_query(arguments: &Value, store: Arc<dyn VectorStore>) -> String {
+    handle_graphql_query_with_auth(arguments, &current_authenticated_principal(), store).await
+}
+
+pub(crate) async fn handle_graphql_query_with_auth(
+    arguments: &Value,
+    authenticated_principal: &str,
+    store: Arc<dyn VectorStore>,
+) -> String {
     let Some(query) = arguments.get("query").and_then(|v| v.as_str()) else {
         return serde_json::json!({"data":null,"errors":[{"message":"query required"}]})
             .to_string();
     };
     let variables = arguments.get("variables");
     let principal = crate::rebac::resolve_principal(
-        "admin",
+        authenticated_principal,
         arguments.get("principal").and_then(|v| v.as_str()),
     );
     let ns_raw = arguments
@@ -8459,6 +10320,9 @@ pub(crate) async fn handle_graphql_query(arguments: &Value, store: Arc<dyn Vecto
                 .and_then(|v| v.as_str())
         })
         .unwrap_or("NeuroStrata");
+    if let Err(e) = check_namespace_arg(ns_raw) {
+        return e;
+    }
     let namespace = resolve_namespace(&store, ns_raw).await;
     // Introspection/SDL queries run on the sync executor; data queries ride the
     // async executor so both GraphQL entry points stay exercised in production.
@@ -8518,7 +10382,7 @@ pub(crate) async fn handle_action(
     emb: Arc<dyn crate::traits::Embedder>,
     store: Arc<dyn VectorStore>,
 ) -> String {
-    handle_action_with_auth(arguments, "admin", emb, store).await
+    handle_action_with_auth(arguments, &current_authenticated_principal(), emb, store).await
 }
 
 pub(crate) async fn handle_action_with_auth(
@@ -8541,6 +10405,9 @@ pub(crate) async fn handle_action_with_auth(
     else {
         return serde_json::json!({"ok": false, "error": "action required"}).to_string();
     };
+    if let Err(e) = check_namespace_arg(ns_raw) {
+        return e;
+    }
     let namespace = resolve_namespace(&store, ns_raw).await;
     let Some(lb_store) = crate::traits::VectorStore::as_any(store.as_ref())
         .downcast_ref::<crate::store::ladybug::LadybugStore>()
@@ -8760,7 +10627,7 @@ pub(crate) async fn handle_scenario(
     emb: Arc<dyn crate::traits::Embedder>,
     store: Arc<dyn VectorStore>,
 ) -> String {
-    handle_scenario_with_auth(arguments, "admin", emb, store).await
+    handle_scenario_with_auth(arguments, &current_authenticated_principal(), emb, store).await
 }
 
 pub(crate) async fn handle_scenario_with_auth(
@@ -8783,6 +10650,9 @@ pub(crate) async fn handle_scenario_with_auth(
     else {
         return serde_json::json!({"ok": false, "error": "action required"}).to_string();
     };
+    if let Err(e) = check_namespace_arg(ns_raw) {
+        return e;
+    }
     let namespace = resolve_namespace(&store, ns_raw).await;
     let Some(lb_store) = crate::traits::VectorStore::as_any(store.as_ref())
         .downcast_ref::<crate::store::ladybug::LadybugStore>()
@@ -9287,7 +11157,7 @@ pub(crate) async fn handle_scenario_with_auth(
 }
 
 pub(crate) async fn handle_object_view(arguments: &Value, store: Arc<dyn VectorStore>) -> String {
-    handle_object_view_with_auth(arguments, "admin", store).await
+    handle_object_view_with_auth(arguments, &current_authenticated_principal(), store).await
 }
 
 pub(crate) async fn handle_object_view_with_auth(
@@ -9309,7 +11179,25 @@ pub(crate) async fn handle_object_view_with_auth(
     else {
         return serde_json::json!({"ok": false, "error": "id required"}).to_string();
     };
+    if let Err(e) = check_namespace_arg(ns_raw) {
+        return e;
+    }
+    if let Err(e) = crate::domain::validate_id_for_read(id_raw) {
+        return serde_json::json!({"ok": false, "error": e.to_string()}).to_string();
+    }
     let namespace = resolve_namespace(&store, ns_raw).await;
+    if let Err(e) = crate::domain::validate_id_for_namespace(id_raw, &namespace) {
+        return serde_json::json!({"ok": false, "error": e.to_string()}).to_string();
+    }
+    // A pre-existing noncanonical row is addressed by the spelling that
+    // exists, so the view hydrates the live row and reports its effective id.
+    let effective_id = match lookup_effective_row(store.as_ref(), &namespace, id_raw).await {
+        Ok(Some((effective, _, _))) => effective,
+        Ok(None) => id_raw.to_string(),
+        Err(e) => {
+            return serde_json::json!({"ok": false, "error": e.to_string()}).to_string();
+        }
+    };
     let Some(lb_store) = crate::traits::VectorStore::as_any(store.as_ref())
         .downcast_ref::<crate::store::ladybug::LadybugStore>()
     else {
@@ -9318,7 +11206,7 @@ pub(crate) async fn handle_object_view_with_auth(
 
     let req = crate::graph_read::object_view::ObjectViewRequest {
         namespace,
-        id: id_raw.to_string(),
+        id: effective_id,
         scenario_id: arguments
             .get("scenario_id")
             .and_then(|v| v.as_str())
@@ -9380,7 +11268,13 @@ pub(crate) async fn handle_locate(
     embedder: Arc<dyn Embedder>,
     store: Arc<dyn VectorStore>,
 ) -> String {
-    handle_locate_with_auth(arguments, Some("admin"), Some(&embedder), store).await
+    handle_locate_with_auth(
+        arguments,
+        Some(&current_authenticated_principal()),
+        Some(&embedder),
+        store,
+    )
+    .await
 }
 
 pub(crate) async fn handle_locate_with_auth(
@@ -9396,6 +11290,9 @@ pub(crate) async fn handle_locate_with_auth(
     else {
         return serde_json::json!({"ok": false, "error": "namespace required"}).to_string();
     };
+    if let Err(e) = check_namespace_arg(ns_raw) {
+        return serde_json::json!({"ok": false, "error": e}).to_string();
+    }
     let Some(query_raw) = arguments
         .get("query")
         .and_then(|v| v.as_str())
@@ -9454,7 +11351,7 @@ pub(crate) async fn handle_locate_with_auth(
 }
 
 pub(crate) async fn handle_diff_tour(arguments: &Value, store: Arc<dyn VectorStore>) -> String {
-    handle_diff_tour_with_auth(arguments, Some("admin"), store).await
+    handle_diff_tour_with_auth(arguments, Some(&current_authenticated_principal()), store).await
 }
 
 pub(crate) async fn handle_diff_tour_with_auth(
@@ -9469,6 +11366,9 @@ pub(crate) async fn handle_diff_tour_with_auth(
     else {
         return serde_json::json!({"ok": false, "error": "namespace required"}).to_string();
     };
+    if let Err(e) = check_namespace_arg(ns_raw) {
+        return serde_json::json!({"ok": false, "error": e}).to_string();
+    }
 
     let changed_spans: Option<Vec<crate::graph_read::diff_tour::ChangedFileSpan>> = arguments
         .get("changed_spans")
@@ -9520,7 +11420,7 @@ pub(crate) async fn handle_diff_tour_with_auth(
 }
 
 pub(crate) async fn handle_insights(arguments: &Value, store: Arc<dyn VectorStore>) -> String {
-    handle_insights_with_auth(arguments, Some("admin"), store).await
+    handle_insights_with_auth(arguments, Some(&current_authenticated_principal()), store).await
 }
 
 pub(crate) async fn handle_insights_with_auth(
@@ -9535,6 +11435,9 @@ pub(crate) async fn handle_insights_with_auth(
     else {
         return serde_json::json!({"ok": false, "error": "namespace required"}).to_string();
     };
+    if let Err(e) = check_namespace_arg(ns_raw) {
+        return serde_json::json!({"ok": false, "error": e}).to_string();
+    }
     let Some(action_raw) = arguments
         .get("action")
         .and_then(|v| v.as_str())
@@ -9677,6 +11580,9 @@ pub(crate) async fn handle_metrics_query(arguments: &Value, store: Arc<dyn Vecto
         .get("limit")
         .and_then(|v| v.as_u64())
         .unwrap_or(100) as usize;
+    if let Err(e) = check_namespace_arg(ns_raw) {
+        return e;
+    }
     let namespace = resolve_namespace(&store, ns_raw).await;
     // One series pointer: the persisted samples merged with the live series,
     // plus that series' rolling aggregate. Sweeps call this per series and
@@ -9848,6 +11754,9 @@ pub(crate) async fn handle_metrics_list(arguments: &Value, store: Arc<dyn Vector
         .get("namespace")
         .and_then(|v| v.as_str())
         .unwrap_or("NeuroStrata");
+    if let Err(e) = check_namespace_arg(ns_raw) {
+        return e;
+    }
     let namespace = resolve_namespace(&store, ns_raw).await;
     if let Some(ls) = crate::traits::VectorStore::as_any(store.as_ref())
         .downcast_ref::<crate::store::LadybugStore>()
@@ -9904,10 +11813,16 @@ pub(crate) async fn handle_chat_ask(
             tracing::warn!("Config::from_default_path failed in chat_ask, using defaults: {e}");
             Default::default()
         });
+    // Chat endpoint uses Config.default_principal (server config source) when no
+    // explicit principal argument is supplied; request-path MCP tool auth uses
+    // resolve_request_principal/current_authenticated_principal (F12 split, documented).
     let principal = arguments
         .get("principal")
         .and_then(|v| v.as_str())
         .unwrap_or(&cfg.default_principal);
+    if let Err(e) = check_namespace_arg(ns_raw) {
+        return e;
+    }
     let namespace = resolve_namespace(&store, ns_raw).await;
 
     let provider: Arc<dyn crate::rag_chat::LlmProvider> = if cfg.provider == "openai"
@@ -9964,6 +11879,9 @@ pub(crate) async fn handle_export_wasm_snapshot(
         .get("include_retired")
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
+    if let Err(e) = check_namespace_arg(ns_raw) {
+        return e;
+    }
     let namespace = resolve_namespace(&store, ns_raw).await;
     if let Some(ls) = crate::traits::VectorStore::as_any(store.as_ref())
         .downcast_ref::<crate::store::LadybugStore>()
@@ -10003,6 +11921,9 @@ async fn handle_domain_registry(
         Some(n) => n.to_string(),
         None => return serde_json::json!({"ok":false,"error":{"code":"INVALID_SLUG","message":"namespace missing"}}).to_string(),
     };
+    if let Err(e) = check_namespace_arg(&namespace) {
+        return e;
+    }
     let namespace = resolve_namespace(&store, &namespace).await;
     let namespace = namespace.as_str();
     let action = arguments
@@ -10042,6 +11963,9 @@ async fn handle_domain_registry(
             }).to_string()
         }
         "set" => {
+            // One lock from the first read to the upsert: a concurrent writer of
+            // the same row cannot be overwritten by this stale copy.
+            let _row_guard = crate::registry::REGISTRY_ROW_LOCK.lock().await;
             let slug_raw = match arguments.get("slug").and_then(|v| v.as_str()) {
                 Some(s) => s.to_string(),
                 None => return serde_json::json!({"ok":false,"error":{"code":"INVALID_SLUG","message":"slug missing"},"warnings":[]}).to_string(),
@@ -10145,6 +12069,9 @@ async fn handle_domain_registry(
             serde_json::json!({"ok":true,"registry":{"version":version,"domains":domains},"warnings":[]}).to_string()
         }
         "remove" => {
+            // One lock from the first read to the upsert: a concurrent writer of
+            // the same row cannot be overwritten by this stale copy.
+            let _row_guard = crate::registry::REGISTRY_ROW_LOCK.lock().await;
             let slug = match arguments.get("slug").and_then(|v| v.as_str()) {
                 Some(s) => s.to_string(),
                 None => return serde_json::json!({"ok":false,"error":{"code":"INVALID_SLUG","message":"slug missing"}}).to_string(),
@@ -10276,8 +12203,23 @@ async fn handle_supersede_memory(
         }
     }
 
+    if let Err(e) = check_namespace_arg(namespace) {
+        return e;
+    }
+    // The id names the row this call will read, replace and retire, so it is
+    // checked before resolve_namespace consults the catalog. Reads tolerate the
+    // bare file paths earlier releases persisted; new writes stay strict.
+    if let Err(e) = crate::domain::validate_id_for_read(id) {
+        return e.to_string();
+    }
     let namespace = resolve_namespace(&store, namespace).await;
     let namespace = namespace.as_str();
+    // A qualified id names the namespace that owns it. Without this guard a
+    // foreign-prefixed id stored its replacement here and only then failed the
+    // retirement lookup, leaving an orphaned successor in the wrong stratum.
+    if let Err(e) = crate::domain::validate_id_for_namespace(id, namespace) {
+        return e.to_string();
+    }
 
     // Retiring a row hides it from every future search, so the machine-wide
     // stratum keeps the same guard the destructive tools carry.
@@ -10290,11 +12232,13 @@ async fn handle_supersede_memory(
         return "ERROR [GLOBAL]: Refusing to supersede a memory in the machine-wide 'global' namespace. Rules there apply to every project on this machine. Pass allow_global=true only if you are certain, or supersede the project-local rule instead.".to_string();
     }
 
-    let (old_vector, mut old_payload) = match store.get(namespace, id).await {
-        Ok(Some(found)) => found,
-        Ok(None) => return format!("No memory with id {} in namespace {}.", id, namespace),
-        Err(e) => return format!("Failed to read memory {}: {}", id, e),
-    };
+    let (old_id, old_vector, mut old_payload) =
+        match lookup_effective_row(store.as_ref(), namespace, id).await {
+            Ok(Some((effective, vector, payload))) => (effective, vector, payload),
+            Ok(None) => return format!("No memory with id {} in namespace {}.", id, namespace),
+            Err(e) => return format!("Failed to read memory {}: {}", id, e),
+        };
+    let id = old_id.as_str();
 
     // Metadata must be a JSON object for lineage stamps. Legacy scalar/string
     // metadata silently produced success with no stamps, leaving the original
@@ -10306,17 +12250,38 @@ async fn handle_supersede_memory(
         );
     }
 
-    // Only refuse if the row is actually retired (valid_to set AND <= now).
-    // A still-live future expiry means the row is active and supersede should
-    // proceed; the scheduled expiry transfers to the replacement.
+    // Refuse a row that is already retired: an expiry at or before now, or a
+    // replacement already named in `superseded_by`. A still-live future
+    // expiry means the row is active and supersede should proceed; the
+    // scheduled expiry transfers to the replacement.
     let now = chrono::Utc::now().timestamp();
-    let is_already_retired = old_payload
-        .metadata
-        .get("valid_to")
-        .and_then(|v| v.as_i64())
-        .map(|vt| vt <= now)
-        .unwrap_or(false);
+    let is_already_retired = crate::store::ladybug::is_retired_at(&old_payload.metadata, now);
     if is_already_retired {
+        // A retry after a failed durable append finds the row already retired.
+        // Re-emit the retirement from the recorded successor so a stored
+        // mutation never lacks its mesh sync record.
+        let successor = old_payload
+            .metadata
+            .get("superseded_by")
+            .and_then(|value| value.as_str())
+            .unwrap_or(id)
+            .to_string();
+        if let Err(err) = bus
+            .emit_checked(
+                ThalamicPulse::Superseded {
+                    old_id: id.to_string(),
+                    new_id: successor,
+                    namespace: namespace.to_string(),
+                },
+                &RecursionToken::root(),
+            )
+            .await
+        {
+            return format!(
+                "Memory {} was already superseded, but the retry's durable sync record failed: {}. The row is unchanged; retry after the outbox is healthy.",
+                id, err
+            );
+        }
         return format!(
             "Memory {} was already superseded; it is history. Supersede the memory that replaced it, or add a new one.",
             id
@@ -10343,11 +12308,8 @@ async fn handle_supersede_memory(
             .and_then(|t| t.get("status"))
             .and_then(|s| s.as_str())
             == Some("in_progress");
-    let claim_assignee = old_payload
-        .metadata
-        .get("task")
-        .and_then(|t| t.get("assignee"))
-        .and_then(|a| a.as_str())
+    let claim_assignee = crate::task::claim::legacy_view_of(old_payload.metadata.get("task"))
+        .assignee
         .unwrap_or("unknown")
         .to_string();
 
@@ -10358,6 +12320,37 @@ async fn handle_supersede_memory(
     let mut carried: Vec<String> = Vec::new();
     let mut new_payload = old_payload.clone();
     new_payload.content = content.to_string();
+    // Caller-supplied exact_edge_targets/vault_source must not suppress AC4
+    // precheck or impersonate trusted vault provenance. Preserve exact-edge
+    // marker only for verified vault-synced rows AND only when the caller did
+    // not supply new edge targets/locations (a caller retarget supersede must
+    // be re-validated, so never carry exact_edge_targets forward then).
+    // An argument counts as supplied only with a real value: an explicit
+    // `null` retarget is a no-op and must not strip inherited provenance.
+    // `extracted_from` is enumerated too, so a future read of that argument
+    // cannot bypass the strip below.
+    let supplied = |key: &str| arguments.get(key).is_some_and(|value| !value.is_null());
+    let caller_supplied_targets = supplied("locations")
+        || supplied("related_to")
+        || supplied("contained_by")
+        || supplied("governs")
+        || supplied("depends_on")
+        || supplied("extracted_from");
+    let preserve_exact_edge_targets = !caller_supplied_targets
+        && old_payload
+            .metadata
+            .get("vault_source")
+            .and_then(|v| v.as_bool())
+            == Some(true);
+    if !preserve_exact_edge_targets {
+        // Both stamps go together: `vault_source` is trusted provenance a
+        // caller must never inject, and an unpreserved exact marker would
+        // suppress AC4 resolution on the replacement.
+        if let Some(obj) = new_payload.metadata.as_object_mut() {
+            obj.remove("exact_edge_targets");
+            obj.remove("vault_source");
+        }
+    }
     // Locations follow the same wholesale semantics as the pointers below
     // (guinea-pig Option 1: a replacement replaces everything).
     let mut locations_wrote_governs = false;
@@ -10400,7 +12393,18 @@ async fn handle_supersede_memory(
         // should point back, not a stale forward link.
         obj.remove("superseded_by");
         obj.insert("valid_from".to_string(), serde_json::json!(now));
-        obj.insert("access_count".to_string(), serde_json::json!(0));
+        // The correction keeps the old row's usage. Starting it at zero would
+        // rank the corrected text below siblings the old row outranked, in
+        // memories_for_file (access_count is a sort key) and in search (usage
+        // boost).
+        obj.insert(
+            "access_count".to_string(),
+            old_payload
+                .metadata
+                .get("access_count")
+                .cloned()
+                .unwrap_or(serde_json::json!(0)),
+        );
         obj.insert("supersedes".to_string(), serde_json::json!(id));
         // Transfer a scheduled future expiry to the replacement so the
         // replacement inherits the old row's deadline rather than silently
@@ -10468,6 +12472,10 @@ async fn handle_supersede_memory(
     // Write the replacement BEFORE retiring the original. If the second write
     // fails the namespace holds both versions, which is visible and repairable;
     // the other order would leave the rule retired with no successor.
+    let similar_query_vectors = [vector.clone(), old_vector.clone()];
+    let similar_scope = dedup_scope(&new_payload);
+    let old_content = old_payload.content.clone();
+    let old_is_task = old_payload.memory_type == "task";
     let replacement_report = match store.upsert(namespace, &new_id, vector, new_payload).await {
         Ok(report) => report,
         Err(e) => {
@@ -10484,12 +12492,7 @@ async fn handle_supersede_memory(
     // This is a lightweight CAS-style guard without new dependencies.
     match store.get(namespace, id).await {
         Ok(Some((_, re_read))) => {
-            let was_retired = re_read
-                .metadata
-                .get("valid_to")
-                .and_then(|v| v.as_i64())
-                .map(|vt| vt <= now)
-                .unwrap_or(false);
+            let was_retired = crate::store::ladybug::is_retired_at(&re_read.metadata, now);
             if was_retired {
                 // Another supersede raced us. We do NOT roll back: by the time
                 // this check runs the winner's successor is already active, and
@@ -10557,16 +12560,42 @@ async fn handle_supersede_memory(
 
     // Emit site 2. After both writes, not after the first: a pulse published
     // when only the successor existed would tell subscribers the old row was
-    // retired while it was still active. Fire-and-forget -- the move is
-    // durable either way.
-    bus.emit(
-        ThalamicPulse::Superseded {
-            old_id: id.to_string(),
-            new_id: new_id.clone(),
-            namespace: namespace.to_string(),
-        },
-        &RecursionToken::root(),
-    );
+    // retired while it was still active. Class M (Wave 3): `emit_checked` --
+    // this pulse is the retirement's sync record, so a failed durable append
+    // is reported rather than swallowed.
+    if let Err(err) = bus
+        .emit_checked(
+            ThalamicPulse::Superseded {
+                old_id: id.to_string(),
+                new_id: new_id.clone(),
+                namespace: namespace.to_string(),
+            },
+            &RecursionToken::root(),
+        )
+        .await
+    {
+        return format!(
+            "Superseded {} with {} in namespace {}, but the retirement's durable event record failed: {}. Both rows are stored; the mesh may not see the retirement until a later mutation or reconciliation.",
+            id, new_id, namespace, err
+        );
+    }
+
+    // Looked up after both writes, so the store's own live-row filter already
+    // drops the retired original; both ids are still excluded by name. A task
+    // is work, not a claim, so there is nothing for it to duplicate.
+    let similar = if old_is_task {
+        (Vec::new(), None)
+    } else {
+        similar_live_memories(
+            &store,
+            namespace,
+            similar_query_vectors,
+            similar_scope,
+            [content, old_content.as_str()],
+            [id, new_id.as_str()],
+        )
+        .await
+    };
 
     let mut report = format!(
         "Superseded {} with {} in namespace {}. The old memory keeps its text and is no longer returned by search; it is still readable by id.",
@@ -10635,7 +12664,128 @@ async fn handle_supersede_memory(
             content_lists.len()
         ));
     }
+    // Always present, and the last line, so a reader finds it in one place.
+    let (listed, lookup_error) = similar;
+    if let Some(e) = lookup_error {
+        report.push_str(&format!(
+            "\nThe lookup for other memories that state the same claim failed, so the list below may be incomplete: {}.",
+            e
+        ));
+    }
+    if !listed.is_empty() {
+        // Word overlap cannot tell "always X" from "never X": the agent reads
+        // each one whole before retiring anything.
+        report.push_str(
+            "\nThe live memories below share most of their words with this claim. Read each one whole (neurostrata_get_memory); supersede or archive each one that states the same claim, so no stale copy stays live.",
+        );
+    }
+    report.push_str(&format!(
+        "\nsimilar_memories: {}",
+        serde_json::Value::Array(listed)
+    ));
     report
+}
+
+/// Text similarity at or above which two memories count as the same claim:
+/// the token Jaccard bound add_memory's heuristic judge,
+/// find_duplicate_candidates and the conflict detector already use.
+const DUPLICATE_TEXT_SIMILARITY: f64 = 0.85;
+/// How many similar memories a supersede reply lists.
+const SIMILAR_MEMORIES_LISTED: usize = 5;
+/// Nearest rows scored for text similarity, from one vector query.
+const SIMILAR_MEMORIES_POOL: usize = 20;
+
+/// Live memories that read like the same claim as either text, best first.
+/// One vector query per text through the dedup candidate seam add_memory
+/// uses, so only live rows come back (not retired, archived, tasks or
+/// structural), then the duplicate bound on text similarity. Both texts are
+/// queried: stale copies sit near the old wording, and a rewrite can move the
+/// new wording far enough that they fall outside its pool.
+async fn similar_live_memories(
+    store: &Arc<dyn VectorStore>,
+    namespace: &str,
+    vectors: [Vec<f32>; 2],
+    scope: crate::traits::DedupCandidateScope,
+    texts: [&str; 2],
+    exclude: [&str; 2],
+) -> (Vec<Value>, Option<String>) {
+    let mut candidates: Vec<crate::traits::RawDistanceCandidate> = Vec::new();
+    // One failed query keeps what the other found; the error is reported.
+    let mut lookup_error = None;
+    for vector in vectors {
+        let found = store
+            .nearest_by_raw_distance(
+                namespace,
+                vector,
+                crate::traits::RawDistanceQuery {
+                    limit: SIMILAR_MEMORIES_POOL,
+                    scope: scope.clone(),
+                },
+            )
+            .await;
+        match found {
+            Ok(rows) => {
+                for c in rows {
+                    if !candidates.iter().any(|seen| seen.id == c.id) {
+                        candidates.push(c);
+                    }
+                }
+            }
+            Err(e) => lookup_error = Some(e.to_string()),
+        }
+    }
+    let mut scored: Vec<(f64, crate::traits::RawDistanceCandidate)> = candidates
+        .into_iter()
+        .filter(|c| !exclude.contains(&c.id.as_str()))
+        // Not offered for retiring: a row another instance wrote through the
+        // mesh is sovereign, and a failed-attempt record is evidence of one
+        // episode, not a copy of a claim (add_memory keeps the two apart too).
+        .filter(|c| c.payload.metadata.get("mesh").is_none())
+        .filter(|c| !crate::attempt::is_failed_attempt(&c.payload.metadata))
+        .filter_map(|c| {
+            let sim = texts
+                .iter()
+                .map(|t| f64::from(compute_token_jaccard(t, &c.payload.content)))
+                .fold(0.0, f64::max);
+            (sim >= DUPLICATE_TEXT_SIMILARITY).then_some((sim, c))
+        })
+        .collect();
+    scored.sort_by(|a, b| {
+        b.0.partial_cmp(&a.0)
+            .unwrap_or(Ordering::Equal)
+            .then_with(|| a.1.id.cmp(&b.1.id))
+    });
+    let listed = scored
+        .into_iter()
+        .take(SIMILAR_MEMORIES_LISTED)
+        .map(|(sim, c)| {
+            json!({
+                "id": c.id,
+                "memory_type": c.payload.memory_type,
+                "first_sentence": first_sentence(&c.payload.content),
+                "similarity": (sim * 100.0).round() / 100.0,
+            })
+        })
+        .collect();
+    (listed, lookup_error)
+}
+
+/// The first sentence of a memory: its first line, cut after the first
+/// `.`, `?` or `!` that a space follows, at most 200 characters ("..." marks
+/// a cut).
+fn first_sentence(content: &str) -> String {
+    let line = content.trim().lines().next().unwrap_or("").trim_end();
+    let end = [". ", "? ", "! "]
+        .iter()
+        .filter_map(|sep| line.find(sep).map(|i| i + 1))
+        .min()
+        .unwrap_or(line.len());
+    let sentence = &line[..end];
+    if sentence.chars().count() > 200 {
+        format!("{}...", sentence.chars().take(200).collect::<String>())
+    } else {
+        sentence.to_string()
+    }
 }
 
 async fn handle_rebuild_lexical_index(arguments: Value, store: Arc<dyn VectorStore>) -> String {
@@ -10708,6 +12858,9 @@ async fn handle_rebuild_communities(
         Some(n) => n,
         None => return "ERROR [NAMESPACE]: 'namespace' is missing. You MUST explicitly provide the specific project namespace.".to_string(),
     };
+    if let Err(e) = check_namespace_arg(namespace) {
+        return e;
+    }
     let namespace = resolve_namespace(&store, namespace).await;
     let namespace = namespace.as_str();
 
@@ -10960,13 +13113,16 @@ async fn handle_find_duplicate_candidates(arguments: Value, store: Arc<dyn Vecto
         Some(n) => n,
         None => return "ERROR [NAMESPACE]: 'namespace' is missing.".to_string(),
     };
+    if let Err(e) = check_namespace_arg(namespace) {
+        return e;
+    }
     let namespace = resolve_namespace(&store, namespace).await;
     let namespace = namespace.as_str();
 
     let threshold = arguments
         .get("threshold")
         .and_then(|v| v.as_f64())
-        .unwrap_or(0.85)
+        .unwrap_or(DUPLICATE_TEXT_SIMILARITY)
         .clamp(0.0, 1.0);
 
     let limit = arguments
@@ -11149,6 +13305,225 @@ fn finalize_search_report(report: String, arguments: &Value, results: &[SearchRe
     crate::search::append_search_contract_line(report, arguments, ids)
 }
 
+/// Stable lexical pages. The first page freezes the ranked rows in a bounded,
+/// short-lived snapshot; continuation reads from that snapshot so concurrent
+/// inserts, deletes and score changes cannot shift page boundaries.
+/// Process-local best-effort cache: TTL=120s, at most 8 snapshots retained,
+/// eviction/restart can invalidate tokens — caller must restart without
+/// 'snapshot' if snapshot is stale.
+/// Maximum ranked rows frozen per snapshot. Distinct from
+/// `LEXICAL_SNAPSHOT_MAX`, which caps how many snapshots are retained.
+const LEXICAL_SNAPSHOT_ROWS: usize = 1024;
+/// 120 second time-to-live for lexical page snapshots. Expired tokens are
+/// rejected with an error asking the caller to restart the search without
+/// 'snapshot'.
+const LEXICAL_SNAPSHOT_TTL: std::time::Duration = std::time::Duration::from_secs(120);
+/// Maximum number of snapshots retained in the process-local cache. After 8
+/// snapshots, the oldest entry is evicted; this is a process-local bound with no
+/// distributed consistency guarantee. Not to be confused with
+/// `LEXICAL_SNAPSHOT_ROWS`, which caps rows within a single snapshot.
+const LEXICAL_SNAPSHOT_MAX: usize = 8;
+
+struct LexicalSnapshot {
+    token: String,
+    signature: u64,
+    rows: Vec<SearchResult>,
+    domain_filter_applied: bool,
+    index_exhausted: bool,
+    created: std::time::Instant,
+}
+
+static LEXICAL_SNAPSHOTS: std::sync::OnceLock<std::sync::Mutex<Vec<LexicalSnapshot>>> =
+    std::sync::OnceLock::new();
+static LEXICAL_SNAPSHOT_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+fn lexical_snapshots() -> &'static std::sync::Mutex<Vec<LexicalSnapshot>> {
+    LEXICAL_SNAPSHOTS.get_or_init(|| std::sync::Mutex::new(Vec::new()))
+}
+
+/// Bind a snapshot to every argument except the continuation controls, so a
+/// caller cannot apply a page token to a different query or filter set.
+fn lexical_signature(arguments: &Value) -> u64 {
+    let mut clean = arguments.clone();
+    if let Some(obj) = clean.as_object_mut() {
+        obj.remove("offset");
+        obj.remove("snapshot");
+    }
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    clean.to_string().hash(&mut hasher);
+    hasher.finish()
+}
+
+fn lexical_store_snapshot(
+    mut rows: Vec<SearchResult>,
+    signature: u64,
+    domain_filter_applied: bool,
+    index_exhausted: bool,
+) -> String {
+    rows.truncate(LEXICAL_SNAPSHOT_ROWS);
+    let seq = LEXICAL_SNAPSHOT_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let token = format!("lx-{seq:x}-{signature:x}");
+    let mut guard = lexical_snapshots()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    guard.retain(|s| s.created.elapsed() < LEXICAL_SNAPSHOT_TTL);
+    if guard.len() >= LEXICAL_SNAPSHOT_MAX {
+        guard.remove(0);
+    }
+    guard.push(LexicalSnapshot {
+        token: token.clone(),
+        signature,
+        rows,
+        domain_filter_applied,
+        index_exhausted,
+        created: std::time::Instant::now(),
+    });
+    token
+}
+
+fn lexical_load_snapshot(token: &str, signature: u64) -> Option<(Vec<SearchResult>, bool, bool)> {
+    let guard = lexical_snapshots()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    guard
+        .iter()
+        .rev()
+        .find(|s| {
+            s.token == token
+                && s.signature == signature
+                && s.created.elapsed() < LEXICAL_SNAPSHOT_TTL
+        })
+        .map(|s| (s.rows.clone(), s.domain_filter_applied, s.index_exhausted))
+}
+
+/// Handler-side filters are applied to the frozen ranking before the page is
+/// chosen, so the continuation never skips a row the caller never saw.
+fn lexical_row_passes(
+    result: &SearchResult,
+    facets_filter: &[String],
+    node_sets_filter: &[String],
+    node_set_mode: &str,
+    search_filters: &crate::search::SearchFilters,
+) -> bool {
+    if !facets_filter.is_empty() {
+        let facets =
+            crate::domain::compute_facets(&result.payload.memory_type, &result.payload.metadata);
+        if !facets_filter.iter().all(|f| facets.contains(f)) {
+            return false;
+        }
+    }
+    if !node_sets_filter.is_empty() {
+        let sets: Vec<String> = result
+            .payload
+            .metadata
+            .get("node_set")
+            .map(|v| {
+                if let Some(s) = v.as_str() {
+                    vec![s.to_string()]
+                } else if let Some(arr) = v.as_array() {
+                    arr.iter()
+                        .filter_map(|x| x.as_str().map(|s| s.to_string()))
+                        .collect()
+                } else {
+                    vec![]
+                }
+            })
+            .unwrap_or_default();
+        let ok = if node_set_mode == "all" {
+            node_sets_filter.iter().all(|f| sets.contains(f))
+        } else {
+            node_sets_filter.iter().any(|f| sets.contains(f))
+        };
+        if !ok {
+            return false;
+        }
+    }
+    crate::search::passes_filters(
+        &result.payload.memory_type,
+        &result.payload.metadata,
+        &result.payload.location,
+        search_filters,
+    )
+}
+
+/// Decide whether a lexical page over a frozen ranking owes a continuation.
+/// True only while unread frozen rows remain below the page cursor
+/// (`next_offset < ranked_len`). At a snapshot boundary — a short page
+/// (handler-side filters consumed the ranking) or a terminal consumed offset
+/// — this returns false; the caller receives an honest bounded-scan-exhausted
+/// reply instead of re-entering a frozen page that cannot make progress.
+fn lexical_has_unread_rows(ranked_len: usize, next_offset: usize) -> bool {
+    next_offset < ranked_len
+}
+
+/// Surface a truncated page with the cursor and the token that pins its
+/// boundaries. A token is omitted only when the bounded scan itself ended.
+fn append_lexical_page_line(
+    report: String,
+    incomplete: bool,
+    next_offset: usize,
+    token: Option<&str>,
+) -> String {
+    if !incomplete {
+        return report;
+    }
+    match token {
+        Some(token) => format!(
+            "{report}\n\nlexical_page: incomplete — more matches remain; retry with offset={next_offset} snapshot={token}"
+        ),
+        None => format!(
+            "{report}\n\nlexical_page: incomplete — bounded scan exhausted at offset={next_offset}; narrow the query to see further matches"
+        ),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn revalidate_generic_lexical_snapshot_page(
+    store: &dyn VectorStore,
+    namespace: &str,
+    results: Vec<SearchResult>,
+    principal: &str,
+    include_tasks: bool,
+    include_archived: bool,
+    include_code_ast: bool,
+    domains: &[String],
+    check_domain: bool,
+) -> anyhow::Result<Vec<SearchResult>> {
+    let ids = results.iter().map(|r| r.id.clone()).collect::<Vec<_>>();
+    let mut fresh = std::collections::HashMap::new();
+    for (id, payload) in store.get_many(&[namespace], &ids).await? {
+        fresh.entry(id).or_insert(payload);
+    }
+    let now = chrono::Utc::now().timestamp();
+    let mut kept = Vec::with_capacity(results.len());
+    for mut result in results {
+        let Some(payload) = fresh.get(&result.id).cloned() else {
+            continue;
+        };
+        if (!include_tasks && payload.memory_type == "task")
+            || (!include_code_ast
+                && (payload.memory_type == "code_ast" || payload.memory_type == "doc_section"))
+            || (!include_archived && crate::lexical::archived_flag(&payload.metadata))
+            || crate::registry::is_registry_row(&payload.metadata)
+            || crate::synaptic_mesh::conflict::is_conflicting_metadata(&payload.metadata)
+            || crate::store::ladybug::is_retired_at(&payload.metadata, now)
+            || !crate::rebac::can_read_memory(principal, &payload.user_id, &payload.metadata)
+        {
+            continue;
+        }
+        if check_domain {
+            let row_domains = crate::domain::domain_keys(&payload.metadata);
+            if !domains.iter().any(|d| row_domains.contains(d)) {
+                continue;
+            }
+        }
+        result.payload = payload;
+        kept.push(result);
+    }
+    Ok(kept)
+}
+
 async fn handle_search_memory(
     arguments: Value,
     emb: Arc<dyn Embedder>,
@@ -11161,7 +13536,7 @@ async fn handle_search_memory(
                 "Missing 'query' parameter.".to_string(),
                 &arguments,
                 &[],
-            )
+            );
         }
     };
     let namespace = match arguments.get("namespace").and_then(|n| n.as_str()) {
@@ -11174,6 +13549,9 @@ async fn handle_search_memory(
             )
         }
     };
+    if let Err(e) = check_namespace_arg(namespace) {
+        return e;
+    }
     let namespace = resolve_namespace(&store, namespace).await;
     let namespace = namespace.as_str();
 
@@ -11224,6 +13602,13 @@ async fn handle_search_memory(
     let fuzzy_max_distance = crate::config::Config::from_default_path()
         .map(|config| config.lexical_fuzzy_max_distance.min(2))
         .unwrap_or(2);
+    // Continuation cursor for a previously truncated lexical page. Callers
+    // pass back `next_offset` from the search_contract line.
+    let offset = arguments
+        .get("offset")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0)
+        .min(usize::MAX as u64) as usize;
     let facets_filter: Vec<String> = arguments
         .get("facets")
         .map(|v| {
@@ -11329,7 +13714,7 @@ async fn handle_search_memory(
                     format!("ERROR [PATH_PREFIX]: {e}"),
                     &arguments,
                     vec![],
-                )
+                );
             }
         };
         search_filters.path_prefix_forms = prefix_forms;
@@ -11376,41 +13761,65 @@ async fn handle_search_memory(
         .collect();
 
     if search_mode == "lexical" || search_mode == "lexical-inhouse" {
-        let outcome_res = if search_mode == "lexical" {
-            if let Some(ls) = crate::traits::VectorStore::as_any(store.as_ref())
-                .downcast_ref::<crate::store::LadybugStore>()
-            {
-                ls.search_tantivy_lexical_with_options(
-                    namespace,
-                    &query,
-                    FETCH_LIMIT,
-                    include_tasks,
-                    include_archived,
-                    &slugs,
-                    principal,
-                    search_filters.include_code_ast,
-                )
-                .await
-            } else {
-                store
-                    .search_lexical(
+        let signature = lexical_signature(&arguments);
+        let token_arg = arguments
+            .get("snapshot")
+            .and_then(|v| v.as_str())
+            .map(str::to_string);
+        let (ranked, domain_filter_applied, index_exhausted, mut token) = if let Some(token) =
+            token_arg.as_deref()
+        {
+            // Continuation: read the frozen ranking instead of re-querying
+            // the live index, so page boundaries cannot shift underneath
+            // the caller. This also serves generic (non-Ladybug) stores.
+            let Some((rows, applied, exhausted)) = lexical_load_snapshot(token, signature) else {
+                return finalize_search_report(
+                        "ERROR [SNAPSHOT]: continuation token expired or belongs to a different search; restart without 'snapshot'.".to_string(),
+                        &arguments,
+                        &[],
+                    );
+            };
+            (rows, applied, exhausted, Some(token.to_string()))
+        } else {
+            let outcome_res = if search_mode == "lexical" {
+                if let Some(ls) = crate::traits::VectorStore::as_any(store.as_ref())
+                    .downcast_ref::<crate::store::LadybugStore>()
+                {
+                    ls.search_tantivy_lexical_paged(
                         namespace,
                         &query,
-                        FETCH_LIMIT,
+                        0,
+                        LEXICAL_SNAPSHOT_ROWS,
                         include_tasks,
                         include_archived,
                         &slugs,
                         principal,
-                        fuzzy_max_distance,
+                        search_filters.include_code_ast,
                     )
                     .await
-            }
-        } else {
-            store
-                .search_lexical(
+                } else {
+                    store
+                        .search_lexical(
+                            namespace,
+                            &query,
+                            LEXICAL_SNAPSHOT_ROWS,
+                            include_tasks,
+                            include_archived,
+                            &slugs,
+                            principal,
+                            fuzzy_max_distance,
+                        )
+                        .await
+                }
+            } else if let Some(ls) = crate::traits::VectorStore::as_any(store.as_ref())
+                .downcast_ref::<crate::store::LadybugStore>()
+            {
+                crate::store::ladybug::search_lexical_paged(
+                    ls,
                     namespace,
                     &query,
-                    FETCH_LIMIT,
+                    0,
+                    LEXICAL_SNAPSHOT_ROWS,
                     include_tasks,
                     include_archived,
                     &slugs,
@@ -11418,78 +13827,154 @@ async fn handle_search_memory(
                     fuzzy_max_distance,
                 )
                 .await
-        };
-        let outcome = match outcome_res {
-            Ok(outcome) => outcome,
-            Err(error) => {
-                return crate::search::append_search_contract_line(
-                    format!("Failed to search the lexical index: {error}"),
-                    &arguments,
-                    vec![],
-                );
+            } else {
+                store
+                    .search_lexical(
+                        namespace,
+                        &query,
+                        LEXICAL_SNAPSHOT_ROWS,
+                        include_tasks,
+                        include_archived,
+                        &slugs,
+                        principal,
+                        fuzzy_max_distance,
+                    )
+                    .await
+            };
+            let outcome = match outcome_res {
+                Ok(outcome) => outcome,
+                Err(error) => {
+                    return crate::search::append_search_contract_line(
+                        format!("Failed to search the lexical index: {error}"),
+                        &arguments,
+                        vec![],
+                    );
+                }
+            };
+            let mut rows = outcome.results;
+            rows.truncate(LEXICAL_SNAPSHOT_ROWS);
+            if let Some(q_ts) = crate::graph_read::temporal::extract_query_timestamp(&query) {
+                for r in &mut rows {
+                    let boost = crate::graph_read::temporal::temporal_proximity_boost(
+                        q_ts,
+                        &r.payload.metadata,
+                    );
+                    if boost > 0.0 {
+                        r.score = (r.score - boost).max(0.0);
+                    }
+                }
+                rows.sort_by(|a, b| a.score.total_cmp(&b.score).then_with(|| a.id.cmp(&b.id)));
             }
+            let exhausted = !outcome.incomplete;
+            let token = if rows.len() > DEFAULT_LIMIT || !exhausted {
+                Some(lexical_store_snapshot(
+                    rows.clone(),
+                    signature,
+                    outcome.domain_filter_applied,
+                    exhausted,
+                ))
+            } else {
+                None
+            };
+            (rows, outcome.domain_filter_applied, exhausted, token)
         };
 
-        let mut results = outcome.results;
-        if !facets_filter.is_empty() {
-            results.retain(|r| {
-                let facets =
-                    crate::domain::compute_facets(&r.payload.memory_type, &r.payload.metadata);
-                facets_filter.iter().all(|f| facets.contains(f))
-            });
+        // Filter the frozen ranking before choosing the page. The cursor stops
+        // at the last candidate actually shown, so rejected or truncated rows
+        // are never silently skipped.
+        let mut cursor = offset.min(ranked.len());
+        let mut page = Vec::with_capacity(DEFAULT_LIMIT);
+        while cursor < ranked.len() && page.len() < DEFAULT_LIMIT {
+            let candidate = ranked[cursor].clone();
+            cursor += 1;
+            if lexical_row_passes(
+                &candidate,
+                &facets_filter,
+                &node_sets_filter,
+                &node_set_mode,
+                &search_filters,
+            ) {
+                page.push(candidate);
+            }
         }
-        if !node_sets_filter.is_empty() {
-            results.retain(|r| {
-                let sets: Vec<String> = r
-                    .payload
-                    .metadata
-                    .get("node_set")
-                    .map(|v| {
-                        if let Some(s) = v.as_str() {
-                            vec![s.to_string()]
-                        } else if let Some(arr) = v.as_array() {
-                            arr.iter()
-                                .filter_map(|x| x.as_str().map(|s| s.to_string()))
-                                .collect()
-                        } else {
-                            vec![]
-                        }
-                    })
-                    .unwrap_or_default();
-                if node_set_mode == "all" {
-                    node_sets_filter.iter().all(|f| sets.contains(f))
-                } else {
-                    node_sets_filter.iter().any(|f| sets.contains(f))
+        let mut results = page;
+        let lexical_next_offset = if results.len() < DEFAULT_LIMIT {
+            ranked.len()
+        } else {
+            cursor
+        };
+        if token_arg.is_some() {
+            let revalidated = if let Some(ls) = crate::traits::VectorStore::as_any(store.as_ref())
+                .downcast_ref::<crate::store::LadybugStore>()
+            {
+                crate::store::ladybug::revalidate_lexical_snapshot_page(
+                    ls,
+                    namespace,
+                    results,
+                    principal,
+                    include_tasks,
+                    include_archived,
+                    search_filters.include_code_ast,
+                    &slugs,
+                    domain_filter_applied,
+                )
+                .await
+            } else {
+                revalidate_generic_lexical_snapshot_page(
+                    store.as_ref(),
+                    namespace,
+                    results,
+                    principal,
+                    include_tasks,
+                    include_archived,
+                    search_filters.include_code_ast,
+                    &slugs,
+                    domain_filter_applied,
+                )
+                .await
+            };
+            results = match revalidated {
+                Ok(rows) => rows,
+                Err(error) => {
+                    return finalize_search_report(
+                        format!("Failed to revalidate the lexical snapshot page: {error}"),
+                        &arguments,
+                        &[],
+                    );
                 }
-            });
-        }
-        if has_upgraded_filters {
-            results.retain(|r| {
-                crate::search::passes_filters(
-                    &r.payload.memory_type,
-                    &r.payload.metadata,
-                    &r.payload.location,
+            };
+            results.retain(|row| {
+                lexical_row_passes(
+                    row,
+                    &facets_filter,
+                    &node_sets_filter,
+                    &node_set_mode,
                     &search_filters,
                 )
             });
         }
-        if let Some(q_ts) = crate::graph_read::temporal::extract_query_timestamp(&query) {
-            for r in &mut results {
-                let boost = crate::graph_read::temporal::temporal_proximity_boost(
-                    q_ts,
-                    &r.payload.metadata,
-                );
-                if boost > 0.0 {
-                    r.score = (r.score - boost).max(0.0);
-                }
-            }
-            results.sort_by(|a, b| a.score.total_cmp(&b.score).then_with(|| a.id.cmp(&b.id)));
+        let more_rows = lexical_has_unread_rows(ranked.len(), lexical_next_offset);
+        let lexical_incomplete = more_rows || !index_exhausted;
+        if lexical_incomplete && more_rows && token.is_none() {
+            token = Some(lexical_store_snapshot(
+                ranked.clone(),
+                signature,
+                domain_filter_applied,
+                index_exhausted,
+            ));
         }
-        results.truncate(DEFAULT_LIMIT);
+        if !more_rows {
+            token = None;
+        }
 
         if results.is_empty() {
             return finalize_search_report(
-                "No relevant memories found.".to_string(),
+                append_lexical_page_line(
+                    "No relevant memories found.".to_string(),
+                    lexical_incomplete,
+                    lexical_next_offset,
+                    token.as_deref(),
+                ),
                 &arguments,
                 &results,
             );
@@ -11545,11 +14030,20 @@ async fn handle_search_memory(
             ));
         }
         if !domain_requested {
-            return finalize_search_report(report, &arguments, &results);
+            return finalize_search_report(
+                append_lexical_page_line(
+                    report,
+                    lexical_incomplete,
+                    lexical_next_offset,
+                    token.as_deref(),
+                ),
+                &arguments,
+                &results,
+            );
         }
         let mode_line = if slugs.is_empty() {
             "domain filter: skipped — the domain did not normalize; the results are unfiltered (lexical)"
-        } else if outcome.domain_filter_applied {
+        } else if domain_filter_applied {
             "domain filter: applied (lexical)"
         } else {
             "domain filter: skipped — no row matched the domain; the results are unfiltered (lexical)"
@@ -11557,7 +14051,16 @@ async fn handle_search_memory(
         return format!(
             "{}\n\n{}",
             mode_line,
-            finalize_search_report(report, &arguments, &results)
+            finalize_search_report(
+                append_lexical_page_line(
+                    report,
+                    lexical_incomplete,
+                    lexical_next_offset,
+                    token.as_deref(),
+                ),
+                &arguments,
+                &results
+            )
         );
     }
 
@@ -11687,7 +14190,8 @@ async fn handle_search_memory(
         // substitute worst-case lexical distance 1.0; lexical-only rows
         // substitute worst-case vector distance 1.0.
         // In 'hybrid' mode on LadybugStore, search_hybrid_with_domain already fused
-        // HNSW + Tantivy + symbol + graph expansion via RRF.
+        // exact vector distance scan (array_distance) + Tantivy + symbol + graph
+        // expansion via RRF.
         if search_mode == "vector" || !is_ladybug_store {
             let lexical_outcome = store
                 .search_lexical(
@@ -11913,6 +14417,37 @@ async fn handle_search_memory(
 /// spelling it was stored with; a genuinely new name is left exactly as the
 /// caller wrote it. Listing namespaces costs about two milliseconds, so this
 /// runs on every call rather than being cached and going stale.
+/// Validate a caller-supplied namespace with the canonical DR-1 rule before
+/// `resolve_namespace` consults the catalog (issue #412). Every server entry
+/// point calls this first; the resolver's case-insensitive result is still
+/// used for addressing, but malformed input never reaches a store read.
+pub(crate) fn check_namespace_arg(namespace: &str) -> Result<(), String> {
+    crate::domain::validate_namespace(namespace).map_err(|e| e.to_string())
+}
+
+/// Read the row a caller's id addresses, preferring the exact spelling this
+/// namespace would write and falling back to the spelling an older release
+/// stored. Returns the effective id together with the row so a read-modify-
+/// write handler can bind every following write, event and reply to the row it
+/// actually read instead of forking a canonical twin.
+pub(crate) async fn lookup_effective_row(
+    store: &dyn VectorStore,
+    namespace: &str,
+    id: &str,
+) -> anyhow::Result<Option<(String, Vec<f32>, crate::traits::MemoryPayload)>> {
+    let canonical = crate::domain::canonicalize_id_for_namespace(id, namespace)
+        .unwrap_or_else(|_| id.to_string());
+    if let Some((vector, payload)) = store.get(namespace, &canonical).await? {
+        return Ok(Some((canonical, vector, payload)));
+    }
+    if canonical != id {
+        if let Some((vector, payload)) = store.get(namespace, id).await? {
+            return Ok(Some((id.to_string(), vector, payload)));
+        }
+    }
+    Ok(None)
+}
+
 pub(crate) async fn resolve_namespace(store: &Arc<dyn VectorStore>, requested: &str) -> String {
     match store.list_namespaces().await {
         Ok(existing) => {
@@ -12019,35 +14554,46 @@ pub(crate) async fn set_metadata(
     new_metadata: serde_json::Value,
     principal: &str,
 ) -> anyhow::Result<MetadataOutcome> {
+    // Defense in depth: the daemon route validates the same two rules before
+    // resolution, but the CLI shares this function and must not be a way past
+    // them.
+    crate::domain::validate_id_for_read(id).map_err(|e| anyhow::anyhow!("{e}"))?;
+    crate::domain::validate_id_for_namespace(id, namespace).map_err(|e| anyhow::anyhow!("{e}"))?;
     if let Some(rejection) = scan_for_set_metadata(&new_metadata) {
         return Err(anyhow::anyhow!("{}", rejection));
     }
 
-    let (vector, mut payload) = match store.get(namespace, id).await? {
-        Some(found) => found,
-        None => return Ok(MetadataOutcome::NotFound),
-    };
-    if payload.user_id == "auto-ingestor" || id.contains(crate::parser::ingest::NAMESPACE_SEPARATOR)
+    let (effective_id, vector, mut payload) =
+        match lookup_effective_row(store, namespace, id).await? {
+            Some(found) => found,
+            None => return Ok(MetadataOutcome::NotFound),
+        };
+    // The row that was read decides, not the caller's spelling: an ingested
+    // row reached through a differently-cased prefix is still ingested.
+    if payload.user_id == "auto-ingestor"
+        || effective_id.contains(crate::parser::ingest::NAMESPACE_SEPARATOR)
     {
         return Ok(MetadataOutcome::Ingested);
     }
 
     if !crate::rebac::can_write_memory(principal, &payload.user_id, &payload.metadata) {
         return Err(anyhow::anyhow!(
-            "access denied by ReBAC policy: '{principal}' may not update metadata on '{id}'"
+            "access denied by ReBAC policy: '{principal}' may not update metadata on '{effective_id}'"
         ));
     }
     if metadata_changes_ownership(&payload.user_id, &payload.metadata, &new_metadata) {
         let owner = crate::rebac::extract_resource_owner(&payload.user_id, &payload.metadata);
         if principal != "admin" && principal != owner {
             return Err(anyhow::anyhow!(
-                "access denied by ReBAC policy: only the owner or an admin may change ownership or visibility of '{id}'"
+                "access denied by ReBAC policy: only the owner or an admin may change ownership or visibility of '{effective_id}'"
             ));
         }
     }
 
     payload.metadata = new_metadata;
-    store.upsert(namespace, id, vector, payload).await?;
+    store
+        .upsert(namespace, &effective_id, vector, payload)
+        .await?;
     Ok(MetadataOutcome::Updated)
 }
 
@@ -12078,6 +14624,12 @@ pub(crate) async fn edit_memory(
     content: &str,
     location: &str,
 ) -> anyhow::Result<EditOutcome> {
+    // Defense in depth: /edit validates the address before resolution, but the
+    // CLI reaches this shared function directly. The id belongs to the old
+    // namespace; a foreign prefix must never be edited through it.
+    crate::domain::validate_id_for_read(id).map_err(|e| anyhow::anyhow!("{e}"))?;
+    crate::domain::validate_id_for_namespace(id, old_namespace)
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
     // Secret scan on the manual edit path: an edit is as permanent as an add.
     if let Some(rejection) =
         crate::secrets::scan_entry_point(content, &serde_json::json!({}), "edit_memory")
@@ -12085,11 +14637,15 @@ pub(crate) async fn edit_memory(
         return Err(anyhow::anyhow!("{}", rejection));
     }
 
-    let (vector, mut payload) = match store.get(old_namespace, id).await? {
-        Some(found) => found,
-        None => return Ok(EditOutcome::NotFound),
-    };
-    if payload.user_id == "auto-ingestor" || id.contains(crate::parser::ingest::NAMESPACE_SEPARATOR)
+    let (effective_id, vector, mut payload) =
+        match lookup_effective_row(store, old_namespace, id).await? {
+            Some(found) => found,
+            None => return Ok(EditOutcome::NotFound),
+        };
+    // The row that was read decides, not the caller's spelling: an ingested
+    // row reached through a differently-cased prefix is still ingested.
+    if payload.user_id == "auto-ingestor"
+        || effective_id.contains(crate::parser::ingest::NAMESPACE_SEPARATOR)
     {
         return Ok(EditOutcome::Ingested);
     }
@@ -12105,9 +14661,13 @@ pub(crate) async fn edit_memory(
     payload.content = content.to_string();
     payload.location = location.to_string();
 
-    store.upsert(old_namespace, id, vector, payload).await?;
+    store
+        .upsert(old_namespace, &effective_id, vector, payload)
+        .await?;
     if old_namespace != new_namespace {
-        store.relocate(id, old_namespace, new_namespace).await?;
+        store
+            .relocate(&effective_id, old_namespace, new_namespace)
+            .await?;
     }
     Ok(EditOutcome::Edited)
 }
@@ -12415,14 +14975,9 @@ async fn build_guard_validator(
         .and_then(|v| v.as_str())
         .unwrap_or("global");
     // Validate namespace shape the same way handle_get_memory does, so the
-    // guard surface inherits the same project-vs-path rejection contract.
-    if namespace.contains('/') || namespace.contains('\\') || namespace.is_empty() {
-        return Err(format!(
-            "ERROR [NAMESPACE]: '{}' is not a valid namespace for guard_{}. \
-             Namespaces are exact project names (e.g., 'NeuroStrata') or 'global'.",
-            namespace, what
-        ));
-    }
+    // guard surface inherits the same DR-1 rejection contract.
+    crate::domain::validate_namespace(namespace)
+        .map_err(|e| format!("{} (requested by guard_{})", e, what))?;
     let validator = GuardValidator::new(store, embedder, namespace).await;
     Ok((validator, namespace.to_string()))
 }
@@ -12546,10 +15101,10 @@ async fn handle_guard_validate(
                 );
             }
             // AC2: a claimed task exists, so the mutating action must pass the
-            // session/worktree preflight before rule validation runs. Resolve
-            // the active InProgress task in strict specificity order, so one
-            // session's task cannot hijack another worktree's Breath gate:
-            // named id > session+worktree > session > worktree > first row.
+            // session/worktree preflight before rule validation runs. With a
+            // session, the one resolver picks the task (`task::resolve`);
+            // without one: named id > worktree. No match means unbound, never
+            // another worktree's first in_progress row.
             let caller_session = arguments
                 .get("session_id")
                 .and_then(|v| v.as_str())
@@ -12565,41 +15120,66 @@ async fn handle_guard_validate(
                 crate::task::gate::is_task(m)
                     && crate::task::gate::task_status(m) == crate::task::machine::Status::InProgress
             };
-            let task_matches = |m: &SearchResult, key: &str, expected: &str| {
-                m.payload
-                    .metadata
-                    .get("task")
-                    .and_then(|t| t.get(key))
-                    .and_then(|v| v.as_str())
-                    == Some(expected)
-            };
-            let active_task_row: Option<&SearchResult> = arguments
+            let named_row = arguments
                 .get("active_task_id")
                 .and_then(|v| v.as_str())
-                .and_then(|tid| memories.iter().find(|m| m.id == tid && in_progress(m)))
-                .or_else(|| match (caller_session, caller_worktree) {
-                    (Some(s), Some(w)) => memories.iter().find(|m| {
-                        in_progress(m)
-                            && task_matches(m, "session_id", s)
-                            && task_matches(m, "worktree", w)
-                    }),
-                    _ => None,
-                })
-                .or_else(|| {
-                    caller_session.and_then(|s| {
-                        memories
-                            .iter()
-                            .find(|m| in_progress(m) && task_matches(m, "session_id", s))
-                    })
-                })
-                .or_else(|| {
+                .and_then(|tid| memories.iter().find(|m| m.id == tid && in_progress(m)));
+            let now = chrono::Utc::now().timestamp();
+            let active_task_row: Option<&SearchResult> = match caller_session {
+                // A call that names its session asks the one resolver. A named
+                // task counts only when the resolver would give the caller that
+                // task; else the resolver answers.
+                Some(session_id) => {
+                    let caller = crate::task::resolve::Caller {
+                        session_id,
+                        folder: caller_worktree,
+                        agent_id: arguments
+                            .get("agent_id")
+                            .and_then(|v| v.as_str())
+                            .map(str::trim)
+                            .filter(|a| !a.is_empty()),
+                    };
+                    named_row
+                        .filter(|m| {
+                            crate::task::resolve::accepts_named(
+                                &memories,
+                                &caller,
+                                in_progress,
+                                &m.id,
+                            )
+                        })
+                        .or_else(|| {
+                            crate::task::resolve::active_task_for(&memories, &caller, in_progress)
+                        })
+                }
+                None => named_row.or_else(|| {
                     caller_worktree.and_then(|w| {
                         memories
                             .iter()
-                            .find(|m| in_progress(m) && task_matches(m, "worktree", w))
+                            .find(|m| in_progress(m) && crate::task::gate::task_in_worktree(m, w))
                     })
-                })
-                .or_else(|| memories.iter().find(|m| in_progress(m)));
+                }),
+            };
+            // The holder's own guard call keeps its lease.
+            if let (Some(session_id), Some(row)) = (caller_session, active_task_row) {
+                let caller = crate::task::resolve::Caller {
+                    session_id,
+                    folder: caller_worktree,
+                    agent_id: None,
+                };
+                if crate::task::resolve::renewal_due(row, &caller, now, true) {
+                    crate::task::resolve::renew_seen_at(
+                        &store,
+                        &namespace,
+                        &row.id,
+                        session_id,
+                        now,
+                        caller_worktree,
+                        true,
+                    )
+                    .await;
+                }
+            }
             let active_task_id = active_task_row.map(|m| m.id.as_str());
             let session_id = arguments
                 .get("session_id")
@@ -12611,10 +15191,7 @@ async fn handle_guard_validate(
             // preflight passes when an InProgress task exists in the namespace.
             let effective_session_id: String = if session_id.is_empty() || session_id == "unknown" {
                 active_task_row
-                    .and_then(|m| m.payload.metadata.get("task"))
-                    .and_then(|t| t.get("session_id"))
-                    .and_then(|v| v.as_str())
-                    .filter(|s| !s.trim().is_empty())
+                    .and_then(crate::task::claim::holder_session)
                     .map(String::from)
                     .unwrap_or_default()
             } else {
@@ -12962,6 +15539,280 @@ mod tests {
     use super::*;
     use crate::events::{RecursionToken, ThalamicBus, ThalamicPulse};
     use crate::guard::testkit::MockStore;
+
+    // resolve_mcp_principal removed (dead in production; server::resolve_request_principal
+    // is the request-path resolver). F12: split responsibilities documented at server resolver.
+    // Moved here from rebac.rs tests because integration-test shims compile rebac.rs without mod server.
+    #[test]
+    fn resolve_request_principal_uses_env_principal() {
+        let _lock = crate::rebac::ENV_LOCK.lock().unwrap();
+        let _home = crate::rebac::tests::HomeGuard::empty();
+        {
+            let _p = crate::rebac::tests::EnvGuard::set("NEUROSTRATA_PRINCIPAL", "alice");
+            let _s = crate::rebac::tests::EnvGuard::unset("NEUROSTRATA_STRICT_REBAC");
+            assert_eq!(resolve_request_principal(Some("admin")), "alice");
+            assert_eq!(resolve_request_principal(None), "alice");
+        }
+        {
+            let _p = crate::rebac::tests::EnvGuard::unset("NEUROSTRATA_PRINCIPAL");
+            let _s = crate::rebac::tests::EnvGuard::set("NEUROSTRATA_STRICT_REBAC", "1");
+            assert_eq!(resolve_request_principal(None), "anonymous");
+        }
+        {
+            let _p = crate::rebac::tests::EnvGuard::unset("NEUROSTRATA_PRINCIPAL");
+            let _s = crate::rebac::tests::EnvGuard::unset("NEUROSTRATA_STRICT_REBAC");
+            let principal = resolve_request_principal(None);
+            assert_ne!(
+                principal, "admin",
+                "no-env/no-config default must not be admin"
+            );
+            assert_eq!(principal, "anonymous");
+        }
+    }
+
+    /// #683/#672 P1-1: strict mode overrides a config-file default principal.
+    #[test]
+    fn strict_mode_overrides_config_default_principal() {
+        let _lock = crate::rebac::ENV_LOCK.lock().unwrap();
+        let _home = crate::rebac::tests::HomeGuard::with_default_principal("config-admin");
+        let _p = crate::rebac::tests::EnvGuard::unset("NEUROSTRATA_PRINCIPAL");
+        let _s = crate::rebac::tests::EnvGuard::set("NEUROSTRATA_STRICT_REBAC", "1");
+        assert_eq!(current_authenticated_principal(), "anonymous");
+        assert_eq!(resolve_request_principal(None), "anonymous");
+    }
+
+    #[test]
+    fn lexical_page_line_surfaces_truncation_and_cursor() {
+        let complete = append_lexical_page_line("body".to_string(), false, 7, Some("lx-1"));
+        assert_eq!(complete, "body", "complete pages must stay byte-identical");
+        let truncated = append_lexical_page_line("body".to_string(), true, 7, Some("lx-1"));
+        assert!(
+            truncated.contains("incomplete")
+                && truncated.contains("offset=7")
+                && truncated.contains("snapshot=lx-1"),
+            "a truncated page must surface the verdict, offset and token: {truncated}"
+        );
+        let exhausted = append_lexical_page_line("body".to_string(), true, 7, None);
+        assert!(
+            exhausted.contains("bounded scan exhausted") && !exhausted.contains("snapshot="),
+            "an exhausted bounded scan must not offer an unusable cursor: {exhausted}"
+        );
+        let outcome = crate::traits::LexicalSearchOutcome::new(vec![], false);
+        assert!(!outcome.incomplete && outcome.next_offset == 0);
+    }
+
+    #[test]
+    fn lexical_snapshot_binds_token_to_search_arguments() {
+        let args = serde_json::json!({"query":"stable","namespace":"ns","mode":"lexical"});
+        let signature = lexical_signature(&args);
+        let token = lexical_store_snapshot(Vec::new(), signature, false, true);
+        assert!(lexical_load_snapshot(&token, signature).is_some());
+        assert!(
+            lexical_load_snapshot(&token, signature ^ 1).is_none(),
+            "a token from a different search must be refused"
+        );
+        let mut other = args.clone();
+        other["query"] = serde_json::json!("different");
+        assert!(lexical_load_snapshot(&token, lexical_signature(&other)).is_none());
+        let mut continuation = args.clone();
+        continuation["offset"] = serde_json::json!(5);
+        continuation["snapshot"] = serde_json::json!(token);
+        assert_eq!(
+            lexical_signature(&continuation),
+            signature,
+            "continuation controls must not change the signature"
+        );
+    }
+
+    #[test]
+    fn lexical_snapshot_pages_stably_under_concurrent_writes() {
+        let args = serde_json::json!({"query":"stable","namespace":"ns","mode":"lexical"});
+        let signature = lexical_signature(&args);
+        let rows = (0..7)
+            .map(|i| crate::traits::SearchResult {
+                id: format!("r{i}"),
+                score: i as f32,
+                payload: crate::traits::MemoryPayload {
+                    content: String::new(),
+                    user_id: "owner".to_string(),
+                    memory_type: "fact".to_string(),
+                    agent_name: None,
+                    location: String::new(),
+                    location_lines: String::new(),
+                    metadata: serde_json::json!({}),
+                },
+                evidence: None,
+            })
+            .collect::<Vec<_>>();
+        let token = lexical_store_snapshot(rows, signature, false, true);
+        // A second page is read from the frozen rows, independent of any write
+        // that changes the live ranking in the meantime.
+        let frozen = lexical_load_snapshot(&token, signature)
+            .expect("live token")
+            .0;
+        let page = frozen
+            .iter()
+            .skip(5)
+            .take(2)
+            .map(|r| r.id.clone())
+            .collect::<Vec<_>>();
+        assert_eq!(page, vec!["r5".to_string(), "r6".to_string()]);
+    }
+
+    #[test]
+    fn lexical_snapshot_storage_enforces_row_bound() {
+        let args = serde_json::json!({"query":"stable","namespace":"ns","mode":"lexical"});
+        let signature = lexical_signature(&args);
+        let rows = (0..=LEXICAL_SNAPSHOT_ROWS)
+            .map(|i| SearchResult {
+                id: format!("row-{i}"),
+                score: i as f32,
+                payload: crate::traits::MemoryPayload {
+                    content: String::new(),
+                    user_id: "owner".to_string(),
+                    memory_type: "fact".to_string(),
+                    agent_name: None,
+                    location: String::new(),
+                    location_lines: String::new(),
+                    metadata: serde_json::json!({}),
+                },
+                evidence: None,
+            })
+            .collect::<Vec<_>>();
+        let first_id = rows[0].id.clone();
+        let final_retained_id = rows[1023].id.clone();
+        let token = lexical_store_snapshot(rows, signature, false, true);
+        let (stored, _, _) = lexical_load_snapshot(&token, signature).expect("live token");
+        assert_eq!(stored.len(), LEXICAL_SNAPSHOT_ROWS);
+        assert_eq!(stored.first().map(|row| &row.id), Some(&first_id));
+        assert_eq!(stored.last().map(|row| &row.id), Some(&final_retained_id));
+    }
+
+    #[tokio::test]
+    async fn lexical_snapshot_revalidates_visibility_without_rewinding_the_cursor() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let store: Arc<dyn VectorStore> = Arc::new(
+            crate::store::LadybugStore::for_testing(dir.path().join("db"), 4)
+                .expect("open temp database"),
+        );
+        store.init("probe").await.expect("init namespace");
+        for index in 0..12 {
+            let content = format!("stable continuation row {index}");
+            let vector = StubEmbedder.embed(&content).await.expect("embed row");
+            store
+                .upsert(
+                    "probe",
+                    &format!("stable-{index}"),
+                    vector,
+                    payload(&content),
+                )
+                .await
+                .expect("seed lexical row");
+        }
+
+        let first_args = serde_json::json!({
+            "namespace": "probe",
+            "query": "stable",
+            "mode": "lexical"
+        });
+        let first =
+            handle_search_memory(first_args.clone(), Arc::new(StubEmbedder), store.clone()).await;
+        let token = first
+            .split_whitespace()
+            .find_map(|word| word.strip_prefix("snapshot="))
+            .unwrap_or_else(|| panic!("first page has a continuation token: {first}"))
+            .to_string();
+        let second_id = lexical_load_snapshot(&token, lexical_signature(&first_args))
+            .expect("live snapshot")
+            .0[5]
+            .id
+            .clone();
+        let (_, mut archived) = store
+            .get("probe", &second_id)
+            .await
+            .expect("read second row")
+            .expect("second row exists");
+        archived.metadata["archived"] = serde_json::json!(true);
+        let vector = StubEmbedder
+            .embed(&archived.content)
+            .await
+            .expect("embed archived row");
+        store
+            .upsert("probe", &second_id, vector, archived)
+            .await
+            .expect("archive row between pages");
+
+        let mut continuation_args = first_args;
+        continuation_args["offset"] = serde_json::json!(5);
+        continuation_args["snapshot"] = serde_json::json!(token);
+        let continuation =
+            handle_search_memory(continuation_args, Arc::new(StubEmbedder), store).await;
+        assert!(
+            !continuation.contains(&second_id),
+            "an archival between pages must hide the frozen row: {continuation}"
+        );
+        assert!(
+            continuation.contains("offset=10"),
+            "a revoked row is consumed from the frozen ranking, not retried: {continuation}"
+        );
+    }
+
+    #[tokio::test]
+    async fn generic_lexical_snapshot_revalidates_archived_rows() {
+        let concrete = Arc::new(MockStore::new());
+        let store: Arc<dyn VectorStore> = concrete.clone();
+        store.init("probe").await.expect("init namespace");
+        let args = serde_json::json!({
+            "namespace": "probe",
+            "query": "stable",
+            "mode": "lexical"
+        });
+        let mut rows = Vec::new();
+        for index in 0..12 {
+            let id = format!("stable-{index}");
+            let row_payload = payload(&format!("stable continuation row {index}"));
+            store
+                .upsert("probe", &id, vec![0.1; 4], row_payload.clone())
+                .await
+                .expect("seed generic row");
+            rows.push(SearchResult {
+                id,
+                score: 1.0,
+                payload: row_payload,
+                evidence: None,
+            });
+        }
+        let token = lexical_store_snapshot(rows, lexical_signature(&args), false, true);
+        let (_, mut archived) = store
+            .get("probe", "stable-5")
+            .await
+            .expect("read generic row")
+            .expect("generic row exists");
+        archived.metadata["archived"] = serde_json::json!(true);
+        store
+            .upsert("probe", "stable-5", vec![0.1; 4], archived)
+            .await
+            .expect("archive generic row between pages");
+
+        let mut continuation_args = args;
+        continuation_args["offset"] = serde_json::json!(5);
+        continuation_args["snapshot"] = serde_json::json!(token);
+        let continuation =
+            handle_search_memory(continuation_args, Arc::new(StubEmbedder), store).await;
+        assert!(
+            !continuation.contains("Memory ID: stable-5 ---"),
+            "generic continuation must hide a newly archived row: {continuation}"
+        );
+        assert!(
+            continuation.contains("Memory ID: stable-6 ---"),
+            "visible frozen neighbors remain on the page: {continuation}"
+        );
+        assert!(
+            continuation.contains("offset=10"),
+            "the generic cursor consumes the revoked frozen row: {continuation}"
+        );
+    }
+
     /// Focused MCP-surface tests for the watch shims (Task 5). Handlers stay
     /// thin; these prove delegation, J6 refusal, read-only status, and the
     /// ingest-success auto-registration hook through the real dispatch path.
@@ -13027,6 +15878,7 @@ mod tests {
                 None,
                 bus,
                 watch,
+                crate::context::delivered::DeliveredLedger::default(),
             )
             .await
         }
@@ -13056,6 +15908,7 @@ mod tests {
                 None,
                 bus,
                 None,
+                crate::context::delivered::DeliveredLedger::default(),
             )
             .await;
             let tools = response["result"]["tools"]
@@ -13081,7 +15934,7 @@ mod tests {
             let tmp = tempfile::tempdir().unwrap();
             let root = tmp.path().join("root");
             std::fs::create_dir_all(&root).unwrap();
-            let canonical = root.canonicalize().unwrap();
+            let canonical = dunce::canonicalize(&root).unwrap();
             let watch = watch_service(&root);
             watch.register("ns", &canonical).unwrap();
             let (store, _) = store_with_one_rule("ns").await;
@@ -13141,7 +15994,7 @@ mod tests {
             let tmp = tempfile::tempdir().unwrap();
             let root = tmp.path().join("root");
             std::fs::create_dir_all(&root).unwrap();
-            let canonical_root = root.canonicalize().unwrap();
+            let canonical_root = dunce::canonicalize(&root).unwrap();
             let watch = watch_service(&root);
             let (store, _) = store_with_one_rule("ns").await;
             let ingests = Arc::new(crate::ingest_jobs::IngestJobs::new());
@@ -13162,7 +16015,11 @@ mod tests {
             assert_eq!(parsed["removed"], false);
             assert_eq!(
                 parsed["canonical_path"],
-                canonical_root.join("missing/deep").display().to_string(),
+                canonical_root
+                    .join("missing")
+                    .join("deep")
+                    .display()
+                    .to_string(),
                 "echo must use the core resolver, not raw-path canonicalize"
             );
         }
@@ -13172,7 +16029,7 @@ mod tests {
             let tmp = tempfile::tempdir().unwrap();
             let root = tmp.path().join("root");
             std::fs::create_dir_all(&root).unwrap();
-            let canonical = root.canonicalize().unwrap();
+            let canonical = dunce::canonicalize(&root).unwrap();
             let watch = watch_service(&root);
             watch.register("ns", &canonical).unwrap();
             let before = watch.status(None).roots.len();
@@ -13230,7 +16087,7 @@ mod tests {
             assert_eq!(watch.status(None).roots.len(), 1, "success auto-registered");
             assert_eq!(
                 watch.status(None).roots[0].canonical_path,
-                root.canonicalize().unwrap()
+                dunce::canonicalize(&root).unwrap()
             );
 
             // A failed ingest (missing directory) must not register a root.
@@ -13503,6 +16360,43 @@ mod tests {
                 reply
             );
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn guard_validate_never_hijacks_an_unrelated_worktree_task() {
+        let (store, _) = store_with_one_rule("probe").await;
+        let vector = StubEmbedder.embed("task").await.unwrap();
+        let mut p = payload("task-A");
+        p.memory_type = "task".to_string();
+        p.metadata = serde_json::json!({
+            "task": {
+                "status": "in_progress",
+                "session_id": "ses_A",
+                "worktree": "/wt/a",
+            }
+        });
+        store.upsert("probe", "task-A", vector, p).await.unwrap();
+
+        // No caller session/worktree matches task-A; cwd names a third one.
+        // The old "first in_progress row" fallback bound task-A anyway.
+        let args = serde_json::json!({
+            "namespace": "probe",
+            "action_type": "write",
+            "payload": "/tmp/scratch.txt",
+            "cwd": "/wt/unrelated",
+            "mutations_since_note": 0
+        });
+        let reply = handle_guard_validate(
+            args,
+            store.clone(),
+            Arc::new(StubEmbedder),
+            recording_bus().0,
+        )
+        .await;
+        assert!(
+            reply.contains("Unpreflighted: claim task") && !reply.contains("task-A"),
+            "an unrelated worktree's task must not satisfy the preflight: {reply}"
+        );
     }
 
     #[test]
@@ -14662,12 +17556,12 @@ mod tests {
             4
         }
         fn embedder_id(&self) -> &str {
-            "ModelA"
+            "NomicEmbedTextV15"
         }
         fn embedding_descriptor(&self) -> crate::traits::EmbeddingDescriptor {
             crate::traits::EmbeddingDescriptor {
                 provider: "fastembed".to_string(),
-                model: "ModelA".to_string(),
+                model: "NomicEmbedTextV15".to_string(),
                 revision: "onnx".to_string(),
                 dims: 4,
                 normalization: "unknown".to_string(),
@@ -14686,6 +17580,7 @@ mod tests {
     #[tokio::test]
     async fn add_write_half_in_same_process_after_pick_refuses() {
         use crate::store::LadybugStore;
+        let _model_env = crate::model_choice::model_env_test_lock();
         let previous = std::env::var("NEUROSTRATA_MODEL").ok();
         std::env::remove_var("NEUROSTRATA_MODEL");
 
@@ -14703,7 +17598,7 @@ mod tests {
             )
             .unwrap();
         };
-        write_config("ModelA");
+        write_config("NomicEmbedTextV15");
         let db_path = root.join("ladybug.db");
 
         let concrete = Arc::new(
@@ -14723,11 +17618,11 @@ mod tests {
         assert_eq!(sidecar(&db_path)["has_data"], serde_json::json!(false));
         assert_eq!(
             sidecar(&db_path)["descriptor"]["model"],
-            serde_json::json!("ModelA")
+            serde_json::json!("NomicEmbedTextV15")
         );
 
         // The pick lands while this process holds the store open.
-        write_config("ModelB");
+        write_config("BGESmallENV15Q");
         let incoming = payload("a memory written after the pick");
         let res = embed_dedup_and_upsert(&store, &emb, "probe", &incoming, None).await;
         assert!(
@@ -14742,7 +17637,7 @@ mod tests {
         assert_eq!(sidecar(&db_path)["has_data"], serde_json::json!(false));
         assert_eq!(
             sidecar(&db_path)["descriptor"]["model"],
-            serde_json::json!("ModelA"),
+            serde_json::json!("NomicEmbedTextV15"),
             "the record stays with the serving model"
         );
 
@@ -14765,6 +17660,7 @@ mod tests {
     #[tokio::test]
     async fn add_write_half_refusal_reaches_caller_with_restart_to_apply_text() {
         use crate::store::LadybugStore;
+        let _model_env = crate::model_choice::model_env_test_lock();
         let previous = std::env::var("NEUROSTRATA_MODEL").ok();
         std::env::remove_var("NEUROSTRATA_MODEL");
 
@@ -14782,7 +17678,7 @@ mod tests {
             )
             .unwrap();
         };
-        write_config("ModelA");
+        write_config("NomicEmbedTextV15");
         let db_path = root.join("ladybug.db");
 
         let store: Arc<dyn VectorStore> = Arc::new(
@@ -14795,7 +17691,7 @@ mod tests {
         store.init("probe").await.expect("init");
 
         // The pick lands while this process holds the store open.
-        write_config("ModelB");
+        write_config("BGESmallENV15Q");
         let incoming = payload("a memory written after the pick");
         let err = embed_dedup_and_upsert(&store, &emb, "probe", &incoming, None)
             .await
@@ -14805,7 +17701,7 @@ mod tests {
             "the caller must see the restart instruction, got: {err}"
         );
         assert!(
-            err.contains("'ModelA'") && err.contains("'ModelB'"),
+            err.contains("'NomicEmbedTextV15'") && err.contains("'BGESmallENV15Q'"),
             "the caller must see the serving and configured models, got: {err}"
         );
         assert!(
@@ -14841,6 +17737,7 @@ mod tests {
     #[tokio::test]
     async fn add_write_half_non_guard_upsert_error_keeps_generic_message() {
         use crate::store::LadybugStore;
+        let _model_env = crate::model_choice::model_env_test_lock();
         let previous = std::env::var("NEUROSTRATA_MODEL").ok();
         std::env::remove_var("NEUROSTRATA_MODEL");
 
@@ -14853,7 +17750,7 @@ mod tests {
         std::fs::create_dir_all(&config_dir).unwrap();
         std::fs::write(
             config_dir.join("embedders.json"),
-            "[{\"model_name\":\"ModelA\",\"dimensions\":4}]",
+            "[{\"model_name\":\"NomicEmbedTextV15\",\"dimensions\":4}]",
         )
         .unwrap();
         let db_path = root.join("ladybug.db");
@@ -14894,6 +17791,7 @@ mod tests {
     #[tokio::test]
     async fn add_write_half_init_identity_refusal_reaches_caller_verbatim() {
         use crate::store::LadybugStore;
+        let _model_env = crate::model_choice::model_env_test_lock();
         let previous = std::env::var("NEUROSTRATA_MODEL").ok();
         std::env::remove_var("NEUROSTRATA_MODEL");
 
@@ -14906,7 +17804,7 @@ mod tests {
         std::fs::create_dir_all(&config_dir).unwrap();
         std::fs::write(
             config_dir.join("embedders.json"),
-            "[{\"model_name\":\"ModelA\",\"dimensions\":4}]",
+            "[{\"model_name\":\"NomicEmbedTextV15\",\"dimensions\":4}]",
         )
         .unwrap();
         let db_path = root.join("ladybug.db");
@@ -14931,7 +17829,7 @@ mod tests {
         // refuses before any embedding happens.
         let model_b = crate::traits::EmbeddingDescriptor {
             provider: "fastembed".to_string(),
-            model: "ModelB".to_string(),
+            model: "BGESmallENV15Q".to_string(),
             revision: "onnx".to_string(),
             dims: 4,
             normalization: "unknown".to_string(),
@@ -14953,7 +17851,7 @@ mod tests {
             "the caller must see the identity refusal, got: {err}"
         );
         assert!(
-            err.contains("'ModelA'") && err.contains("'ModelB'"),
+            err.contains("'NomicEmbedTextV15'") && err.contains("'BGESmallENV15Q'"),
             "the caller must see the recorded and serving models, got: {err}"
         );
         assert!(
@@ -16091,7 +18989,11 @@ mod tests {
                             content,
                             user_id: "default".to_string(),
                             memory_type: "fact".to_string(),
-                            agent_name: None,
+                            // Seeds stand in for vault-written rows; only
+                            // the trusted importer keeps vault stamps.
+                            agent_name: Some(
+                                crate::store::ladybug::VAULT_IMPORTER_AGENT.to_string(),
+                            ),
                             location: String::new(),
                             location_lines: String::new(),
                             metadata,
@@ -16109,6 +19011,7 @@ mod tests {
             "multirelationprobe head body",
             serde_json::json!({
                 "exact_edge_targets": true,
+                "vault_source": true,
                 "related_to": ["shared-target"],
                 "depends_on": ["shared-target"]
             }),
@@ -16434,6 +19337,104 @@ mod tests {
         );
     }
 
+    /// #527: a graph-query hint carrying a secret is redacted into the
+    /// caller-root task stamp instead of dropping the whole record, so the
+    /// dispatch still lands in `recent_queries` and `graph_queries_count`.
+    #[tokio::test]
+    async fn graph_query_caller_root_redacts_a_free_text_hint_without_dropping_the_write() {
+        let store: Arc<dyn VectorStore> = Arc::new(crate::guard::testkit::MockStore::new());
+        let ns = "CallerRootQueryRedaction";
+        let vector = StubEmbedder.embed("seed").await.unwrap();
+        let mut task = payload("a task");
+        task.memory_type = "task".to_string();
+        task.metadata =
+            serde_json::json!({ "task": { "status": "in_progress", "title": "a task" } });
+        store
+            .upsert(ns, "task-a", vector, task)
+            .await
+            .expect("seed task");
+
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(tmp.path().join(".NeuroStrata")).unwrap();
+        let caller_root = tmp.path().to_str().unwrap().to_string();
+        let key = format!("ghp_{}", "Ab1".repeat(12));
+
+        record_graph_query_for_caller_root(
+            &store,
+            ns,
+            "neurostrata_memories_for_file",
+            &format!("find {key}"),
+            Some(&caller_root),
+            None,
+        )
+        .await;
+
+        let row = store.get(ns, "task-a").await.unwrap().unwrap().1;
+        let recent = row.metadata["task"]["recent_queries"]
+            .as_array()
+            .expect("recent_queries written");
+        assert_eq!(recent.len(), 1, "the redacted query is still recorded");
+        let stamped = recent[0].as_str().unwrap();
+        assert!(!stamped.contains(&key), "{stamped}");
+        assert!(stamped.contains("[REDACTED:github_pat]"), "{stamped}");
+        assert_eq!(
+            row.metadata["task"]["graph_queries_count"].as_i64(),
+            Some(1),
+            "the dispatch is still counted, not dropped"
+        );
+    }
+
+    /// #517/#433 point 2: a lookup is credited to the caller's own session
+    /// task, not to the first in-progress row in the folder.
+    #[tokio::test]
+    async fn graph_query_credits_the_caller_session_task() {
+        let store: Arc<dyn VectorStore> = Arc::new(crate::guard::testkit::MockStore::new());
+        let ns = "CallerSessionQueryCredit";
+        for (id, session, updated) in [
+            ("task-a", "ses-a", "2026-01-01T00:00:00Z"),
+            ("task-b", "ses-b", "2026-01-02T00:00:00Z"),
+        ] {
+            let vector = StubEmbedder.embed(id).await.unwrap();
+            let mut task = payload("a task");
+            task.memory_type = "task".to_string();
+            task.metadata = serde_json::json!({
+                "task": {
+                    "status": "in_progress",
+                    "title": "a task",
+                    "session_id": session,
+                    "updated_at": updated,
+                }
+            });
+            store.upsert(ns, id, vector, task).await.expect("seed task");
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(tmp.path().join(".NeuroStrata")).unwrap();
+        let caller_root = tmp.path().to_str().unwrap().to_string();
+
+        record_graph_query_for_caller_root(
+            &store,
+            ns,
+            "neurostrata_memories_for_file",
+            "src/lib.rs",
+            Some(&caller_root),
+            Some("ses-b"),
+        )
+        .await;
+
+        let b = store.get(ns, "task-b").await.unwrap().unwrap().1;
+        assert_eq!(
+            b.metadata["task"]["graph_queries_count"].as_i64(),
+            Some(1),
+            "the caller's own session task is credited"
+        );
+        let a = store.get(ns, "task-a").await.unwrap().unwrap().1;
+        assert_eq!(
+            a.metadata["task"]["graph_queries_count"].as_i64(),
+            None,
+            "another session's task is never credited"
+        );
+    }
+
     // ── the bus, as the request handlers see it ────────────────────────────────
 
     /// Records every pulse the dispatcher hands it, in order. The bus has no
@@ -16513,6 +19514,564 @@ mod tests {
             .await
             .expect("seed the rule");
         (store, id)
+    }
+
+    #[tokio::test]
+    async fn site_refuses_illegal_namespace_guard() {
+        let (store, _) = store_with_one_rule("probe").await;
+        let err = match build_guard_validator(
+            &serde_json::json!({ "namespace": "team:proj" }),
+            store,
+            Arc::new(StubEmbedder),
+            "validate",
+        )
+        .await
+        {
+            Ok(_) => panic!("the guard surface must refuse an illegal namespace"),
+            Err(e) => e,
+        };
+        assert!(err.starts_with("ERROR [NAMESPACE]"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn site_refuses_illegal_namespace_get_memory() {
+        let (store, _) = store_with_one_rule("probe").await;
+        let text = crate::handlers::memory::handle_get_memory(
+            serde_json::json!({ "id": "mem-1", "namespace": "team:proj" }),
+            store,
+        )
+        .await;
+        assert!(text.starts_with("ERROR [NAMESPACE]"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn handle_get_memory_refuses_illegal_namespace_before_any_store_access() {
+        let mock = Arc::new(crate::guard::testkit::MockStore::new());
+        let store: Arc<dyn VectorStore> = mock.clone();
+        let text = crate::handlers::memory::handle_get_memory(
+            serde_json::json!({ "id": "mem-1", "namespace": "team:proj" }),
+            store,
+        )
+        .await;
+        assert!(text.starts_with("ERROR [NAMESPACE]"), "{text}");
+        assert_eq!(
+            mock.list_namespaces_calls(),
+            0,
+            "format validation must run before resolve_namespace consults the store"
+        );
+    }
+
+    #[tokio::test]
+    async fn read_handlers_refuse_illegal_namespace_before_catalog_access() {
+        // Issue #412: memories_for_file and get_snapshot are read surfaces too;
+        // a malformed namespace must be refused before list_namespaces().
+        let bad = "team:proj";
+        let mock = Arc::new(crate::guard::testkit::MockStore::new());
+        let store: Arc<dyn VectorStore> = mock.clone();
+        let text =
+            handle_memories_for_file(json!({ "namespace": bad, "path": "src/a.rs" }), store).await;
+        assert!(text.starts_with("ERROR [NAMESPACE]"), "{text}");
+        assert_eq!(
+            mock.list_namespaces_calls(),
+            0,
+            "memories_for_file consulted catalog"
+        );
+
+        let mock = Arc::new(crate::guard::testkit::MockStore::new());
+        let store: Arc<dyn VectorStore> = mock.clone();
+        let result = handle_get_snapshot(json!({ "namespace": bad }), store).await;
+        let err = result.expect_err("get_snapshot must refuse a malformed namespace");
+        assert!(err.starts_with("ERROR [NAMESPACE]"), "{err}");
+        assert_eq!(
+            mock.list_namespaces_calls(),
+            0,
+            "get_snapshot consulted catalog"
+        );
+    }
+
+    #[tokio::test]
+    async fn read_handlers_refuse_malformed_ids_before_catalog_access() {
+        // `bad/id` is a legacy file-path shape the read bridge now accepts;
+        // a value with whitespace is malformed on every surface.
+        let bad_id = "bad id";
+        let mock = Arc::new(crate::guard::testkit::MockStore::new());
+        let store: Arc<dyn VectorStore> = mock.clone();
+        let reply =
+            handle_validate_shapes(json!({ "namespace": "probe", "id": bad_id }), store).await;
+        assert!(reply.contains("ERROR [ID]"), "{reply}");
+        assert_eq!(
+            mock.list_namespaces_calls(),
+            0,
+            "validate_shapes consulted catalog"
+        );
+
+        let mock = Arc::new(crate::guard::testkit::MockStore::new());
+        let store: Arc<dyn VectorStore> = mock.clone();
+        let reply =
+            handle_provenance_for(&json!({ "namespace": "probe", "memory_id": bad_id }), store)
+                .await;
+        assert!(reply.contains("ERROR [ID]"), "{reply}");
+        assert_eq!(
+            mock.list_namespaces_calls(),
+            0,
+            "provenance consulted catalog"
+        );
+
+        let mock = Arc::new(crate::guard::testkit::MockStore::new());
+        let store: Arc<dyn VectorStore> = mock.clone();
+        let outcome = crate::handlers::archive_memory::archive_memory(
+            json!({ "namespace": "probe", "id": bad_id }),
+            store,
+            quiet_bus(),
+        )
+        .await;
+        assert!(format!("{outcome:?}").contains("ERROR [ID]"), "{outcome:?}");
+        assert_eq!(mock.list_namespaces_calls(), 0, "archive consulted catalog");
+    }
+
+    #[tokio::test]
+    async fn malformed_namespaces_are_refused_before_catalog_access() {
+        // Server handlers are not CLI option parsers, so DR-1-valid names such
+        // as `--help` are not refused here. A genuinely malformed namespace
+        // (`:`, a space, a leading `.`) is refused before listing namespaces.
+        for bad in ["team:proj", ".hidden"] {
+            let mock = Arc::new(crate::guard::testkit::MockStore::new());
+            let store: Arc<dyn VectorStore> = mock.clone();
+            let text = crate::handlers::memory::handle_get_memory(
+                json!({ "namespace": bad, "id": "mem-1" }),
+                store,
+            )
+            .await;
+            assert!(text.starts_with("ERROR [NAMESPACE]"), "{bad:?}: {text}");
+            assert_eq!(mock.list_namespaces_calls(), 0, "{bad:?}");
+
+            let mock = Arc::new(crate::guard::testkit::MockStore::new());
+            let store: Arc<dyn VectorStore> = mock.clone();
+            let text = handle_related(json!({ "namespace": bad, "id": "src/a.rs" }), store).await;
+            assert!(text.starts_with("ERROR [NAMESPACE]"), "{bad:?}: {text}");
+            assert_eq!(mock.list_namespaces_calls(), 0, "{bad:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn graph_tools_refuse_a_malformed_namespace_before_catalog_access() {
+        for bad in ["team:proj", ".hidden"] {
+            let mock = Arc::new(crate::guard::testkit::MockStore::new());
+            let store: Arc<dyn VectorStore> = mock.clone();
+            let text = handle_locate(
+                &json!({ "namespace": bad, "query": "checkout" }),
+                Arc::new(StubEmbedder),
+                store,
+            )
+            .await;
+            assert!(text.contains("ERROR [NAMESPACE]"), "{bad:?}: {text}");
+            assert_eq!(mock.list_namespaces_calls(), 0, "locate {bad:?}");
+
+            let mock = Arc::new(crate::guard::testkit::MockStore::new());
+            let store: Arc<dyn VectorStore> = mock.clone();
+            let text = handle_diff_tour(&json!({ "namespace": bad }), store).await;
+            assert!(text.contains("ERROR [NAMESPACE]"), "{bad:?}: {text}");
+            assert_eq!(mock.list_namespaces_calls(), 0, "diff_tour {bad:?}");
+
+            let mock = Arc::new(crate::guard::testkit::MockStore::new());
+            let store: Arc<dyn VectorStore> = mock.clone();
+            let text =
+                handle_insights(&json!({ "namespace": bad, "action": "snapshot" }), store).await;
+            assert!(text.contains("ERROR [NAMESPACE]"), "{bad:?}: {text}");
+            assert_eq!(mock.list_namespaces_calls(), 0, "insights {bad:?}");
+
+            let mock = Arc::new(crate::guard::testkit::MockStore::new());
+            let store: Arc<dyn VectorStore> = mock.clone();
+            let text = crate::handlers::taxonomy::handle_taxonomy_with_bus(
+                &json!({ "namespace": bad, "operation": "tree" }),
+                Arc::new(StubEmbedder),
+                store,
+                None,
+            )
+            .await;
+            assert!(text.contains("ERROR [NAMESPACE]"), "{bad:?}: {text}");
+            assert_eq!(mock.list_namespaces_calls(), 0, "taxonomy {bad:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn sparql_refuses_an_explicit_bad_namespace_before_catalog_access() {
+        // Only an absent namespace means "project-root default"; an explicit
+        // empty or malformed one is a refused address, decided before the
+        // catalog is read (and before the backend downcast).
+        for bad in ["", "team:proj"] {
+            let mock = Arc::new(crate::guard::testkit::MockStore::new());
+            let store: Arc<dyn VectorStore> = mock.clone();
+            let text = handle_sparql_query(
+                &json!({ "query": "SELECT * WHERE {}", "namespace": bad }),
+                store,
+            )
+            .await;
+            assert!(text.contains("ERROR [NAMESPACE]"), "{bad:?}: {text}");
+            assert_eq!(mock.list_namespaces_calls(), 0, "{bad:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn mcp_handlers_refuse_a_non_string_namespace_before_execution() {
+        for shape in [json!(123), json!({}), json!([]), Value::Null] {
+            let mock = Arc::new(crate::guard::testkit::MockStore::new());
+            let store: Arc<dyn VectorStore> = mock.clone();
+            let text = handle_sparql_query(
+                &json!({ "query": "SELECT * WHERE {}", "namespace": shape }),
+                store,
+            )
+            .await;
+            assert!(text.contains("ERROR [NAMESPACE]"), "sparql {shape}: {text}");
+            assert_eq!(mock.list_namespaces_calls(), 0, "sparql {shape}");
+            assert_eq!(mock.get_calls(), 0, "sparql {shape}");
+
+            let mock = Arc::new(crate::guard::testkit::MockStore::new());
+            let store: Arc<dyn VectorStore> = mock.clone();
+            let text = crate::vault_ld::vault_sync::handle_vault_sync(
+                &json!({ "namespace": shape, "vault_path": ".", "action": "export" }),
+                store,
+                Arc::new(StubEmbedder),
+                None,
+                None,
+            )
+            .await;
+            assert!(text.contains("ERROR [NAMESPACE]"), "vault {shape}: {text}");
+            assert_eq!(mock.list_namespaces_calls(), 0, "vault {shape}");
+            assert_eq!(mock.get_calls(), 0, "vault {shape}");
+            assert_eq!(mock.upsert_calls(), 0, "vault {shape}");
+
+            let mock = Arc::new(crate::guard::testkit::MockStore::new());
+            let store: Arc<dyn VectorStore> = mock.clone();
+            let bus = Arc::new(crate::events::ThalamicBus::new(4));
+            let text = handle_data_connector(
+                &json!({
+                    "namespace": shape,
+                    "args": { "operation": "list_connectors" }
+                }),
+                store,
+                bus,
+            )
+            .await;
+            assert!(
+                text.contains("ERROR [NAMESPACE]"),
+                "connector {shape}: {text}"
+            );
+            assert_eq!(mock.list_calls(), 0, "connector {shape}");
+            assert_eq!(mock.upsert_calls(), 0, "connector {shape}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_foreign_qualified_prefix_is_not_an_address_in_this_namespace() {
+        let mock = Arc::new(crate::guard::testkit::MockStore::new());
+        let store: Arc<dyn VectorStore> = mock.clone();
+        let text = crate::handlers::memory::handle_get_memory(
+            json!({ "namespace": "probe", "id": "other::src/a.rs" }),
+            store,
+        )
+        .await;
+        assert!(text.starts_with("ERROR [ID]"), "{text}");
+        assert!(text.contains("names namespace"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn a_canonical_row_is_readable_through_another_prefix_case() {
+        let mock = Arc::new(crate::guard::testkit::MockStore::new());
+        let store: Arc<dyn VectorStore> = mock.clone();
+        store
+            .upsert(
+                "probe",
+                "probe::row-1",
+                vec![0.0; 4],
+                payload("canonical row"),
+            )
+            .await
+            .unwrap();
+
+        let text = crate::handlers::memory::handle_get_memory(
+            json!({ "namespace": "probe", "id": "Probe::row-1" }),
+            store,
+        )
+        .await;
+        assert!(
+            text.contains("Memory ID: probe::row-1"),
+            "the reply names the live canonical id: {text}"
+        );
+        // The access count is incremented on a detached task.
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        assert_eq!(
+            mock.incremented_ids(),
+            vec![("probe".to_string(), "probe::row-1".to_string())],
+            "the access count lands on the canonical row"
+        );
+        assert!(
+            mock.get("probe", "Probe::row-1").await.unwrap().is_none(),
+            "no raw twin is created by reading"
+        );
+    }
+
+    #[tokio::test]
+    async fn validate_shapes_emits_the_effective_id_for_a_case_variant_address() {
+        let mock = Arc::new(MockStore::new());
+        let store: Arc<dyn VectorStore> = mock.clone();
+        store
+            .upsert(
+                "probe",
+                "probe::row-1",
+                vec![0.0; 4],
+                payload("always use podman"),
+            )
+            .await
+            .unwrap();
+
+        let text = handle_validate_shapes(
+            json!({ "namespace": "probe", "id": "Probe::row-1" }),
+            store.clone(),
+        )
+        .await;
+        let reply: Value = serde_json::from_str(&text).expect("json reply");
+        assert_eq!(reply["ok"], json!(true), "{text}");
+        assert_eq!(
+            reply["id"],
+            json!("probe::row-1"),
+            "the reply must name the row that was read, not the caller's spelling"
+        );
+        assert!(
+            store.get("probe", "Probe::row-1").await.unwrap().is_none(),
+            "validating must not create a differently-cased twin"
+        );
+    }
+
+    #[tokio::test]
+    async fn readers_refuse_a_foreign_prefix_before_lookup() {
+        // Seed a row under this namespace whose id claims another one, the
+        // legacy-shape/vault case the store can hold. A reader must refuse the
+        // address rather than find it here.
+        let mock = Arc::new(crate::guard::testkit::MockStore::new());
+        let store: Arc<dyn VectorStore> = mock.clone();
+        store
+            .upsert(
+                "probe",
+                "other::src/a.rs",
+                vec![0.0; 4],
+                payload("foreign-prefixed legacy row"),
+            )
+            .await
+            .unwrap();
+        // The seed is not a reader call: snapshot the write baseline so the
+        // assertions below are about what the three readers did.
+        let upserts_after_seed = mock.upsert_calls();
+        let gets_before = mock.get_calls();
+
+        let text = handle_validate_shapes(
+            json!({ "namespace": "probe", "id": "other::src/a.rs" }),
+            store.clone(),
+        )
+        .await;
+        assert!(text.contains("names namespace"), "{text}");
+
+        let text = handle_provenance_for(
+            &json!({ "namespace": "probe", "memory_id": "other::src/a.rs" }),
+            store.clone(),
+        )
+        .await;
+        assert!(text.contains("names namespace"), "{text}");
+
+        let text = handle_feedback_memory(
+            json!({
+                "namespace": "probe",
+                "id": "other::src/a.rs",
+                "rating": 1.0,
+            }),
+            store,
+        )
+        .await;
+        assert!(text.contains("names namespace"), "{text}");
+
+        assert_eq!(
+            mock.list_namespaces_calls(),
+            3,
+            "each reader resolves the valid namespace exactly once"
+        );
+        assert_eq!(
+            mock.get_calls(),
+            gets_before,
+            "a refused foreign prefix never reaches a row read"
+        );
+        assert_eq!(
+            mock.upsert_calls(),
+            upserts_after_seed,
+            "a refused foreign prefix never writes"
+        );
+    }
+
+    #[tokio::test]
+    async fn related_refuses_a_malformed_seed_before_catalog_access() {
+        let mock = Arc::new(crate::guard::testkit::MockStore::new());
+        let store: Arc<dyn VectorStore> = mock.clone();
+        let text = handle_related(json!({ "namespace": "probe", "id": "bad id" }), store).await;
+        assert!(text.starts_with("ERROR [ID]"), "{text}");
+        assert_eq!(
+            mock.list_namespaces_calls(),
+            0,
+            "a malformed seed must not consult the namespace catalog"
+        );
+    }
+
+    #[tokio::test]
+    async fn canonical_export_refuses_a_malformed_memory_id_before_catalog_access() {
+        let mock = Arc::new(crate::guard::testkit::MockStore::new());
+        let store: Arc<dyn VectorStore> = mock.clone();
+        let text = handle_export_canonical_rdf(
+            &json!({ "namespace": "probe", "memory_id": "not-a-uuid" }),
+            store,
+        )
+        .await;
+        assert!(text.contains("invalid memory_id"), "{text}");
+        assert_eq!(
+            mock.list_namespaces_calls(),
+            0,
+            "a malformed memory_id must not consult the namespace catalog"
+        );
+
+        // A string the DR-2 grammar itself refuses is a typed ID error, not a
+        // UUID parse failure: the address never reaches the parser, and the
+        // refusal keeps the handler's JSON error envelope.
+        let mock = Arc::new(crate::guard::testkit::MockStore::new());
+        let store: Arc<dyn VectorStore> = mock.clone();
+        let text = handle_export_canonical_rdf(
+            &json!({ "namespace": "probe", "memory_id": "bad id" }),
+            store,
+        )
+        .await;
+        let reply: Value = serde_json::from_str(&text).expect("canonical export error is JSON");
+        assert_eq!(reply["ok"], json!(false), "{text}");
+        let error = reply["error"].as_str().expect("error is a string");
+        assert!(error.starts_with("ERROR [ID]"), "{text}");
+        assert_eq!(
+            mock.list_namespaces_calls(),
+            0,
+            "a DR-2-malformed memory_id must not consult the namespace catalog"
+        );
+    }
+
+    #[tokio::test]
+    async fn canonical_validation_refuses_a_dr2_malformed_memory_id_before_catalog_access() {
+        let mock = Arc::new(crate::guard::testkit::MockStore::new());
+        let store: Arc<dyn VectorStore> = mock.clone();
+        let text = handle_validate_canonical_rdf(
+            &json!({ "namespace": "probe", "memory_id": "bad id" }),
+            store,
+        )
+        .await;
+        let reply: Value = serde_json::from_str(&text).expect("canonical validation error is JSON");
+        assert_eq!(reply["ok"], json!(false), "{text}");
+        assert_eq!(reply["valid"], json!(false), "{text}");
+        let violations = reply["violations"]
+            .as_array()
+            .expect("violations is an array");
+        assert_eq!(violations.len(), 1, "{text}");
+        let violation = violations[0].as_str().expect("violation is a string");
+        assert!(violation.starts_with("ERROR [ID]"), "{text}");
+        assert_eq!(
+            mock.list_namespaces_calls(),
+            0,
+            "a DR-2-malformed memory_id must not consult the namespace catalog"
+        );
+        assert_eq!(
+            mock.get_calls(),
+            0,
+            "a DR-2-malformed memory_id must not reach a row read"
+        );
+    }
+
+    #[tokio::test]
+    async fn canonical_validation_refuses_a_non_uuid_memory_id_before_store_access() {
+        let mock = Arc::new(crate::guard::testkit::MockStore::new());
+        let store: Arc<dyn VectorStore> = mock.clone();
+        let text = handle_validate_canonical_rdf(
+            &json!({ "namespace": "probe", "memory_id": "not-a-uuid" }),
+            store,
+        )
+        .await;
+        let reply: Value = serde_json::from_str(&text).expect("canonical validation error is JSON");
+        assert_eq!(reply["ok"], json!(false), "{text}");
+        assert_eq!(reply["valid"], json!(false), "{text}");
+        let violations = reply["violations"]
+            .as_array()
+            .expect("violations is an array");
+        assert_eq!(violations.len(), 1, "{text}");
+        let violation = violations[0].as_str().expect("violation is a string");
+        assert!(violation.contains("invalid memory_id"), "{text}");
+        assert_eq!(
+            mock.list_namespaces_calls(),
+            0,
+            "a non-UUID memory_id must not consult the namespace catalog"
+        );
+        assert_eq!(
+            mock.get_calls(),
+            0,
+            "a non-UUID memory_id must not reach a row read"
+        );
+    }
+
+    #[tokio::test]
+    async fn canonical_validation_accepts_a_valid_memory_id_unchanged() {
+        let mock = Arc::new(crate::guard::testkit::MockStore::new());
+        let store: Arc<dyn VectorStore> = mock.clone();
+        let id = uuid::Uuid::new_v4().to_string();
+        let mut p = payload("canonical validation probe");
+        p.metadata = serde_json::json!({ "created_at": "2026-01-01T00:00:00+00:00" });
+        let vector = StubEmbedder
+            .embed("canonical validation probe")
+            .await
+            .unwrap();
+        store
+            .upsert("probe", &id, vector, p)
+            .await
+            .expect("seed row");
+        let text =
+            handle_validate_canonical_rdf(&json!({ "namespace": "probe", "memory_id": id }), store)
+                .await;
+        let reply: Value = serde_json::from_str(&text).expect("canonical validation reply is JSON");
+        assert_eq!(reply["ok"], json!(true), "{text}");
+        assert_eq!(reply["valid"], json!(true), "{text}");
+        assert_eq!(reply["memory_id"], json!(id), "{text}");
+        assert_eq!(
+            mock.list_namespaces_calls(),
+            1,
+            "the valid path resolves once"
+        );
+        assert_eq!(
+            mock.get_calls(),
+            1,
+            "the valid path reads the row exactly once"
+        );
+    }
+
+    #[tokio::test]
+    async fn handle_add_memory_refuses_illegal_namespace_before_any_store_access() {
+        let mock = Arc::new(crate::guard::testkit::MockStore::new());
+        let store: Arc<dyn VectorStore> = mock.clone();
+        let reply = handle_add_memory(
+            serde_json::json!({
+                "content": "a memory that must never be written",
+                "namespace": "team:proj",
+                "project_root": "/tmp",
+            }),
+            Arc::new(StubEmbedder),
+            store,
+            None,
+            quiet_bus(),
+        )
+        .await;
+        assert!(reply.starts_with("ERROR [NAMESPACE]"), "{reply}");
+        assert_eq!(
+            mock.list_namespaces_calls(),
+            0,
+            "format validation must run before resolve_namespace consults the store"
+        );
     }
 
     // ── Capability C remediation: production presentation surfaces ────────
@@ -16621,6 +20180,94 @@ mod tests {
         );
     }
 
+    /// max_chars bounds a file lookup without cutting a memory: one that does
+    /// not fit comes back in not_shown as a pointer, with none of its text,
+    /// and without max_chars the reply is the same as before.
+    #[tokio::test]
+    async fn memories_for_file_max_chars_sends_whole_or_pointer_never_cut() {
+        let namespace = "probe";
+        let dir = std::env::temp_dir().join(format!("ns-whole-{}", uuid::Uuid::new_v4()));
+        let store: Arc<dyn VectorStore> = Arc::new(
+            crate::store::ladybug::LadybugStore::for_testing(&dir, 4).expect("open temp database"),
+        );
+        store.init(namespace).await.expect("create the schema");
+        let short = "short rule about podman".to_string();
+        let long = format!("LONG-RULE {}", "y".repeat(400));
+        for (id, content) in [("rule-short", short.clone()), ("rule-long", long.clone())] {
+            let vector = StubEmbedder.embed(&content).await.unwrap();
+            store
+                .upsert(namespace, id, vector, payload(&content))
+                .await
+                .expect("seed rule");
+        }
+        let lb = crate::traits::VectorStore::as_any(store.as_ref())
+            .downcast_ref::<crate::store::LadybugStore>()
+            .expect("ladybug store");
+        lb.with_conn(move |conn| {
+            conn.query(
+                "CREATE (m:Memory {id: 'src/lib.rs', namespace: 'probe', content: 'c', user_id: 'u', memory_type: 'file', agent_name: 'a', location: 'src/lib.rs', location_lines: '', metadata: '{}', embedding: [0.0,0.0,0.0,0.0]})"
+            )?;
+            for rule in ["rule-short", "rule-long"] {
+                conn.query(&format!(
+                    "MERGE (a:Memory {{id: '{rule}'}}), (b:Memory {{id: 'src/lib.rs'}}) MERGE (a)-[r:GOVERNS {{source: 'test', valid_from: 0, valid_to: 0, generation: 0, extractor: 'test', evidence_id: 'e', origin: 'local'}}]->(b)"
+                ))?;
+            }
+            Ok(())
+        })
+        .await
+        .expect("seed file + edges");
+
+        let bounded = handle_memories_for_file(
+            json!({ "namespace": namespace, "path": "src/lib.rs", "include_ast_edges": false, "max_chars": 200 }),
+            store.clone(),
+        )
+        .await;
+        let parsed: Value = serde_json::from_str(&bounded).expect("valid JSON");
+        let memories = parsed["memories"].as_array().expect("memories");
+        assert_eq!(memories.len(), 1, "{bounded}");
+        assert_eq!(memories[0]["id"], json!("rule-short"));
+        assert_eq!(
+            memories[0]["content"],
+            json!(short),
+            "sent whole: {bounded}"
+        );
+        assert_eq!(
+            parsed["not_shown"],
+            json!([{
+                "id": "rule-long",
+                "memory_type": "rule",
+                "path": "src/lib.rs",
+                "note": crate::graph_read::memories_for_file::NOT_SHOWN_NOTE,
+            }]),
+            "{bounded}"
+        );
+        // Neither the memories nor the pointer carry any text of the left-out
+        // memory. (A conceptual bridge may still name it with its usual
+        // short summary; that is the bridge's design, not file recall.)
+        assert!(
+            !parsed["memories"][0]["content"]
+                .to_string()
+                .contains("LONG-RULE")
+                && !parsed["not_shown"].to_string().contains("LONG-RULE"),
+            "no text of a pointer: {bounded}"
+        );
+        assert_eq!(parsed["status"], json!("success"), "{bounded}");
+
+        let unbounded = handle_memories_for_file(
+            json!({ "namespace": namespace, "path": "src/lib.rs", "include_ast_edges": false }),
+            store,
+        )
+        .await;
+        let parsed: Value = serde_json::from_str(&unbounded).expect("valid JSON");
+        assert_eq!(
+            parsed["memories"].as_array().map(Vec::len),
+            Some(2),
+            "{unbounded}"
+        );
+        assert!(parsed.get("not_shown").is_none(), "{unbounded}");
+        assert!(unbounded.contains(&long), "{unbounded}");
+    }
+
     #[tokio::test]
     async fn related_surface_emits_deprecation_presentation() {
         let _related_guard = crate::server::related_traversal_test_lock();
@@ -16677,7 +20324,7 @@ mod tests {
         p.agent_name = Some("a".to_string());
         p.metadata = serde_json::json!({"locations":[{"path":"src/lib.rs"}]});
         store
-            .upsert("ns", "file:src/lib.rs", vec![0.0; 4], p)
+            .upsert("ns", "ns::file:src/lib.rs", vec![0.0; 4], p)
             .await
             .expect("seed file node");
 
@@ -16719,8 +20366,14 @@ mod tests {
         assert!(rel_v.get("error").is_none(), "{rel_v}");
         assert!(abs_v.get("error").is_none(), "{abs_v}");
         assert_eq!(abs_v["seed"], serde_json::json!(abs_seed));
-        assert_eq!(abs_v["resolved_seed"], serde_json::json!("file:src/lib.rs"));
-        assert_eq!(rel_v["resolved_seed"], serde_json::json!("file:src/lib.rs"));
+        assert_eq!(
+            abs_v["resolved_seed"],
+            serde_json::json!("ns::file:src/lib.rs")
+        );
+        assert_eq!(
+            rel_v["resolved_seed"],
+            serde_json::json!("ns::file:src/lib.rs")
+        );
         assert!(
             !rel_v["nodes"].as_array().unwrap().is_empty(),
             "relative seed must reach the file node: {rel_v}"
@@ -16759,6 +20412,164 @@ mod tests {
 
         assert!(v.get("error").and_then(|e| e.as_str()).is_some(), "{v}");
         assert_eq!(related_traversal_counter_for_tests(), 0);
+    }
+
+    #[tokio::test]
+    async fn marked_namespace_cache_is_not_overwritten_by_append_log_ingest_or_snapshot() {
+        let (store, _) = store_with_one_rule("ns").await;
+        let emb: Arc<dyn Embedder> = Arc::new(StubEmbedder);
+        let tmp = tempfile::tempdir().expect("temp dir");
+        let base = dunce::canonicalize(tmp.path()).expect("canonical");
+        let repo = base.join("repo");
+        let sub = repo.join("sub");
+        std::fs::create_dir_all(repo.join(".git")).expect("repo .git");
+        std::fs::create_dir_all(repo.join(".NeuroStrata")).expect("marker dir");
+        std::fs::create_dir_all(&sub).expect("sub");
+        std::fs::write(sub.join("lib.rs"), "fn main() {}").expect("source");
+        std::fs::write(
+            repo.join(".NeuroStrata").join("config.json"),
+            br#"{"version":1,"namespace":"ns"}"#,
+        )
+        .expect("marker");
+        let root = repo.to_string_lossy().into_owned();
+        crate::registry::cache_project_root(&store, Some(&emb), "ns", &root).await;
+        let cached = || async {
+            crate::registry::cached_project_root(&store, "ns")
+                .await
+                .expect("read cache")
+        };
+
+        let reply = crate::buffer::handle_append_log(
+            serde_json::json!({
+                "namespace": "ns",
+                "content": "a note",
+                "project_root": sub.to_string_lossy(),
+            }),
+            emb.clone(),
+            store.clone(),
+        )
+        .await;
+        assert!(!reply.starts_with("ERROR"), "{reply}");
+        assert_eq!(cached().await, Some(root.clone()), "after append_log");
+
+        let schema = crate::parser::schema::ParserSchema::load(include_str!("schema.json"))
+            .expect("shipped schema parses");
+        crate::parser::ingest::ingest_directory(
+            &sub,
+            &schema,
+            emb.clone(),
+            store.clone(),
+            "ns",
+            None,
+            &[],
+        )
+        .await
+        .expect("ingest");
+        assert_eq!(cached().await, Some(root.clone()), "after ingest");
+
+        handle_get_snapshot(
+            serde_json::json!({ "namespace": "ns", "project_root": sub.to_string_lossy() }),
+            store.clone(),
+        )
+        .await
+        .expect("snapshot");
+        assert_eq!(cached().await, Some(root), "after snapshot");
+    }
+
+    #[tokio::test]
+    async fn get_snapshot_append_log_ingest_claim_never_write_marker() {
+        let (store, _) = store_with_one_rule("ns").await;
+        let emb: Arc<dyn Embedder> = Arc::new(StubEmbedder);
+        let tmp = tempfile::tempdir().expect("temp dir");
+        let base = dunce::canonicalize(tmp.path()).expect("canonical");
+        let repo = base.join("repo");
+        let sub = repo.join("sub");
+        std::fs::create_dir_all(repo.join(".git")).expect("repo .git");
+        std::fs::create_dir_all(&sub).expect("sub");
+        std::fs::write(sub.join("lib.rs"), "fn main() {}").expect("source");
+        let marker = repo.join(".NeuroStrata").join("config.json");
+        let hint = "No .NeuroStrata/config.json for ns: run `neurostrata-mcp hooks install` or neurostrata_task_setup";
+
+        let reply = crate::buffer::handle_append_log(
+            serde_json::json!({
+                "namespace": "ns",
+                "content": "a note",
+                "project_root": repo.to_string_lossy(),
+            }),
+            emb.clone(),
+            store.clone(),
+        )
+        .await;
+        let parsed: Value = serde_json::from_str(&reply).expect("append_log json");
+        assert_eq!(parsed["root_hint"], serde_json::json!(hint), "{reply}");
+        assert!(!marker.exists(), "append_log wrote a marker");
+
+        let text = handle_get_snapshot(
+            serde_json::json!({ "namespace": "ns", "project_root": repo.to_string_lossy() }),
+            store.clone(),
+        )
+        .await
+        .expect("snapshot");
+        assert!(text.ends_with(hint), "{text}");
+        assert!(!marker.exists(), "get_snapshot wrote a marker");
+
+        let ingests = Arc::new(crate::ingest_jobs::IngestJobs::new());
+        let text = handle_ingest_directory(
+            serde_json::json!({ "namespace": "ns", "dir_path": sub.to_string_lossy() }),
+            emb.clone(),
+            store.clone(),
+            ingests,
+            None,
+            None,
+        )
+        .await;
+        assert!(text.starts_with("Successfully ingested"), "{text}");
+        assert!(text.ends_with(hint), "{text}");
+        assert!(!marker.exists(), "ingest wrote a marker");
+
+        let created: Value = serde_json::from_str(
+            &crate::task::handle_task_create(
+                serde_json::json!({ "namespace": "ns", "title": "a task" }),
+                emb.clone(),
+                store.clone(),
+            )
+            .await,
+        )
+        .expect("task_create json");
+        let id = created["id"].as_str().expect("task id").to_string();
+        let reply = crate::task::handle_task_claim(
+            serde_json::json!({
+                "id": id,
+                "namespace": "ns",
+                "session_id": "s1",
+                "assignee": "tester",
+                "project_root": repo.to_string_lossy(),
+            }),
+            store.clone(),
+        )
+        .await;
+        let parsed: Value = serde_json::from_str(&reply).expect("claim json");
+        assert_eq!(parsed["root_hint"], serde_json::json!(hint), "{reply}");
+        assert!(!marker.exists(), "claim wrote a marker");
+
+        // With a marker for the namespace, no hint and no change to it.
+        std::fs::write(&marker, br#"{"version":1,"namespace":"ns"}"#).expect("marker");
+        let reply = crate::buffer::handle_append_log(
+            serde_json::json!({
+                "namespace": "ns",
+                "content": "another note",
+                "project_root": repo.to_string_lossy(),
+            }),
+            emb.clone(),
+            store.clone(),
+        )
+        .await;
+        let parsed: Value = serde_json::from_str(&reply).expect("append_log json");
+        assert!(parsed.get("root_hint").is_none(), "{reply}");
+        assert_eq!(
+            std::fs::read(&marker).expect("marker"),
+            br#"{"version":1,"namespace":"ns"}"#.to_vec()
+        );
     }
 
     #[tokio::test]
@@ -16813,6 +20624,203 @@ mod tests {
         assert_eq!(parsed["unsupported"], serde_json::json!(true));
         assert_eq!(parsed["memories"], serde_json::json!([]));
         assert_eq!(parsed["path"], serde_json::json!("src/lib.rs"));
+    }
+
+    /// Regression for #383: a successful memories_for_file lookup must write a
+    /// queries[] row (the pre-commit Graph-First check reads only queries[]) and
+    /// increment the active task's graph_queries_count. The post-dispatch
+    /// events[] receipt keeps digests only, so it cannot substitute for either.
+    #[tokio::test]
+    async fn memories_for_file_records_query_row_and_increments_count() {
+        let (store, _rule_id) = store_with_one_rule("probe").await;
+        let vector = StubEmbedder.embed("task").await.unwrap();
+        let mut task_payload = payload("task");
+        task_payload.memory_type = "task".to_string();
+        task_payload.metadata = serde_json::json!({
+            "task": { "status": "in_progress", "title": "active" }
+        });
+        store
+            .upsert("probe", "task-active", vector, task_payload)
+            .await
+            .expect("seed active task");
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        std::fs::create_dir_all(root.join(".NeuroStrata")).unwrap();
+        let ledger = root.join(".NeuroStrata/session_queries.json");
+
+        let arguments = serde_json::json!({
+            "namespace": "probe",
+            "path": "src/lib.rs",
+            "project_root": root.to_string_lossy(),
+        });
+        let text = handle_memories_for_file(arguments, store.clone()).await;
+        let parsed: Value = serde_json::from_str(&text).expect("valid JSON");
+        assert_eq!(parsed["unsupported"], serde_json::json!(false), "{text}");
+
+        let doc: Value = serde_json::from_str(
+            &std::fs::read_to_string(&ledger).expect("session ledger written"),
+        )
+        .expect("valid ledger JSON");
+        let rows = doc["queries"].as_array().expect("queries[] exists");
+        let row = rows
+            .iter()
+            .find(|q| q["tool"] == "neurostrata_memories_for_file")
+            .unwrap_or_else(|| panic!("memories_for_file query row missing: {doc}"));
+        assert_eq!(row["query"], serde_json::json!("src/lib.rs"));
+        assert_eq!(row["governed_prefixes"], serde_json::json!(["src/lib.rs"]));
+
+        let (_, task) = store
+            .get("probe", "task-active")
+            .await
+            .unwrap()
+            .expect("active task still present");
+        assert_eq!(
+            task.metadata["task"]["graph_queries_count"],
+            serde_json::json!(1)
+        );
+    }
+
+    /// A file touch counts once per looked-up file, as memories_for_file
+    /// did; a control call with no files counts nothing.
+    #[tokio::test]
+    async fn file_touch_counts_each_looked_up_file_and_control_calls_nothing() {
+        let (store, _rule_id) = store_with_one_rule("probe").await;
+        let vector = StubEmbedder.embed("task").await.unwrap();
+        let mut task_payload = payload("task");
+        task_payload.memory_type = "task".to_string();
+        task_payload.metadata = serde_json::json!({
+            "task": { "status": "in_progress", "title": "active" }
+        });
+        store
+            .upsert("probe", "task-active", vector, task_payload)
+            .await
+            .expect("seed active task");
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(tmp.path().join(".NeuroStrata")).unwrap();
+        let count = || async {
+            let (_, task) = store.get("probe", "task-active").await.unwrap().unwrap();
+            task.metadata["task"]["graph_queries_count"].clone()
+        };
+        for (files, expected) in [(vec!["src/lib.rs"], 1), (vec![], 1)] {
+            let request = JsonRpcRequest {
+                jsonrpc: "2.0".to_string(),
+                id: Some(serde_json::json!(1)),
+                method: "tools/call".to_string(),
+                params: Some(serde_json::json!({
+                    "name": "neurostrata_context_plan",
+                    "arguments": {
+                        "namespace": "probe", "trigger": "file_touch", "files": files,
+                        "project_root": tmp.path().to_string_lossy(),
+                    }
+                })),
+            };
+            let ingests = Arc::new(crate::ingest_jobs::IngestJobs::new());
+            let (bus, _seen) = recording_bus();
+            let reply = process_mcp_request(
+                request,
+                Arc::new(StubEmbedder),
+                store.clone(),
+                ingests,
+                None,
+                bus,
+            )
+            .await;
+            assert_eq!(count().await, serde_json::json!(expected), "{reply}");
+        }
+    }
+
+    /// Two in-progress tasks in one namespace must not cross-attribute a
+    /// graph-first lookup: the caller root selects the task, even when the
+    /// other row has a lower id.
+    #[tokio::test]
+    async fn memories_for_file_stamps_caller_worktree_task_not_lowest_id() {
+        let (store, _rule_id) = store_with_one_rule("probe").await;
+        let vector = StubEmbedder.embed("task").await.unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let root_a = tmp.path().join("wt-a");
+        let root_b = tmp.path().join("wt-b");
+        std::fs::create_dir_all(root_b.join(".NeuroStrata")).unwrap();
+        let ledger = root_b.join(".NeuroStrata/session_queries.json");
+
+        let task_payload = |wt: &std::path::Path| {
+            let mut p = payload("task");
+            p.memory_type = "task".to_string();
+            let wt = wt.to_string_lossy();
+            p.metadata = serde_json::json!({
+                "task": {
+                    "status": "in_progress",
+                    "worktree": wt,
+                    "session_id": wt,
+                }
+            });
+            p
+        };
+        // "task-A" sorts before "task-B": the old lowest-id fallback credited A.
+        store
+            .upsert("probe", "task-A", vector.clone(), task_payload(&root_a))
+            .await
+            .unwrap();
+        store
+            .upsert("probe", "task-B", vector, task_payload(&root_b))
+            .await
+            .unwrap();
+
+        let arguments = serde_json::json!({
+            "namespace": "probe",
+            "path": "src/lib.rs",
+            "project_root": root_b.to_string_lossy(),
+        });
+        let text = handle_memories_for_file(arguments, store.clone()).await;
+        let parsed: Value = serde_json::from_str(&text).expect("valid JSON");
+        assert_eq!(parsed["unsupported"], serde_json::json!(false), "{text}");
+
+        // #383 ledger row is still written for the queried path.
+        let doc: Value = serde_json::from_str(
+            &std::fs::read_to_string(&ledger).expect("session ledger written"),
+        )
+        .expect("valid ledger JSON");
+        assert!(
+            doc["queries"].as_array().unwrap().iter().any(|q| {
+                q["tool"] == "neurostrata_memories_for_file" && q["query"] == "src/lib.rs"
+            }),
+            "queries[] row missing: {doc}"
+        );
+
+        // The matched task is stamped; the unrelated lower-id task is not.
+        let (_, a) = store.get("probe", "task-A").await.unwrap().unwrap();
+        let (_, b) = store.get("probe", "task-B").await.unwrap().unwrap();
+        assert_eq!(
+            a.metadata["task"]["graph_queries_count"]
+                .as_i64()
+                .unwrap_or(0),
+            0
+        );
+        assert_eq!(
+            b.metadata["task"]["graph_queries_count"],
+            serde_json::json!(1)
+        );
+        assert_eq!(b.metadata["task"]["graph_queried"], serde_json::json!(true));
+
+        // A file touch with the same root credits the same task.
+        let touch = serde_json::json!({
+            "namespace": "probe", "trigger": "file_touch", "files": ["src/lib.rs"],
+            "project_root": root_b.to_string_lossy(),
+        });
+        let ledger = crate::context::delivered::DeliveredLedger::default();
+        file_touch_plan(&touch, &store, &ledger).await;
+        let (_, a) = store.get("probe", "task-A").await.unwrap().unwrap();
+        let (_, b) = store.get("probe", "task-B").await.unwrap().unwrap();
+        assert_eq!(
+            a.metadata["task"]["graph_queries_count"]
+                .as_i64()
+                .unwrap_or(0),
+            0
+        );
+        assert_eq!(
+            b.metadata["task"]["graph_queries_count"],
+            serde_json::json!(2)
+        );
     }
 
     /// `include_ast_edges: true` bundles `related_memories` and `ast_summary`
@@ -17158,6 +21166,542 @@ mod tests {
         let got =
             merge_spelling_results(vec![Err::<Vec<MemoryHit>, _>(anyhow::anyhow!("first"))], 10);
         assert!(got.is_err(), "when every spelling fails, surface the error");
+    }
+
+    /// A checkout `<tmp>/repo` with `sub/a.rs`, the namespace's cached root
+    /// set to `cached` (relative to the repo) before `marker` (raw file text)
+    /// is written at the repo top. Returns (temp dir, repo, file, store).
+    async fn marked_repo(
+        namespace: &str,
+        cached: Option<&str>,
+        marker: Option<&[u8]>,
+    ) -> (
+        tempfile::TempDir,
+        std::path::PathBuf,
+        String,
+        Arc<dyn VectorStore>,
+    ) {
+        let (store, _) = store_with_one_rule(namespace).await;
+        let tmp = tempfile::tempdir().expect("temp dir");
+        let repo = dunce::canonicalize(tmp.path())
+            .expect("canonical")
+            .join("repo");
+        std::fs::create_dir_all(repo.join(".git")).expect("repo .git");
+        std::fs::create_dir_all(repo.join("sub")).expect("sub");
+        std::fs::write(repo.join("sub").join("a.rs"), "fn a() {}").expect("source");
+        if let Some(rel) = cached {
+            let emb: Arc<dyn Embedder> = Arc::new(StubEmbedder);
+            let root = if rel.is_empty() {
+                repo.clone()
+            } else {
+                repo.join(rel)
+            };
+            crate::registry::cache_project_root(
+                &store,
+                Some(&emb),
+                namespace,
+                &root.to_string_lossy(),
+            )
+            .await;
+        }
+        if let Some(text) = marker {
+            std::fs::create_dir_all(repo.join(".NeuroStrata")).expect("marker dir");
+            std::fs::write(repo.join(".NeuroStrata").join("config.json"), text).expect("marker");
+        }
+        let file = repo.join("sub").join("a.rs").to_string_lossy().to_string();
+        (tmp, repo, file, store)
+    }
+
+    async fn memories_for_file_reply(
+        store: &Arc<dyn VectorStore>,
+        namespace: &str,
+        path: &str,
+        project_root: Option<&std::path::Path>,
+    ) -> Value {
+        let mut args = serde_json::json!({ "namespace": namespace, "path": path });
+        if let Some(root) = project_root {
+            args["project_root"] = serde_json::json!(root.to_string_lossy());
+        }
+        let text = handle_memories_for_file(args, store.clone()).await;
+        serde_json::from_str(&text).expect("valid JSON")
+    }
+
+    #[tokio::test]
+    async fn memories_for_file_marker_spelling_does_not_depend_on_the_caller() {
+        let (_tmp, repo, file, store) = marked_repo(
+            "probe",
+            Some(""),
+            Some(br#"{"version":1,"namespace":"probe"}"#),
+        )
+        .await;
+        for caller in [None, Some(repo.join("sub")), Some(repo.clone())] {
+            let parsed = memories_for_file_reply(&store, "probe", &file, caller.as_deref()).await;
+            assert_eq!(
+                parsed["resolved_path"],
+                serde_json::json!("sub/a.rs"),
+                "{parsed}"
+            );
+            assert_eq!(
+                parsed["resolved_from"],
+                serde_json::json!("root_config"),
+                "{parsed}"
+            );
+            assert!(parsed.get("root_hint").is_none(), "{parsed}");
+        }
+    }
+
+    #[tokio::test]
+    async fn memories_for_file_reply_names_owning_namespace_for_other_marker() {
+        let (_tmp, repo, file, store) = marked_repo(
+            "probe",
+            Some(""),
+            Some(br#"{"version":1,"namespace":"other"}"#),
+        )
+        .await;
+        let parsed = memories_for_file_reply(&store, "probe", &file, Some(&repo.join("sub"))).await;
+        // Forms as today: relative to the caller's root.
+        assert_eq!(
+            parsed["resolved_path"],
+            serde_json::json!("a.rs"),
+            "{parsed}"
+        );
+        assert_eq!(
+            parsed["resolved_from"],
+            serde_json::json!("project_root"),
+            "{parsed}"
+        );
+        let hint = parsed["root_hint"].as_str().expect("root_hint");
+        assert!(hint.contains("belongs to namespace other"), "{hint}");
+        assert!(hint.contains("config.json"), "{hint}");
+        assert_eq!(hint.lines().count(), 1, "{hint}");
+    }
+
+    #[tokio::test]
+    async fn outside_file_under_other_namespace_marker_reply_names_owner() {
+        // The namespace has a cached root; the file is in another repository
+        // whose marker names another namespace, so it resolves Outside.
+        let (tmp, _repo, _file, store) = marked_repo("probe", Some(""), None).await;
+        let other = dunce::canonicalize(tmp.path())
+            .expect("canonical")
+            .join("other-repo");
+        std::fs::create_dir_all(other.join(".git")).expect("other .git");
+        std::fs::create_dir_all(other.join(".NeuroStrata")).expect("marker dir");
+        let marker = other.join(".NeuroStrata").join("config.json");
+        std::fs::write(&marker, br#"{"version":1,"namespace":"other"}"#).expect("marker");
+        std::fs::write(other.join("b.rs"), "fn b() {}").expect("source");
+        let file = other.join("b.rs").to_string_lossy().to_string();
+
+        let parsed = memories_for_file_reply(&store, "probe", &file, None).await;
+        assert_eq!(
+            parsed["resolved_from"],
+            serde_json::json!("outside"),
+            "{parsed}"
+        );
+        assert!(parsed.get("error").is_some(), "{parsed}");
+        let hint = parsed["root_hint"].as_str().expect("root_hint");
+        assert!(hint.contains("belongs to namespace other"), "{hint}");
+        assert_eq!(hint.lines().count(), 1, "{hint}");
+
+        // An unreadable marker there is reported on the same reply.
+        std::fs::write(&marker, b"{ not json").expect("bad marker");
+        let parsed = memories_for_file_reply(&store, "probe", &file, None).await;
+        assert_eq!(
+            parsed["resolved_from"],
+            serde_json::json!("outside"),
+            "{parsed}"
+        );
+        let warning = parsed["root_hint"].as_str().expect("root_hint");
+        assert!(warning.starts_with("Warning:"), "{warning}");
+        assert!(warning.contains("config.json"), "{warning}");
+    }
+
+    #[tokio::test]
+    async fn root_show_hint_when_marker_and_cache_differ() {
+        let (_tmp, repo, file, store) = marked_repo(
+            "probe",
+            Some("sub"),
+            Some(br#"{"version":1,"namespace":"probe"}"#),
+        )
+        .await;
+        let parsed = memories_for_file_reply(&store, "probe", &file, None).await;
+        assert_eq!(
+            parsed["resolved_path"],
+            serde_json::json!("a.rs"),
+            "{parsed}"
+        );
+        assert_eq!(
+            parsed["resolved_from"],
+            serde_json::json!("registry_root"),
+            "{parsed}"
+        );
+        let hint = parsed["root_hint"].as_str().expect("root_hint");
+        assert!(hint.contains("neurostrata-mcp root show"), "{hint}");
+        assert!(hint.contains(&repo.to_string_lossy().to_string()), "{hint}");
+        assert_eq!(hint.lines().count(), 1, "{hint}");
+    }
+
+    #[tokio::test]
+    async fn unreadable_marker_warns_and_lookup_unchanged() {
+        let (_tmp, repo, file, store) = marked_repo("probe", Some(""), None).await;
+        let caller = repo.join("sub");
+        let caller_s = caller.to_string_lossy().to_string();
+        let before = memories_for_file_reply(&store, "probe", &file, Some(&caller)).await;
+        let no_marker = lookup_marker(&store, "probe", &file).await;
+        let (forms_before, _) =
+            lookup_path_for(&store, "probe", &file, Some(&caller_s), &no_marker).await;
+        let (_, forms_before) = forms_before.expect("lookup");
+        std::fs::create_dir_all(repo.join(".NeuroStrata")).expect("marker dir");
+        let marker = repo.join(".NeuroStrata").join("config.json");
+        std::fs::write(&marker, b"{ not json").expect("bad marker");
+        let after = memories_for_file_reply(&store, "probe", &file, Some(&caller)).await;
+        assert_eq!(after["resolved_path"], before["resolved_path"], "{after}");
+        assert_eq!(after["resolved_from"], before["resolved_from"], "{after}");
+        assert_eq!(after["resolved_path"], serde_json::json!("a.rs"), "{after}");
+        let warning = after["root_hint"].as_str().expect("root_hint");
+        assert!(warning.starts_with("Warning:"), "{warning}");
+        // The file is named (its separators may mix on Windows).
+        assert!(
+            warning
+                .replace('\\', "/")
+                .contains(&marker.to_string_lossy().replace('\\', "/")),
+            "{warning}"
+        );
+        assert_eq!(warning.lines().count(), 1, "{warning}");
+        // The forms are today's too: read with the marker on disk, which a
+        // valid marker of this namespace would change (it puts `sub/a.rs`
+        // first).
+        let bad = lookup_marker(&store, "probe", &file).await;
+        assert!(bad.found.is_none() && bad.exists);
+        let (forms_after, note) =
+            lookup_path_for(&store, "probe", &file, Some(&caller_s), &bad).await;
+        let (_, forms_after) = forms_after.expect("lookup");
+        assert_eq!(forms_after, forms_before);
+        assert!(note.as_deref().is_some_and(|n| n.starts_with("Warning:")));
+        std::fs::write(&marker, br#"{"version":1,"namespace":"probe"}"#).expect("good marker");
+        let good = lookup_marker(&store, "probe", &file).await;
+        let (forms_good, _) = lookup_path_for(&store, "probe", &file, Some(&caller_s), &good).await;
+        let (_, forms_good) = forms_good.expect("lookup");
+        assert_eq!(forms_good[0], "sub/a.rs", "{forms_good:?}");
+        assert_ne!(forms_good, forms_before);
+    }
+
+    /// A file node `rel` in namespace `probe`, governed by the memory `rule_id`.
+    async fn govern_file(store: &Arc<dyn VectorStore>, rule_id: &str, rel: &str) {
+        let lb = crate::traits::VectorStore::as_any(store.as_ref())
+            .downcast_ref::<crate::store::ladybug::LadybugStore>()
+            .expect("ladybug store");
+        let (rule_id, rel) = (rule_id.to_string(), rel.to_string());
+        lb.with_conn(move |conn| {
+            conn.query(&format!(
+                "CREATE (m:Memory {{id: '{rel}', namespace: 'probe', content: 'c', user_id: 'u', memory_type: 'file', agent_name: 'a', location: '{rel}', location_lines: '', metadata: '{{}}', embedding: [0.0,0.0,0.0,0.0]}})"
+            ))?;
+            conn.query(&format!(
+                "MERGE (a:Memory {{id: '{rule_id}'}}), (b:Memory {{id: '{rel}'}}) MERGE (a)-[r:GOVERNS {{source: 'test', valid_from: 0, valid_to: 0, generation: 0, extractor: 'test', evidence_id: 'e', origin: 'local'}}]->(b)"
+            ))?;
+            Ok(())
+        })
+        .await
+        .expect("seed file and edge");
+    }
+
+    /// The one rule `marked_repo` seeded.
+    async fn the_rule(store: &Arc<dyn VectorStore>) -> String {
+        store
+            .list("probe", None, None)
+            .await
+            .expect("list")
+            .into_iter()
+            .next()
+            .expect("the rule")
+            .id
+    }
+
+    fn memory_ids(parsed: &Value) -> Vec<String> {
+        parsed["memories"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|m| m["id"].as_str().map(str::to_string))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn marker_spelling_is_primary_and_a_row_stored_below_the_caller_root_is_still_found() {
+        // Ingested earlier from `<repo>/sub`, so the file node is `a.rs`.
+        let (_tmp, repo, file, store) = marked_repo(
+            "probe",
+            Some(""),
+            Some(br#"{"version":1,"namespace":"probe"}"#),
+        )
+        .await;
+        let rule = the_rule(&store).await;
+        govern_file(&store, &rule, "a.rs").await;
+        let parsed = memories_for_file_reply(&store, "probe", &file, Some(&repo.join("sub"))).await;
+        assert_eq!(
+            parsed["resolved_path"],
+            serde_json::json!("sub/a.rs"),
+            "{parsed}"
+        );
+        assert_eq!(
+            parsed["resolved_from"],
+            serde_json::json!("root_config"),
+            "{parsed}"
+        );
+        assert!(memory_ids(&parsed).contains(&rule), "{parsed}");
+    }
+
+    #[tokio::test]
+    async fn outside_reply_keeps_the_marker_and_cache_mismatch_hint() {
+        // The cached root is `<tmp>/repo`; the file is in another checkout
+        // whose marker names this namespace.
+        let (tmp, repo, _file, store) = marked_repo("probe", Some(""), None).await;
+        let other = dunce::canonicalize(tmp.path())
+            .expect("canonical")
+            .join("new-repo");
+        std::fs::create_dir_all(other.join(".git")).expect("other .git");
+        std::fs::create_dir_all(other.join(".NeuroStrata")).expect("marker dir");
+        std::fs::write(
+            other.join(".NeuroStrata").join("config.json"),
+            br#"{"version":1,"namespace":"probe"}"#,
+        )
+        .expect("marker");
+        std::fs::write(other.join("b.rs"), "fn b() {}").expect("source");
+        let file = other.join("b.rs").to_string_lossy().to_string();
+
+        let parsed = memories_for_file_reply(&store, "probe", &file, None).await;
+        assert_eq!(
+            parsed["resolved_from"],
+            serde_json::json!("outside"),
+            "{parsed}"
+        );
+        assert!(parsed.get("error").is_some(), "{parsed}");
+        let hint = parsed["root_hint"].as_str().expect("root_hint");
+        assert!(hint.contains("neurostrata-mcp root show"), "{hint}");
+        assert!(hint.contains(&repo.to_string_lossy().to_string()), "{hint}");
+    }
+
+    fn found_at(root: &std::path::Path, via: crate::root_marker::FoundVia) -> LookupMarker {
+        LookupMarker {
+            found: Some(crate::root_marker::FoundMarker {
+                root: root.to_path_buf(),
+                config: crate::root_marker::RootConfig::new("probe"),
+                via,
+            }),
+            note: None,
+            exists: true,
+        }
+    }
+
+    #[test]
+    fn marker_use_notes() {
+        let tmp = tempfile::tempdir().expect("temp dir");
+        let repo = dunce::canonicalize(tmp.path()).expect("canonical");
+        let elsewhere = repo.join("elsewhere");
+        std::fs::create_dir_all(&elsewhere).expect("elsewhere");
+        let marker = found_at(&repo, crate::root_marker::FoundVia::OwnCheckout);
+        let repo_s = repo.to_string_lossy().to_string();
+        let used = marker_use(&marker, Some(&repo_s), true, "probe");
+        assert!(used.spelling.is_some() && used.note.is_none());
+        // No cached root: the note asks for hooks install.
+        let used = marker_use(&marker, None, true, "probe");
+        assert!(used.spelling.is_none());
+        assert!(used.note.expect("note").contains("hooks install"));
+        // A cached root that could not be read is not "no cached root".
+        let used = marker_use(&marker, None, false, "probe");
+        assert!(used.spelling.is_none() && used.note.is_none());
+        let used = marker_use(&marker, Some(&elsewhere.to_string_lossy()), true, "probe");
+        assert!(used.note.expect("note").contains("root show"));
+    }
+
+    #[test]
+    fn worktree_mismatch_hint_names_the_main_checkout_spelling() {
+        let tmp = tempfile::tempdir().expect("temp dir");
+        let base = dunce::canonicalize(tmp.path()).expect("canonical");
+        let repo = base.join("repo");
+        let admin = repo.join(".git").join("worktrees").join("wt");
+        std::fs::create_dir_all(&admin).expect("admin");
+        std::fs::write(repo.join(".git").join("HEAD"), "ref: refs/heads/main\n").expect("HEAD");
+        std::fs::write(admin.join("commondir"), "../..\n").expect("commondir");
+        // A main checkout holds more than its `.git`.
+        std::fs::create_dir_all(repo.join("src")).expect("main src");
+        let wt = base.join("wt");
+        std::fs::create_dir_all(&wt).expect("wt");
+        std::fs::write(
+            wt.join(".git"),
+            format!("gitdir: {}\n", admin.to_string_lossy()),
+        )
+        .expect("gitfile");
+        let other = base.join("other");
+        std::fs::create_dir_all(&other).expect("other");
+        let marker = found_at(&wt, crate::root_marker::FoundVia::MainCheckout);
+        // Cached at the worktree itself: the spelling applies.
+        let used = marker_use(&marker, Some(&wt.to_string_lossy()), true, "probe");
+        assert!(used.spelling.is_some(), "worktree cached root");
+        let note = marker_use(&marker, Some(&other.to_string_lossy()), true, "probe")
+            .note
+            .expect("note");
+        assert!(note.contains(&repo.to_string_lossy().to_string()), "{note}");
+        assert!(!note.contains(&wt.to_string_lossy().to_string()), "{note}");
+    }
+
+    #[tokio::test]
+    async fn marker_owner_exact_spelling_wins() {
+        let (_tmp, _repo, file, store) = marked_repo(
+            "probe",
+            Some(""),
+            Some(br#"{"version":1,"namespace":"Probe"}"#),
+        )
+        .await;
+        assert!(matches!(
+            marker_owner(&store, "probe", "PROBE").await,
+            MarkerOwner::Same
+        ));
+        // Without a stored `Probe`, the marker is this namespace's.
+        assert!(lookup_marker(&store, "probe", &file).await.found.is_some());
+
+        store.init("Probe").await.expect("second namespace");
+        let id = uuid::Uuid::new_v4().to_string();
+        let vector = StubEmbedder.embed("x").await.unwrap();
+        store
+            .upsert("Probe", &id, vector, payload("x"))
+            .await
+            .expect("seed Probe");
+        match marker_owner(&store, "probe", "Probe").await {
+            MarkerOwner::Other(owner) => assert_eq!(owner, "Probe"),
+            _ => panic!("a stored namespace spelled as the marker owns it"),
+        }
+        // context_plan and related read the marker the same way.
+        let marker = lookup_marker(&store, "probe", &file).await;
+        assert!(marker.found.is_none());
+        assert!(marker
+            .note
+            .as_deref()
+            .is_some_and(|n| n.contains("belongs to namespace Probe")));
+    }
+
+    #[tokio::test]
+    async fn related_keeps_todays_seed_first_and_falls_back_to_the_marker_spelling() {
+        let _related_guard = crate::server::related_traversal_test_lock();
+        let (_tmp, repo, file, store) = marked_repo(
+            "probe",
+            Some(""),
+            Some(br#"{"version":1,"namespace":"probe"}"#),
+        )
+        .await;
+        let seed_file = |rel: &str| {
+            let mut p = payload("pub fn a() {}");
+            p.user_id = "u".to_string();
+            p.memory_type = "structural".to_string();
+            p.agent_name = Some("a".to_string());
+            p.metadata = serde_json::json!({"locations":[{"path": rel}]});
+            p
+        };
+        let args = serde_json::json!({
+            "namespace": "probe",
+            "id": file,
+            "project_root": repo.join("sub").to_string_lossy(),
+            "max_hops": 1,
+        });
+        // Only the marker spelling is stored: the seed falls back to it.
+        store
+            .upsert(
+                "probe",
+                "probe::file:sub/a.rs",
+                vec![0.0; 4],
+                seed_file("sub/a.rs"),
+            )
+            .await
+            .expect("seed");
+        let v: Value =
+            serde_json::from_str(&handle_related(args.clone(), store.clone()).await).unwrap();
+        assert_eq!(
+            v["resolved_seed"],
+            serde_json::json!("probe::file:sub/a.rs"),
+            "{v}"
+        );
+        // Both stored: today's spelling (below the caller's root) still wins.
+        store
+            .upsert("probe", "probe::file:a.rs", vec![0.0; 4], seed_file("a.rs"))
+            .await
+            .expect("seed");
+        let v: Value = serde_json::from_str(&handle_related(args, store.clone()).await).unwrap();
+        assert_eq!(
+            v["resolved_seed"],
+            serde_json::json!("probe::file:a.rs"),
+            "{v}"
+        );
+    }
+
+    #[test]
+    fn related_order_puts_the_marker_spelling_last() {
+        let tmp = tempfile::tempdir().expect("temp dir");
+        let repo = dunce::canonicalize(tmp.path())
+            .expect("canonical")
+            .join("repo");
+        std::fs::create_dir_all(repo.join(".git")).expect(".git");
+        std::fs::create_dir_all(repo.join("sub")).expect("sub");
+        std::fs::write(repo.join("sub").join("a.rs"), "").expect("file");
+        let file = repo.join("sub").join("a.rs").to_string_lossy().to_string();
+        let marker = found_at(&repo, crate::root_marker::FoundVia::OwnCheckout);
+        let found = marker.found.as_ref();
+        let sub_s = repo.join("sub").to_string_lossy().to_string();
+        let repo_s = repo.to_string_lossy().to_string();
+        let lookup = |marker, order| {
+            lookup_path_with_registry_root(&file, Some(&sub_s), Some(&repo_s), marker, order)
+                .expect("lookup")
+        };
+        let (_, today) = lookup(None, MarkerOrder::First);
+        let (resolved, last) = lookup(found, MarkerOrder::Last);
+        assert_eq!(resolved.path, "a.rs");
+        assert_eq!(last[..today.len()], today[..]);
+        assert_eq!(
+            last.last().map(String::as_str),
+            Some("sub/a.rs"),
+            "{last:?}"
+        );
+        let (resolved, first) = lookup(found, MarkerOrder::First);
+        assert_eq!(resolved.path, "sub/a.rs");
+        assert_eq!(first[0], "sub/a.rs");
+    }
+
+    #[tokio::test]
+    async fn context_plan_finds_the_governing_rule_with_any_marker() {
+        let (_tmp, repo, file, store) = marked_repo("probe", Some(""), None).await;
+        let rule = the_rule(&store).await;
+        govern_file(&store, &rule, "sub/a.rs").await;
+        let marker = repo.join(".NeuroStrata").join("config.json");
+        std::fs::create_dir_all(repo.join(".NeuroStrata")).expect("marker dir");
+        let emb: Arc<dyn Embedder> = Arc::new(StubEmbedder);
+        for text in [
+            &br#"{"version":1,"namespace":"probe"}"#[..],
+            &br#"{"version":1,"namespace":"other"}"#[..],
+            &b"{ not json"[..],
+        ] {
+            std::fs::write(&marker, text).expect("marker");
+            let out = handle_context_plan(
+                &serde_json::json!({
+                    "namespace": "probe",
+                    "files": [file.clone()],
+                    "max_items": 20,
+                }),
+                emb.clone(),
+                store.clone(),
+            )
+            .await;
+            let v: Value = serde_json::from_str(&out).expect("context_plan json");
+            let ids: Vec<&str> = v["items"]
+                .as_array()
+                .expect("items")
+                .iter()
+                .filter_map(|it| it["id"].as_str())
+                .collect();
+            assert!(
+                ids.contains(&rule.as_str()),
+                "marker {}: {v}",
+                String::from_utf8_lossy(text)
+            );
+        }
     }
 
     /// Hooks send the absolute path of the file being touched (Claude Code's
@@ -17613,6 +22157,79 @@ mod tests {
         );
     }
 
+    /// #514: removing namespace resolution before either file-governance
+    /// handler makes a case-variant caller miss the canonical namespace's
+    /// registered root, governing rules, and AST neighborhood.
+    #[tokio::test]
+    async fn file_governance_handlers_resolve_case_variant_namespaces() {
+        let tmp = tempfile::tempdir().expect("temp dir");
+        let store: Arc<dyn VectorStore> = Arc::new(
+            crate::store::ladybug::LadybugStore::for_testing(tmp.path().join("db"), 4)
+                .expect("open temp database"),
+        );
+        store.init("CanonicalNs").await.expect("init namespace");
+
+        let root = tmp.path().join("repo");
+        std::fs::create_dir_all(root.join(".git")).expect("repo .git");
+        std::fs::create_dir_all(root.join("src")).expect("repo src");
+        let file = root.join("src").join("lib.rs");
+        std::fs::write(&file, "// lib").expect("write file");
+
+        let emb: Arc<dyn Embedder> = Arc::new(StubEmbedder);
+        crate::registry::cache_project_root(
+            &store,
+            Some(&emb),
+            "CanonicalNs",
+            &root.to_string_lossy(),
+        )
+        .await;
+        let mut rule = payload("canonical file rule");
+        rule.metadata = serde_json::json!({"governs": ["src/lib.rs"]});
+        store
+            .upsert("CanonicalNs", "rule-canonical", vec![0.0; 4], rule)
+            .await
+            .expect("seed canonical governing rule");
+
+        let mff_text = handle_memories_for_file(
+            serde_json::json!({
+                "namespace": "canonicalns",
+                "path": file.to_string_lossy(),
+                "project_root": root.to_string_lossy(),
+            }),
+            store.clone(),
+        )
+        .await;
+        let mff: Value = serde_json::from_str(&mff_text).expect("memories_for_file JSON");
+        assert!(
+            mff["memories"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .any(|row| row["id"] == "rule-canonical"),
+            "case-variant memories_for_file missed the canonical rule: {mff_text}"
+        );
+
+        let plan_text = handle_context_plan(
+            &serde_json::json!({
+                "namespace": "canonicalns",
+                "files": [file.to_string_lossy()],
+                "max_items": 20,
+            }),
+            emb,
+            store,
+        )
+        .await;
+        let plan: Value = serde_json::from_str(&plan_text).expect("context_plan JSON");
+        assert!(
+            plan["items"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .any(|row| row["id"] == "rule-canonical"),
+            "case-variant context_plan missed the canonical rule: {plan_text}"
+        );
+    }
+
     #[tokio::test]
     async fn editing_a_memory_into_another_namespace_keeps_it() {
         let (store, id) = store_with_one_rule("probe").await;
@@ -17674,6 +22291,92 @@ mod tests {
         assert_eq!(kept.content, "Path: src/a.rs", "and unchanged");
     }
 
+    #[tokio::test]
+    async fn an_ingested_node_is_not_edited_through_a_case_variant() {
+        let mock = Arc::new(MockStore::new());
+        let store: Arc<dyn VectorStore> = mock.clone();
+        let mut node = payload("Path: src/a.rs");
+        node.user_id = "auto-ingestor".to_string();
+        store
+            .upsert("probe", "probe::src/a.rs", vec![0.0; 4], node)
+            .await
+            .unwrap();
+        let upserts_after_seed = mock.upsert_calls();
+
+        // The caller spells the prefix the way a human would; the row lives
+        // under the namespace's exact spelling. The outcome is still Ingested,
+        // not NotFound, and nothing is rewritten.
+        let outcome = edit_memory(
+            &*store,
+            &StubEmbedder,
+            "probe",
+            "Probe::src/a.rs",
+            "probe",
+            "hand-written",
+            "",
+        )
+        .await
+        .expect("edit");
+
+        assert_eq!(outcome, EditOutcome::Ingested);
+        assert_eq!(
+            mock.upsert_calls(),
+            upserts_after_seed,
+            "an ingested row is never rewritten"
+        );
+        let (_, kept) = store
+            .get("probe", "probe::src/a.rs")
+            .await
+            .unwrap()
+            .expect("still there");
+        assert_eq!(kept.content, "Path: src/a.rs", "and unchanged");
+        assert!(
+            store
+                .get("probe", "Probe::src/a.rs")
+                .await
+                .unwrap()
+                .is_none(),
+            "no differently-cased twin is created"
+        );
+    }
+
+    #[tokio::test]
+    async fn set_metadata_reports_an_ingested_row_through_a_case_variant() {
+        let mock = Arc::new(MockStore::new());
+        let store: Arc<dyn VectorStore> = mock.clone();
+        let mut node = payload("Path: src/a.rs");
+        node.user_id = "auto-ingestor".to_string();
+        store
+            .upsert("probe", "probe::src/a.rs", vec![0.0; 4], node)
+            .await
+            .unwrap();
+        let upserts_after_seed = mock.upsert_calls();
+
+        let outcome = set_metadata(
+            &*store,
+            "probe",
+            "Probe::src/a.rs",
+            serde_json::json!({ "fixed": true }),
+            "admin",
+        )
+        .await
+        .expect("set_metadata");
+
+        assert_eq!(outcome, MetadataOutcome::Ingested);
+        assert_eq!(
+            mock.upsert_calls(),
+            upserts_after_seed,
+            "an ingested row is never rewritten"
+        );
+        assert_eq!(
+            mock.metadata_of("probe", "probe::src/a.rs")
+                .unwrap()
+                .get("fixed"),
+            None,
+            "the replacement metadata did not land"
+        );
+    }
+
     fn new_id_from(message: &str) -> String {
         // "Superseded <old> with <new> in namespace <ns>."
         message
@@ -17682,6 +22385,123 @@ mod tests {
             .and_then(|rest| rest.split(' ').next())
             .expect("the reply names the replacement")
             .to_string()
+    }
+
+    #[tokio::test]
+    async fn supersede_retires_a_pre_existing_noncanonical_row_without_forking() {
+        let mock = Arc::new(MockStore::new());
+        let store: Arc<dyn VectorStore> = mock.clone();
+        store
+            .upsert(
+                "probe",
+                "Probe::rule-1",
+                vec![0.0; 4],
+                payload("always use podman"),
+            )
+            .await
+            .unwrap();
+
+        let reply = handle_supersede_memory(
+            serde_json::json!({
+                "id": "Probe::rule-1",
+                "namespace": "probe",
+                "content": "always use docker",
+            }),
+            Arc::new(StubEmbedder),
+            store.clone(),
+            quiet_bus(),
+        )
+        .await;
+        assert!(reply.starts_with("Superseded Probe::rule-1"), "{reply}");
+        let (_, retired) = store
+            .get("probe", "Probe::rule-1")
+            .await
+            .unwrap()
+            .expect("the raw row is retired in place");
+        assert!(retired.metadata.get("valid_to").is_some(), "{retired:?}");
+        assert_eq!(
+            retired.metadata["superseded_by"],
+            json!(new_id_from(&reply))
+        );
+        assert!(
+            store.get("probe", "probe::rule-1").await.unwrap().is_none(),
+            "the canonical spelling must not be created as a fork"
+        );
+    }
+
+    #[tokio::test]
+    async fn supersede_refuses_a_malformed_id_before_catalog_access() {
+        let mock = Arc::new(MockStore::new());
+        let store: Arc<dyn VectorStore> = mock.clone();
+        let reply = handle_supersede_memory(
+            serde_json::json!({
+                "id": "bad id",
+                "namespace": "probe",
+                "content": "always use docker",
+            }),
+            Arc::new(StubEmbedder),
+            store,
+            quiet_bus(),
+        )
+        .await;
+        assert!(reply.starts_with("ERROR [ID]"), "got {}", reply);
+        assert_eq!(
+            mock.list_namespaces_calls(),
+            0,
+            "a malformed id must not consult the namespace catalog"
+        );
+        assert_eq!(
+            mock.get_calls(),
+            0,
+            "a malformed id must not read the store"
+        );
+        assert_eq!(mock.upsert_calls(), 0, "nothing may be stored");
+    }
+
+    #[tokio::test]
+    async fn supersede_refuses_a_foreign_prefix_before_any_store_write() {
+        let mock = Arc::new(MockStore::new());
+        let store: Arc<dyn VectorStore> = mock.clone();
+        store
+            .upsert(
+                "probe",
+                "rule-1",
+                vec![0.0; 4],
+                payload("always use podman"),
+            )
+            .await
+            .unwrap();
+        let writes_before = mock.upsert_calls();
+        let reads_before = mock.get_calls();
+
+        let reply = handle_supersede_memory(
+            serde_json::json!({
+                "id": "other::rule-1",
+                "namespace": "probe",
+                "content": "always use docker",
+            }),
+            Arc::new(StubEmbedder),
+            store.clone(),
+            quiet_bus(),
+        )
+        .await;
+        assert!(reply.contains("names namespace"), "got {}", reply);
+        assert_eq!(
+            mock.upsert_calls(),
+            writes_before,
+            "a foreign-prefixed id must not store a replacement"
+        );
+        assert_eq!(
+            mock.get_calls(),
+            reads_before,
+            "a foreign-prefixed id must not read the store"
+        );
+        let (_, old) = store
+            .get("probe", "rule-1")
+            .await
+            .unwrap()
+            .expect("the original row is untouched");
+        assert_eq!(old.content, "always use podman");
     }
 
     /// The bi-temporal contract: the old wording survives, stamped with the
@@ -17729,6 +22549,75 @@ mod tests {
                 .map(|v| v.is_null())
                 .unwrap_or(true),
             "the replacement is current, not history"
+        );
+    }
+
+    /// A correction is the same memory with better words. Resetting its usage
+    /// to zero would rank it below siblings the old row outranked: in
+    /// memories_for_file for a rule on a folder above the file (access_count
+    /// orders those; direct matches go newest first), in search (usage boost)
+    /// and in the snapshot's rule list.
+    #[tokio::test]
+    async fn superseding_keeps_the_access_count_and_the_rank() {
+        let (store, old_id) = store_with_one_rule("probe").await;
+        let (vector, mut old) = store.get("probe", &old_id).await.unwrap().unwrap();
+        old.metadata = serde_json::json!({ "access_count": 7, "governs": ["src"] });
+        store.upsert("probe", &old_id, vector, old).await.unwrap();
+
+        let sibling_id = uuid::Uuid::new_v4().to_string();
+        let mut sibling = payload("prefer small commits");
+        sibling.metadata = serde_json::json!({ "access_count": 3, "governs": ["src"] });
+        let sibling_vector = StubEmbedder.embed("prefer small commits").await.unwrap();
+        store
+            .upsert("probe", &sibling_id, sibling_vector, sibling)
+            .await
+            .unwrap();
+
+        // The ids memories_for_file returns for src/lib.rs, in rank order.
+        let ranked = |store: Arc<dyn VectorStore>| async move {
+            let text = handle_memories_for_file(
+                serde_json::json!({
+                    "namespace": "probe",
+                    "path": "src/lib.rs",
+                    "include_ast_edges": false,
+                }),
+                store,
+            )
+            .await;
+            let parsed: Value = serde_json::from_str(&text).expect("valid JSON");
+            parsed["memories"]
+                .as_array()
+                .unwrap_or_else(|| panic!("memories list: {text}"))
+                .iter()
+                .map(|m| m["id"].as_str().expect("hit id").to_string())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            ranked(store.clone()).await,
+            vec![old_id.clone(), sibling_id.clone()]
+        );
+
+        let reply = handle_supersede_memory(
+            serde_json::json!({ "id": old_id, "namespace": "probe", "content": "always use podman 5" }),
+            Arc::new(StubEmbedder),
+            store.clone(),
+            quiet_bus(),
+        )
+        .await;
+        assert!(reply.starts_with("Superseded"), "got {}", reply);
+        let new_id = new_id_from(&reply);
+
+        let (_, replacement) = store.get("probe", &new_id).await.unwrap().unwrap();
+        assert_eq!(
+            replacement.metadata["access_count"],
+            serde_json::json!(7),
+            "the replacement keeps the old row's access_count"
+        );
+
+        assert_eq!(
+            ranked(store.clone()).await,
+            vec![new_id, sibling_id],
+            "the replacement ranks where the old row ranked"
         );
     }
 
@@ -17848,6 +22737,358 @@ mod tests {
         assert!(again.contains("already superseded"), "got {}", again);
     }
 
+    /// A row that already names its replacement, with no `valid_to`, is
+    /// history too: superseding it again would give it a second successor.
+    #[tokio::test]
+    async fn a_row_that_names_its_replacement_cannot_be_superseded() {
+        let (store, old_id) = store_with_one_rule("probe").await;
+        let (vector, mut row) = store.get("probe", &old_id).await.unwrap().unwrap();
+        row.metadata = serde_json::json!({ "superseded_by": "rule-newer" });
+        store.upsert("probe", &old_id, vector, row).await.unwrap();
+
+        let reply = handle_supersede_memory(
+            serde_json::json!({ "id": old_id, "namespace": "probe", "content": "second" }),
+            Arc::new(StubEmbedder),
+            store.clone(),
+            quiet_bus(),
+        )
+        .await;
+        assert!(reply.contains("already superseded"), "got {reply}");
+        let (_, kept) = store.get("probe", &old_id).await.unwrap().unwrap();
+        assert_eq!(kept.metadata["superseded_by"], "rule-newer");
+    }
+
+    /// The snapshot drops a replaced row the same way search does, even
+    /// when the row has no `valid_to`.
+    #[tokio::test]
+    async fn snapshot_leaves_out_a_row_that_names_its_replacement() {
+        let (store, _) = store_with_one_rule("probe").await;
+        let id = uuid::Uuid::new_v4().to_string();
+        let mut p = payload("always use the replaced build flag");
+        p.metadata = serde_json::json!({ "superseded_by": "rule-newer" });
+        store
+            .upsert(
+                "probe",
+                &id,
+                StubEmbedder.embed("replaced flag").await.unwrap(),
+                p,
+            )
+            .await
+            .unwrap();
+
+        let text = handle_get_snapshot(serde_json::json!({ "namespace": "probe" }), store)
+            .await
+            .expect("snapshot succeeds");
+        assert!(
+            text.contains("always use podman"),
+            "live rule shown: {text}"
+        );
+        assert!(
+            !text.contains("replaced build flag"),
+            "replaced rule hidden: {text}"
+        );
+    }
+
+    async fn seed_rule(
+        store: &Arc<dyn VectorStore>,
+        namespace: &str,
+        content: &str,
+        metadata: serde_json::Value,
+    ) -> String {
+        let id = uuid::Uuid::new_v4().to_string();
+        let mut p = payload(content);
+        p.metadata = metadata;
+        store
+            .upsert(
+                namespace,
+                &id,
+                StubEmbedder.embed(content).await.unwrap(),
+                p,
+            )
+            .await
+            .expect("seed a rule");
+        id
+    }
+
+    fn similar_entries_from(reply: &str) -> Vec<serde_json::Value> {
+        let line = reply
+            .lines()
+            .last()
+            .and_then(|l| l.strip_prefix("similar_memories: "))
+            .unwrap_or_else(|| panic!("the reply always ends with similar_memories: {}", reply));
+        serde_json::from_str(line).expect("similar_memories is a JSON array")
+    }
+
+    fn similar_ids_from(reply: &str) -> Vec<String> {
+        similar_entries_from(reply)
+            .iter()
+            .map(|m| {
+                m["id"]
+                    .as_str()
+                    .expect("each entry names its id")
+                    .to_string()
+            })
+            .collect()
+    }
+
+    /// The incident: one rule lived in several copies, and correcting one left
+    /// the rest live and stale. The reply names the live copies so the agent
+    /// can fix them in the same turn.
+    #[tokio::test]
+    async fn supersede_lists_live_memories_that_state_the_same_claim() {
+        let dir = std::env::temp_dir().join(format!("ns-supersede-{}", uuid::Uuid::new_v4()));
+        let store: Arc<dyn VectorStore> = Arc::new(
+            crate::store::ladybug::LadybugStore::for_testing(&dir, 4).expect("open temp database"),
+        );
+        store.init("probe").await.unwrap();
+        let old_text = "build every container image with podman and never call another container engine in this repository";
+        let new_text = "build and test every container image with podman and never call another container engine in this repository";
+        let old_id = seed_rule(&store, "probe", old_text, serde_json::json!({})).await;
+        // A copy of the claim being corrected, and a copy of the corrected wording.
+        let copy_of_old = seed_rule(
+            &store,
+            "probe",
+            &format!("{old_text} today"),
+            serde_json::json!({}),
+        )
+        .await;
+        let copy_of_new = seed_rule(
+            &store,
+            "probe",
+            &format!("{new_text} now"),
+            serde_json::json!({}),
+        )
+        .await;
+        let unrelated = seed_rule(
+            &store,
+            "probe",
+            "the daemon listens on loopback port 34343 for local clients only",
+            serde_json::json!({}),
+        )
+        .await;
+        let retired = seed_rule(
+            &store,
+            "probe",
+            new_text,
+            serde_json::json!({ "valid_to": 1, "superseded_by": "someone-else" }),
+        )
+        .await;
+        let archived = seed_rule(
+            &store,
+            "probe",
+            &format!("{old_text} ever"),
+            serde_json::json!({ "archived": true }),
+        )
+        .await;
+        let from_the_mesh = seed_rule(
+            &store,
+            "probe",
+            &format!("{old_text} here"),
+            serde_json::json!({ "mesh": { "lifecycle_state": "active" } }),
+        )
+        .await;
+        let failed_attempt = seed_rule(
+            &store,
+            "probe",
+            &format!("{old_text} again"),
+            serde_json::json!({ "attempt": {
+                "approach": "build with podman", "outcome": "failed",
+                "failure_mode": "timeout", "context": "under load" } }),
+        )
+        .await;
+
+        let reply = handle_supersede_memory(
+            serde_json::json!({ "id": old_id, "namespace": "probe", "content": new_text, "reason": "tests too" }),
+            Arc::new(StubEmbedder),
+            store.clone(),
+            quiet_bus(),
+        )
+        .await;
+        assert!(reply.starts_with("Superseded"), "got {}", reply);
+
+        let listed = similar_ids_from(&reply);
+        assert!(
+            listed.contains(&copy_of_old),
+            "copy of the old claim: {}",
+            reply
+        );
+        assert!(
+            listed.contains(&copy_of_new),
+            "copy of the new claim: {}",
+            reply
+        );
+        for absent in [
+            &unrelated,
+            &retired,
+            &archived,
+            &from_the_mesh,
+            &failed_attempt,
+        ] {
+            assert!(
+                !listed.contains(absent),
+                "{} must not be listed: {}",
+                absent,
+                reply
+            );
+        }
+        assert!(
+            reply.contains("supersede or archive"),
+            "the reply tells the agent what to do with them: {}",
+            reply
+        );
+        for entry in similar_entries_from(&reply) {
+            assert_eq!(entry["memory_type"], "rule");
+            let expected = if entry["id"] == copy_of_old.as_str() {
+                format!("{old_text} today")
+            } else {
+                format!("{new_text} now")
+            };
+            assert_eq!(entry["first_sentence"], expected.as_str());
+            let sim = entry["similarity"]
+                .as_f64()
+                .expect("similarity is a number");
+            assert!((0.85..=1.0).contains(&sim), "similarity {} in bound", sim);
+        }
+    }
+
+    /// The stub embedder sums bytes by position modulo 4, so shuffling the
+    /// characters within each residue class keeps the vector. Each class turns
+    /// by a different amount, so the words do not survive as a shifted whole.
+    fn same_vector_scramble(text: &str, k: usize) -> String {
+        let chars: Vec<char> = text.chars().collect();
+        let mut out = chars.clone();
+        for r in 0..4 {
+            let idx: Vec<usize> = (r..chars.len()).step_by(4).collect();
+            for (j, &i) in idx.iter().enumerate() {
+                out[i] = chars[idx[(j + k + 7 * r) % idx.len()]];
+            }
+        }
+        out.into_iter().collect()
+    }
+
+    /// A rewrite can move the new wording away from the stale copies: rows
+    /// that sit on the new text's vector fill its whole candidate pool, and
+    /// the copy of the old claim is found only through the old text's vector.
+    #[tokio::test]
+    async fn supersede_lists_copies_of_the_old_claim_after_a_rewrite() {
+        let (listed, copy, reply) = similar_after_rewrite(RewriteCopy::OfOld).await;
+        assert_eq!(listed, vec![copy], "got {}", reply);
+    }
+
+    /// The mirror case: rows on the old text's vector fill its pool, and a
+    /// copy of the new wording is found only through the new text's vector.
+    #[tokio::test]
+    async fn supersede_lists_copies_of_the_new_claim_after_a_rewrite() {
+        let (listed, copy, reply) = similar_after_rewrite(RewriteCopy::OfNew).await;
+        assert_eq!(listed, vec![copy], "got {}", reply);
+    }
+
+    enum RewriteCopy {
+        OfOld,
+        OfNew,
+    }
+
+    /// Supersedes a rule with a rewrite after seeding one copy of `which`
+    /// claim and enough fillers on the other claim's vector to fill its
+    /// candidate pool. Returns the listed ids, the copy's id and the reply.
+    async fn similar_after_rewrite(which: RewriteCopy) -> (Vec<String>, String, String) {
+        let dir = std::env::temp_dir().join(format!("ns-supersede-{}", uuid::Uuid::new_v4()));
+        let store: Arc<dyn VectorStore> = Arc::new(
+            crate::store::ladybug::LadybugStore::for_testing(&dir, 4).expect("open temp database"),
+        );
+        store.init("probe").await.unwrap();
+        let old_text = "build every container image with podman and never call another container engine in this repository";
+        let new_text = "container images in this repository are built and tested only with podman and no other container engine is ever invoked by any script";
+        let (copied, crowded) = match which {
+            RewriteCopy::OfOld => (old_text, new_text),
+            RewriteCopy::OfNew => (new_text, old_text),
+        };
+        let old_id = seed_rule(&store, "probe", old_text, serde_json::json!({})).await;
+        let copy = seed_rule(&store, "probe", copied, serde_json::json!({})).await;
+        for k in 1..=SIMILAR_MEMORIES_POOL + 1 {
+            let filler = same_vector_scramble(crowded, k);
+            assert_eq!(
+                StubEmbedder.embed(&filler).await.unwrap(),
+                StubEmbedder.embed(crowded).await.unwrap()
+            );
+            for text in [old_text, new_text] {
+                assert!(
+                    f64::from(compute_token_jaccard(text, &filler)) < DUPLICATE_TEXT_SIMILARITY,
+                    "a filler must not read like either claim: {filler}"
+                );
+            }
+            seed_rule(&store, "probe", &filler, serde_json::json!({})).await;
+        }
+
+        let reply = handle_supersede_memory(
+            serde_json::json!({ "id": old_id, "namespace": "probe", "content": new_text }),
+            Arc::new(StubEmbedder),
+            store,
+            quiet_bus(),
+        )
+        .await;
+        assert!(reply.starts_with("Superseded"), "got {}", reply);
+        (similar_ids_from(&reply), copy, reply)
+    }
+
+    #[test]
+    fn first_sentence_stops_at_the_first_sentence_end_or_line_end() {
+        assert_eq!(first_sentence("Ship it? Yes. Later"), "Ship it?");
+        assert_eq!(first_sentence("Stop now! Then rest."), "Stop now!");
+        assert_eq!(first_sentence("Use podman. Never docker."), "Use podman.");
+        assert_eq!(first_sentence("one line\nsecond. line"), "one line");
+        assert_eq!(first_sentence("v1.2 ships"), "v1.2 ships");
+        let long = "a".repeat(250);
+        assert_eq!(first_sentence(&long), format!("{}...", "a".repeat(200)));
+    }
+
+    /// Explicit zero: the field is there even when nothing matches.
+    #[tokio::test]
+    async fn supersede_with_no_similar_memories_lists_none() {
+        let (store, old_id) = store_with_one_rule("probe").await;
+        seed_rule(
+            &store,
+            "probe",
+            "the daemon listens on loopback port 34343 for local clients only",
+            serde_json::json!({}),
+        )
+        .await;
+        let reply = handle_supersede_memory(
+            serde_json::json!({ "id": old_id, "namespace": "probe", "content": "always use docker" }),
+            Arc::new(StubEmbedder),
+            store,
+            quiet_bus(),
+        )
+        .await;
+        assert!(reply.contains("\nsimilar_memories: []"), "got {}", reply);
+        assert!(similar_ids_from(&reply).is_empty());
+        assert!(!reply.contains("supersede or archive"), "got {}", reply);
+    }
+
+    /// The row being corrected and its replacement state the claim by
+    /// construction; listing them would only be noise. The retired original is
+    /// also dropped by the store's live-row filter, so the new row, live and
+    /// word for word the same, is the exclusion this pins.
+    #[tokio::test]
+    async fn supersede_never_lists_the_old_or_the_new_row() {
+        let (store, old_id) = store_with_one_rule("probe").await;
+        let reply = handle_supersede_memory(
+            serde_json::json!({ "id": old_id, "namespace": "probe", "content": "always use podman" }),
+            Arc::new(StubEmbedder),
+            store,
+            quiet_bus(),
+        )
+        .await;
+        let listed = similar_ids_from(&reply);
+        assert!(!listed.contains(&old_id), "old row listed: {}", reply);
+        assert!(
+            !listed.contains(&new_id_from(&reply)),
+            "new row listed: {}",
+            reply
+        );
+        assert!(listed.is_empty(), "got {}", reply);
+    }
+
     /// Retiring a row hides it from every project on the machine, so the global
     /// stratum takes the same guard the destructive tools carry.
     #[tokio::test]
@@ -17902,6 +23143,102 @@ mod tests {
         );
     }
 
+    /// J-6: supersede preserves exact-edge provenance only for an untouched
+    /// verified vault row; a caller retarget supersede strips it so AC4
+    /// re-validates the new targets.
+    #[tokio::test]
+    async fn supersede_preserves_vault_exact_edge_provenance_only_when_untouched() {
+        let (store, old_id) = store_with_one_rule("probe").await;
+        let emb: Arc<dyn Embedder> = Arc::new(StubEmbedder);
+
+        // Promote the seeded row to a verified vault row.
+        let (vector, mut seeded) = store.get("probe", &old_id).await.unwrap().unwrap();
+        seeded.metadata["vault_source"] = serde_json::json!(true);
+        seeded.metadata["exact_edge_targets"] = serde_json::json!(true);
+        // Promotion is a vault write: only the trusted importer keeps its
+        // stamps past the store boundary.
+        seeded.agent_name = Some(crate::store::ladybug::VAULT_IMPORTER_AGENT.to_string());
+        store
+            .upsert("probe", &old_id, vector, seeded)
+            .await
+            .unwrap();
+
+        // Preserve branch: no caller-supplied targets.
+        let reply = handle_supersede_memory(
+            serde_json::json!({ "id": old_id, "namespace": "probe", "content": "always use podman, clarified" }),
+            emb.clone(),
+            store.clone(),
+            quiet_bus(),
+        )
+        .await;
+        assert!(reply.starts_with("Superseded"), "{}", reply);
+        let rows = store.list("probe", None, None).await.unwrap();
+        let kept = rows
+            .iter()
+            .find(|m| {
+                m.payload
+                    .metadata
+                    .get("supersedes")
+                    .and_then(|v| v.as_str())
+                    == Some(old_id.as_str())
+            })
+            .expect("successor row");
+        assert_eq!(
+            kept.payload.metadata.get("vault_source"),
+            Some(&serde_json::json!(true)),
+            "an untouched vault row keeps its provenance: {:?}",
+            kept.payload.metadata
+        );
+        assert_eq!(
+            kept.payload.metadata.get("exact_edge_targets"),
+            Some(&serde_json::json!(true)),
+            "an untouched vault row keeps exact-edge semantics: {:?}",
+            kept.payload.metadata
+        );
+        let kept_id = kept.id.clone();
+
+        // Strip branch: the caller supplies new edge targets, so the successor
+        // must be re-validated and cannot inherit exact-edge provenance.
+        let reply = handle_supersede_memory(
+            serde_json::json!({
+                "id": kept_id,
+                "namespace": "probe",
+                "content": "always use podman, retargeted",
+                "governs": ["probe::src/elsewhere.rs"]
+            }),
+            emb,
+            store.clone(),
+            quiet_bus(),
+        )
+        .await;
+        assert!(reply.starts_with("Superseded"), "{}", reply);
+        let rows = store.list("probe", None, None).await.unwrap();
+        let retargeted = rows
+            .iter()
+            .find(|m| {
+                m.payload
+                    .metadata
+                    .get("supersedes")
+                    .and_then(|v| v.as_str())
+                    == Some(kept_id.as_str())
+            })
+            .expect("retargeted successor");
+        assert!(
+            retargeted.payload.metadata.get("vault_source").is_none(),
+            "a caller retarget must not keep vault provenance: {:?}",
+            retargeted.payload.metadata
+        );
+        assert!(
+            retargeted
+                .payload
+                .metadata
+                .get("exact_edge_targets")
+                .is_none(),
+            "a caller retarget must not keep exact-edge semantics: {:?}",
+            retargeted.payload.metadata
+        );
+    }
+
     // ── Task 3a: non-object metadata rejection ─────────────────────────
 
     #[tokio::test]
@@ -17926,6 +23263,170 @@ mod tests {
         assert!(reply.contains("Deferred GOVERNS edge[0]"), "{}", reply);
         assert!(reply.contains("src/not-ingested.rs"), "{}", reply);
         assert!(reply.contains("missing"), "{}", reply);
+    }
+
+    /// Regression (Sourcery PRRT_kwDOSGVZFM7BeGng): caller-supplied
+    /// `exact_edge_targets` must be stripped so AC4 still classifies a fixable
+    /// declared target as declared (blocking), not orphaned.
+    #[tokio::test]
+    async fn add_memory_strips_caller_exact_edge_targets_so_ac4_catches_declared_target() {
+        let dir = std::env::temp_dir().join(format!("ns-add-exact-{}", uuid::Uuid::new_v4()));
+        let store: Arc<dyn VectorStore> = Arc::new(
+            crate::store::ladybug::LadybugStore::for_testing(&dir, 4).expect("open temp database"),
+        );
+        store.init("probe").await.expect("create the schema");
+
+        // Seed a generation-qualified ingested node so the unqualified target is
+        // resolvable but not a stored plain/exact-edge materialized row.
+        let node_id = "probe::7::src/lib.rs";
+        let node_payload = MemoryPayload {
+            content: "fn lib()".to_string(),
+            user_id: "auto-ingestor".to_string(),
+            memory_type: "file".to_string(),
+            agent_name: None,
+            location: String::new(),
+            location_lines: String::new(),
+            metadata: serde_json::json!({}),
+        };
+        let vector = Arc::new(StubEmbedder).embed("fn lib()").await.unwrap();
+        store
+            .upsert("probe", node_id, vector, node_payload)
+            .await
+            .expect("seed node");
+        // The seeded row is a live target only when its generation is
+        // published; classify pins declarations to the active set (#632).
+        store
+            .publish_generation("probe", "src", 7)
+            .await
+            .expect("publish the seeded generation");
+
+        let reply = handle_add_memory(
+            serde_json::json!({
+                "content": "rule governing lib",
+                "namespace": "probe",
+                "metadata": {
+                    "governs": ["probe::src/lib.rs"],
+                    "exact_edge_targets": true,
+                    "vault_source": true
+                }
+            }),
+            Arc::new(StubEmbedder),
+            store.clone(),
+            None,
+            quiet_bus(),
+        )
+        .await;
+        assert!(reply.contains("Memory ID:"), "{}", reply);
+        let mem_id = reply
+            .lines()
+            .find_map(|l| l.strip_prefix("Memory ID: "))
+            .expect("memory id in reply")
+            .trim()
+            .to_string();
+
+        let (_, saved) = store.get("probe", &mem_id).await.unwrap().unwrap();
+        assert!(
+            saved.metadata.get("exact_edge_targets").is_none(),
+            "caller-supplied exact_edge_targets must be stripped: {:?}",
+            saved.metadata
+        );
+        assert!(
+            saved.metadata.get("vault_source").is_none(),
+            "caller-supplied vault_source must be stripped: {:?}",
+            saved.metadata
+        );
+
+        let all = store.list("probe", None, None).await.unwrap();
+        let active_generations = store.active_generations("probe").await.unwrap();
+        let targets = crate::diagnostic::classify::classify_namespace_targets(
+            "probe",
+            &all,
+            &active_generations,
+        );
+        // Caller flags stripped, so the plain target resolves to the ingested
+        // generation node: materialized, never declared (fixable) or orphaned.
+        assert_eq!(
+            (targets.materialized, targets.declared, targets.orphaned),
+            (1, 0, 0),
+            "AC4 must classify the resolvable plain target as materialized, not lose it: {:?}",
+            targets
+        );
+    }
+
+    /// End to end through the handlers an agent calls: a ruling note gets the
+    /// nudge, the memory the nudge asks for is saved with add_memory, and
+    /// completing the task it waits on lists that memory.
+    #[tokio::test]
+    async fn a_ruling_saved_as_the_nudge_asks_is_listed_when_its_task_completes() {
+        let (store, _) = store_with_one_rule("probe").await;
+        let created = crate::task::handle_task_create(
+            serde_json::json!({ "namespace": "probe", "title": "the work" }),
+            Arc::new(StubEmbedder),
+            store.clone(),
+        )
+        .await;
+        let created: Value = serde_json::from_str(&created).expect("create replies with json");
+        let id = created["id"].as_str().expect("id").to_string();
+        crate::task::handle_task_claim(
+            serde_json::json!({ "namespace": "probe", "id": id, "assignee": "agent-a" }),
+            store.clone(),
+        )
+        .await;
+
+        let updated = crate::task::handle_task_update(
+            serde_json::json!({ "namespace": "probe", "id": id, "note": "Owner: reply only, filed #465" }),
+            Arc::new(StubEmbedder),
+            store.clone(),
+        )
+        .await;
+        let updated: Value = serde_json::from_str(&updated).expect("update replies with json");
+        let nudge = updated["ruling_nudge"]
+            .as_str()
+            .expect("a ruling note gets the nudge");
+        assert!(nudge.contains("memory_type rule or fact"), "{nudge}");
+
+        let added = handle_add_memory(
+            serde_json::json!({
+                "content": "Reply only on #465; the split is filed upstream.",
+                "namespace": "probe",
+                "memory_type": "rule",
+                "metadata": { "waits_on": id }
+            }),
+            Arc::new(StubEmbedder),
+            store.clone(),
+            None,
+            quiet_bus(),
+        )
+        .await;
+        let ruling_id = added
+            .lines()
+            .find_map(|l| l.strip_prefix("Memory ID: "))
+            .unwrap_or_else(|| panic!("add_memory saved the ruling: {added}"))
+            .trim()
+            .to_string();
+
+        let completed = crate::task::handle_task_complete(
+            serde_json::json!({
+                "namespace": "probe",
+                "id": id,
+                "memory": { "content": "the lesson of this work" }
+            }),
+            Arc::new(StubEmbedder),
+            store.clone(),
+            None,
+            quiet_bus(),
+        )
+        .await
+        .expect("the task completes");
+        let completed: Value =
+            serde_json::from_str(&completed).expect("complete replies with json");
+        let listed: Vec<&str> = completed["waiting_memories"]
+            .as_array()
+            .expect("waiting_memories is a list")
+            .iter()
+            .filter_map(|m| m["id"].as_str())
+            .collect();
+        assert_eq!(listed, vec![ruling_id.as_str()], "{completed}");
     }
 
     #[tokio::test]
@@ -18468,6 +23969,8 @@ mod tests {
                 superseded_by: None,
                 ts: 1_700_000_000,
                 epoch: 1,
+                bus_seq: None,
+                bus_key: None,
             })
             .unwrap();
         let report =
@@ -19759,6 +25262,430 @@ mod tests {
         assert!(result.is_err(), "missing namespace should be err");
     }
 
+    async fn store_with_six_ranked_rows(
+        namespace: &str,
+        pinned_first: bool,
+    ) -> (Arc<dyn VectorStore>, [String; 6]) {
+        let dir = std::env::temp_dir().join(format!("ns-snap-once-{}", uuid::Uuid::new_v4()));
+        let store: Arc<dyn VectorStore> = Arc::new(
+            crate::store::ladybug::LadybugStore::for_testing(&dir, 4).expect("open temp database"),
+        );
+        store.init(namespace).await.expect("create schema");
+        let ids = ["1", "2", "3", "4", "5", "6"].map(|s| s.to_string());
+        let counts = [10_i64, 9, 8, 7, 6, 5];
+        for (i, id) in ids.iter().enumerate() {
+            let mut p = payload(&format!("row-{}", id));
+            p.memory_type = "rule".to_string();
+            let mut meta = serde_json::json!({ "access_count": counts[i] });
+            if id == "6" {
+                meta["domain"] = serde_json::json!("demo");
+            }
+            if pinned_first && id == "1" {
+                meta["pinned"] = serde_json::json!(true);
+            }
+            p.metadata = meta;
+            let vector = StubEmbedder.embed(&p.content).await.unwrap();
+            store
+                .upsert(namespace, id, vector, p)
+                .await
+                .expect("seed row");
+        }
+        (store, ids)
+    }
+
+    fn body_after_already_delivered(text: &str) -> &str {
+        let marker = "### Already delivered";
+        match text.find(marker) {
+            Some(pos) => {
+                let rest = &text[pos..];
+                rest.split_once('\n').map(|(_, after)| after).unwrap_or("")
+            }
+            None => text,
+        }
+    }
+
+    #[tokio::test]
+    async fn snapshot_once_omits_delivered_rows_and_backfills() {
+        let (store, ids) = store_with_six_ranked_rows("probe", false).await;
+        let delivered = crate::context::delivered::DeliveredLedger::default();
+        let args = serde_json::json!({ "namespace": "probe", "session_id": "sess-a" });
+        let first = get_snapshot_with_delivery(args.clone(), store.clone(), delivered.clone())
+            .await
+            .expect("first snapshot");
+        for id in &ids[..5] {
+            assert!(
+                first.contains(&format!("\"id\": \"{}\"", id)),
+                "first should show {id}: {first}"
+            );
+        }
+        assert!(
+            !first.contains("Already delivered"),
+            "first has no already delivered: {first}"
+        );
+
+        let second = get_snapshot_with_delivery(args, store, delivered)
+            .await
+            .expect("second snapshot");
+        assert!(
+            second.contains("\"id\": \"6\""),
+            "second should backfill id 6: {second}"
+        );
+        let line = second
+            .lines()
+            .find(|l| l.starts_with("### Already delivered (5):"))
+            .expect("already delivered line");
+        for id in &ids[..5] {
+            assert!(line.contains(id.as_str()), "line should name {id}: {line}");
+        }
+        let body = body_after_already_delivered(&second);
+        for id in &ids[..5] {
+            assert!(
+                !body.contains(&format!("\"id\": \"{}\"", id)),
+                "body must not contain delivered {id}: {second}"
+            );
+        }
+        assert!(!line.contains("\"id\": \"6\""), "id 6 not omitted: {line}");
+    }
+
+    #[tokio::test]
+    async fn snapshot_once_is_independent_per_session_agent_and_epoch() {
+        let (store, ids) = store_with_six_ranked_rows("probe", false).await;
+        let delivered = crate::context::delivered::DeliveredLedger::default();
+        let base = serde_json::json!({ "namespace": "probe", "session_id": "sess-a" });
+        let _first = get_snapshot_with_delivery(base.clone(), store.clone(), delivered.clone())
+            .await
+            .expect("first");
+
+        let other_session = get_snapshot_with_delivery(
+            serde_json::json!({ "namespace": "probe", "session_id": "sess-b" }),
+            store.clone(),
+            delivered.clone(),
+        )
+        .await
+        .expect("other session");
+        for id in &ids[..5] {
+            assert!(
+                other_session.contains(&format!("\"id\": \"{}\"", id)),
+                "sess-b should see {id}: {other_session}"
+            );
+        }
+
+        let subagent = get_snapshot_with_delivery(
+            serde_json::json!({ "namespace": "probe", "session_id": "sess-a", "agent_id": "sub-1" }),
+            store.clone(),
+            delivered.clone(),
+        )
+        .await
+        .expect("subagent");
+        for id in &ids[..5] {
+            assert!(
+                subagent.contains(&format!("\"id\": \"{}\"", id)),
+                "subagent should see {id}: {subagent}"
+            );
+        }
+
+        let scope = crate::context::delivered::SessionScope::new("probe", "sess-a", None);
+        delivered.begin_epoch(&scope, crate::context::delivered::EpochStart::Clear);
+        let after_clear = get_snapshot_with_delivery(base, store, delivered)
+            .await
+            .expect("after clear");
+        for id in &ids[..5] {
+            assert!(
+                after_clear.contains(&format!("\"id\": \"{}\"", id)),
+                "cleared scope should see {id}: {after_clear}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn snapshot_once_keeps_golden_rules_when_their_row_is_omitted() {
+        let (store, _ids) = store_with_six_ranked_rows("probe", true).await;
+        let delivered = crate::context::delivered::DeliveredLedger::default();
+        let args = serde_json::json!({ "namespace": "probe", "session_id": "sess-a" });
+        let first = get_snapshot_with_delivery(args.clone(), store.clone(), delivered.clone())
+            .await
+            .expect("first");
+        assert!(
+            first.contains("\"id\": \"1\""),
+            "first shows golden row: {first}"
+        );
+
+        let second = get_snapshot_with_delivery(args, store, delivered)
+            .await
+            .expect("second");
+        let line = second
+            .lines()
+            .find(|l| l.starts_with("### Already delivered ("))
+            .expect("already delivered line");
+        assert!(line.contains("1"), "golden row omitted from body: {line}");
+        let body = body_after_already_delivered(&second);
+        assert!(
+            !body.contains(&format!("\"id\": \"1\"")),
+            "golden row not in top body: {second}"
+        );
+        assert!(
+            second.contains("### Golden Rules"),
+            "golden rules section present: {second}"
+        );
+        assert!(
+            second.contains("row-1"),
+            "golden rule content still present: {second}"
+        );
+    }
+
+    #[tokio::test]
+    async fn snapshot_once_never_duplicates_a_backfilled_domain_row() {
+        let (store, _ids) = store_with_six_ranked_rows("probe", false).await;
+        let delivered = crate::context::delivered::DeliveredLedger::default();
+        let args = serde_json::json!({ "namespace": "probe", "session_id": "sess-a" });
+        let _first = get_snapshot_with_delivery(args.clone(), store.clone(), delivered.clone())
+            .await
+            .expect("first");
+        let second = get_snapshot_with_delivery(args, store, delivered)
+            .await
+            .expect("second");
+        let count = second.matches("\"id\": \"6\"").count();
+        assert_eq!(count, 1, "id 6 should appear exactly once: {second}");
+    }
+
+    #[tokio::test]
+    async fn snapshot_once_omits_delivered_domain_rows_from_strap() {
+        let (store, _ids) = store_with_six_ranked_rows("probe", false).await;
+        let mut p = payload("row-1");
+        p.memory_type = "rule".to_string();
+        p.metadata = serde_json::json!({ "access_count": 10, "domain": "demo" });
+        let vector = StubEmbedder.embed(&p.content).await.unwrap();
+        store
+            .upsert("probe", "1", vector, p)
+            .await
+            .expect("re-upsert row 1");
+
+        let delivered = crate::context::delivered::DeliveredLedger::default();
+        let args = serde_json::json!({ "namespace": "probe", "session_id": "sess-a" });
+        let _first = get_snapshot_with_delivery(args.clone(), store.clone(), delivered.clone())
+            .await
+            .expect("first snapshot");
+        let second = get_snapshot_with_delivery(args, store, delivered)
+            .await
+            .expect("second snapshot");
+        assert_eq!(
+            second.matches("\"id\": \"1\"").count(),
+            0,
+            "delivered row 1 must be absent from body and strap: {second}"
+        );
+    }
+
+    #[tokio::test]
+    async fn snapshot_without_a_session_stays_stateless() {
+        let (store, ids) = store_with_six_ranked_rows("probe", false).await;
+        let args = serde_json::json!({ "namespace": "probe" });
+        let first = handle_get_snapshot(args.clone(), store.clone())
+            .await
+            .expect("first");
+        let second = handle_get_snapshot(args, store).await.expect("second");
+        assert_eq!(first, second, "stateless wrapper should be identical");
+        assert!(
+            !first.contains("Already delivered"),
+            "no already delivered: {first}"
+        );
+        for id in &ids[..5] {
+            assert!(
+                first.contains(&format!("\"id\": \"{}\"", id)),
+                "shows top5 {id}: {first}"
+            );
+        }
+    }
+
+    /// The same rows read back in a different order give the same snapshot:
+    /// tied access counts in the top five, two claimed tasks of one priority,
+    /// two stale rows, a community whose member domains tie, and two
+    /// communities tied on size and community_id.
+    #[tokio::test]
+    async fn snapshot_is_the_same_whatever_order_the_store_reads_rows() {
+        fn row(id: &str, memory_type: &str, metadata: Value) -> (String, MemoryPayload) {
+            let mut p = payload(&format!("row {id}"));
+            p.memory_type = memory_type.to_string();
+            p.metadata = metadata;
+            (id.to_string(), p)
+        }
+        let mut rows = vec![
+            row(
+                "r-alpha",
+                "rule",
+                serde_json::json!({ "access_count": 10, "domain": "alpha" }),
+            ),
+            row(
+                "r-beta",
+                "rule",
+                serde_json::json!({ "access_count": 10, "domain": "beta" }),
+            ),
+            row(
+                "community-1",
+                "community_summary",
+                serde_json::json!({
+                    "community_id": 1,
+                    "member_count": 2,
+                    "members": ["r-alpha", "r-beta"],
+                    "hub_id": "r-alpha"
+                }),
+            ),
+        ];
+        // No community_id: both read as 0 and tie on size too.
+        for (id, hub) in [("community-tie-a", "r-t1"), ("community-tie-b", "r-t2")] {
+            rows.push(row(
+                id,
+                "community_summary",
+                serde_json::json!({ "member_count": 1, "members": [], "hub_id": hub }),
+            ));
+        }
+        for id in ["r-t1", "r-t2", "r-t3", "r-t4", "r-t5", "r-t6"] {
+            rows.push(row(id, "rule", serde_json::json!({ "access_count": 3 })));
+        }
+        for id in ["r-stale-1", "r-stale-2"] {
+            rows.push(row(id, "fact", serde_json::json!({ "stale_after": 1 })));
+        }
+        for id in ["task-1", "task-2"] {
+            rows.push(row(
+                id,
+                "task",
+                serde_json::json!({
+                    "task": { "status": "in_progress", "priority": 1, "assignee": "a" }
+                }),
+            ));
+        }
+
+        let mut texts = Vec::new();
+        for reversed in [false, true] {
+            let store: Arc<dyn VectorStore> = Arc::new(MockStore::new());
+            let ordered: Vec<&(String, MemoryPayload)> = if reversed {
+                rows.iter().rev().collect()
+            } else {
+                rows.iter().collect()
+            };
+            for (id, p) in ordered {
+                store
+                    .upsert("probe", id, vec![0.1, 0.2, 0.3, 0.4], p.clone())
+                    .await
+                    .expect("seed a row");
+            }
+            texts.push(
+                handle_get_snapshot(serde_json::json!({ "namespace": "probe" }), store)
+                    .await
+                    .expect("snapshot"),
+            );
+        }
+        assert!(texts[0].contains("task-1"), "{}", texts[0]);
+        assert!(texts[0].contains("r-stale-2"), "{}", texts[0]);
+        assert!(
+            texts[0].contains("domains: alphax1, betax1"),
+            "{}",
+            texts[0]
+        );
+        // The top five: the two rows read 10 times, then the first three of
+        // the six tied at 3 by id. r-t4..r-t6 tie with them and stay out.
+        // Checked in both read orders, before comparing the two texts.
+        let top_five = ["r-alpha", "r-beta", "r-t1", "r-t2", "r-t3"];
+        for text in &texts {
+            let positions: Vec<usize> = top_five
+                .iter()
+                .map(|id| {
+                    text.find(&format!("\"id\": \"{id}\""))
+                        .unwrap_or_else(|| panic!("{id} in the top five: {text}"))
+                })
+                .collect();
+            assert!(
+                positions.windows(2).all(|w| w[0] < w[1]),
+                "top five out of order: {text}"
+            );
+            let tie_a = text.find("hubs: r-t1").expect("community-tie-a listed");
+            let tie_b = text.find("hubs: r-t2").expect("community-tie-b listed");
+            assert!(tie_a < tie_b, "tied communities out of id order: {text}");
+            for left_out in ["r-t4", "r-t5", "r-t6"] {
+                assert!(
+                    !text.contains(&format!("\"id\": \"{left_out}\"")),
+                    "{left_out} is not in the top five: {text}"
+                );
+            }
+        }
+        assert_eq!(texts[0], texts[1]);
+    }
+
+    /// The doctor names the same three missing targets whichever read it used
+    /// and whatever order the store returned the rows in.
+    #[tokio::test]
+    async fn doctor_counts_are_the_same_whatever_read_or_order() {
+        fn row(id: &str, memory_type: &str, metadata: Value) -> (String, MemoryPayload) {
+            let mut p = payload(&format!("row {id}"));
+            p.memory_type = memory_type.to_string();
+            p.metadata = metadata;
+            (id.to_string(), p)
+        }
+        // Enough counted and dated rows for the narrow read to settle the
+        // top five and the strap, so the doctor reads the namespace itself.
+        let mut rows: Vec<(String, MemoryPayload)> = (0..5)
+            .map(|i| {
+                row(
+                    &format!("k{i}"),
+                    "rule",
+                    serde_json::json!({ "access_count": 50 + i }),
+                )
+            })
+            .collect();
+        for (i, domain) in ["da", "db", "dc"].iter().enumerate() {
+            rows.push(row(
+                &format!("s{i}"),
+                "fact",
+                serde_json::json!({ "domain": domain, "valid_from": 1_000 + i }),
+            ));
+        }
+        // Read order and access order both put miss-d first.
+        for (id, count, target) in [
+            ("g1", 4, "miss-d"),
+            ("g2", 3, "miss-c"),
+            ("g3", 2, "miss-a"),
+            ("g4", 1, "miss-b"),
+        ] {
+            rows.push(row(
+                id,
+                "fact",
+                serde_json::json!({ "access_count": count, "governs": [target] }),
+            ));
+        }
+        for read in [SnapshotRead::Narrow, SnapshotRead::Full] {
+            for reversed in [false, true] {
+                let store: Arc<dyn VectorStore> = Arc::new(MockStore::new());
+                let ordered: Vec<&(String, MemoryPayload)> = if reversed {
+                    rows.iter().rev().collect()
+                } else {
+                    rows.iter().collect()
+                };
+                for (id, p) in ordered {
+                    store
+                        .upsert("probe", id, vec![0.1, 0.2, 0.3, 0.4], p.clone())
+                        .await
+                        .expect("seed a row");
+                }
+                let text =
+                    get_snapshot_reading(serde_json::json!({ "namespace": "probe" }), store, read)
+                        .await
+                        .expect("snapshot");
+                // P3-12: the caller-facing snapshot reports counts only;
+                // raw target names stay in the local doctor CLI.
+                assert!(
+                    text.contains("declared targets matching nothing: 4"),
+                    "{read:?} reversed={reversed}: {text}"
+                );
+                assert!(
+                    !text.contains("miss-a")
+                        && !text.contains("miss-b")
+                        && !text.contains("miss-c")
+                        && !text.contains("miss-d"),
+                    "{read:?} reversed={reversed}: snapshot must not leak raw targets: {text}"
+                );
+            }
+        }
+    }
+
     // ── Search evidence rendering tests ───────────────────────────────
 
     use crate::traits::{EvidenceEdge, EvidenceKind, SearchEvidence};
@@ -20067,6 +25994,53 @@ mod tests {
         assert_eq!(response["result"], serde_json::json!({}), "{response}");
     }
 
+    /// A malformed or non-string namespace on a GRAPH_TOOLS call is refused by
+    /// the handler before any store access; the post-dispatch receipt layer
+    /// must not resolve the caller's argument afterwards either. It used to
+    /// coerce every non-string to "global" and resolve it, turning a refused
+    /// call into a catalog read the handler never made.
+    #[tokio::test]
+    async fn graph_tool_receipt_skips_resolution_for_a_non_string_namespace() {
+        for namespace in [serde_json::json!(123), serde_json::Value::Null] {
+            let mock = Arc::new(MockStore::new());
+            let store: Arc<dyn VectorStore> = mock.clone();
+            let ingests = Arc::new(crate::ingest_jobs::IngestJobs::new());
+            let request = JsonRpcRequest {
+                jsonrpc: "2.0".to_string(),
+                id: Some(serde_json::json!(1)),
+                method: "tools/call".to_string(),
+                params: Some(serde_json::json!({
+                    "name": "neurostrata_sparql_query",
+                    "arguments": {
+                        "namespace": namespace,
+                        "query": "SELECT ?s WHERE { ?s ?p ?o }"
+                    }
+                })),
+            };
+            let (bus, _seen) = recording_bus();
+            let response =
+                process_mcp_request(request, Arc::new(StubEmbedder), store, ingests, None, bus)
+                    .await;
+            let text = response["result"]["content"][0]["text"]
+                .as_str()
+                .expect("content text");
+            assert!(
+                text.contains("namespace") && text.contains("string"),
+                "the handler must refuse the shape first: {text}"
+            );
+            assert_eq!(
+                mock.list_namespaces_calls(),
+                0,
+                "{namespace}: the receipt layer resolved a refused namespace"
+            );
+            assert_eq!(
+                mock.get_calls(),
+                0,
+                "{namespace}: a refused call must not read a row"
+            );
+        }
+    }
+
     /// An explicit `id: null` is a request id, not the notification marker
     /// (which is an *omitted* `id`): dispatch answers it with an error that
     /// echoes `"id": null` instead of suppressing the reply.
@@ -20252,6 +26226,401 @@ mod tests {
         assert!(reason.contains("diff_text"), "reason was {reason:?}");
     }
 
+    /// The two places an agent writes a memory say what to keep and what to
+    /// leave out. The pointer for status is tool-neutral: a project that tracks
+    /// work outside NeuroStrata tasks must not be sent to create tasks.
+    #[tokio::test]
+    async fn memory_writing_tools_ask_for_one_topic_without_status() {
+        let (store, _) = store_with_one_rule("probe").await;
+        let ingests = Arc::new(crate::ingest_jobs::IngestJobs::new());
+        let request = JsonRpcRequest {
+            jsonrpc: "2.0".to_string(),
+            id: Some(serde_json::json!(1)),
+            method: "tools/list".to_string(),
+            params: Some(serde_json::json!({})),
+        };
+        let (bus, _seen) = recording_bus();
+        let response =
+            process_mcp_request(request, Arc::new(StubEmbedder), store, ingests, None, bus).await;
+        let tools = response["result"]["tools"].as_array().expect("tools array");
+        let tool = |name: &str| {
+            tools
+                .iter()
+                .find(|t| t["name"] == name)
+                .expect("tool listed")
+        };
+        let add = tool("neurostrata_add_memory")["description"]
+            .as_str()
+            .unwrap();
+        assert!(
+            add.contains(
+                "Keep one topic per memory, with its conditions, exceptions and reason; leave out status, \
+                 next steps, ids, dates and history, unless they are part of the fact; those belong in your task \
+                 or progress tracking, not in memories."
+            ),
+            "{add}"
+        );
+        assert!(
+            add.starts_with("Store a domain fact, knowledge-base entry"),
+            "scope unchanged: {add}"
+        );
+        assert!(
+            add.contains("Task recognition:"),
+            "task recognition kept: {add}"
+        );
+        let complete = tool("neurostrata_task_complete")["inputSchema"]["properties"]["memory"]
+            ["properties"]["content"]["description"]
+            .as_str()
+            .unwrap();
+        assert_eq!(
+            complete,
+            "What did you learn? What rule does this task prove? One topic, with its conditions and reason; \
+             leave out what was done, status, dates and ids, unless they are part of the fact (those go in the \
+             task notes)."
+        );
+        let supersede = tool("neurostrata_supersede_memory")["inputSchema"]["properties"]
+            ["content"]["description"]
+            .as_str()
+            .unwrap();
+        assert!(
+            supersede.ends_with(
+                "As in neurostrata_add_memory: one topic, with its conditions, exceptions and reason; leave out \
+                 status, next steps, ids, dates and history, unless they are part of the fact."
+            ),
+            "{supersede}"
+        );
+        assert!(
+            supersede.starts_with("The corrected text, written in full."),
+            "{supersede}"
+        );
+    }
+
+    #[tokio::test]
+    async fn search_memory_schema_declares_lexical_continuation() {
+        let (store, _) = store_with_one_rule("probe").await;
+        let ingests = Arc::new(crate::ingest_jobs::IngestJobs::new());
+        let request = JsonRpcRequest {
+            jsonrpc: "2.0".to_string(),
+            id: Some(serde_json::json!(1)),
+            method: "tools/list".to_string(),
+            params: Some(serde_json::json!({})),
+        };
+        let (bus, _seen) = recording_bus();
+        let response =
+            process_mcp_request(request, Arc::new(StubEmbedder), store, ingests, None, bus).await;
+        let tools = response["result"]["tools"]
+            .as_array()
+            .expect("tools/list returns an array");
+        let properties = tools
+            .iter()
+            .find(|t| t["name"] == "neurostrata_search_memory")
+            .expect("search_memory tool is listed")["inputSchema"]["properties"]
+            .clone();
+        assert!(
+            properties.get("offset").is_some() && properties.get("snapshot").is_some(),
+            "schema-driven clients need both continuation controls: {properties}"
+        );
+        let snapshot_desc = properties
+            .get("snapshot")
+            .and_then(|v| v["description"].as_str())
+            .unwrap_or("");
+        assert!(
+            snapshot_desc.contains("120")
+                && snapshot_desc.contains("8")
+                && snapshot_desc.contains("process-local"),
+            "snapshot description must explicitly contain 120, 8, and process-local semantics"
+        );
+    }
+
+    /// A subagent identifies itself with `agent_id` beside its session on
+    /// every task mutation. Completion's holder check is session-only, so the
+    /// field is accepted and secret-scanned there for symmetry, not for
+    /// attribution.
+    #[tokio::test]
+    async fn task_mutation_schemas_declare_agent_id() {
+        let (store, _) = store_with_one_rule("probe").await;
+        let ingests = Arc::new(crate::ingest_jobs::IngestJobs::new());
+        let request = JsonRpcRequest {
+            jsonrpc: "2.0".to_string(),
+            id: Some(serde_json::json!(1)),
+            method: "tools/list".to_string(),
+            params: Some(serde_json::json!({})),
+        };
+        let (bus, _seen) = recording_bus();
+        let response =
+            process_mcp_request(request, Arc::new(StubEmbedder), store, ingests, None, bus).await;
+        let tools = response["result"]["tools"]
+            .as_array()
+            .expect("tools/list returns an array");
+        for name in [
+            "neurostrata_task_claim",
+            "neurostrata_task_update",
+            "neurostrata_task_complete",
+        ] {
+            let tool = tools
+                .iter()
+                .find(|t| t["name"] == name)
+                .unwrap_or_else(|| panic!("{name} is listed"));
+            assert!(
+                tool["inputSchema"]["properties"].get("agent_id").is_some(),
+                "{name} must declare agent_id beside session_id: {}",
+                tool["inputSchema"]["properties"]
+            );
+        }
+    }
+
+    /// The update reply leaves out the description, so the tool description
+    /// says so and names where to read it.
+    #[tokio::test]
+    async fn task_update_description_names_task_get_for_the_description() {
+        let (store, _) = store_with_one_rule("probe").await;
+        let ingests = Arc::new(crate::ingest_jobs::IngestJobs::new());
+        let request = JsonRpcRequest {
+            jsonrpc: "2.0".to_string(),
+            id: Some(serde_json::json!(1)),
+            method: "tools/list".to_string(),
+            params: Some(serde_json::json!({})),
+        };
+        let (bus, _seen) = recording_bus();
+        let response =
+            process_mcp_request(request, Arc::new(StubEmbedder), store, ingests, None, bus).await;
+        let tools = response["result"]["tools"]
+            .as_array()
+            .expect("tools/list returns an array");
+        let description = tools
+            .iter()
+            .find(|t| t["name"] == "neurostrata_task_update")
+            .expect("task_update is listed")["description"]
+            .as_str()
+            .unwrap_or("");
+        assert!(
+            description.contains(
+                "The reply's task leaves out the description; neurostrata_task_get returns it."
+            ),
+            "{description}"
+        );
+    }
+
+    #[tokio::test]
+    async fn search_memory_schema_does_not_claim_hnsw() {
+        let (store, _) = store_with_one_rule("probe").await;
+        let ingests = Arc::new(crate::ingest_jobs::IngestJobs::new());
+        let request = JsonRpcRequest {
+            jsonrpc: "2.0".to_string(),
+            id: Some(serde_json::json!(1)),
+            method: "tools/list".to_string(),
+            params: Some(serde_json::json!({})),
+        };
+        let (bus, _seen) = recording_bus();
+        let response =
+            process_mcp_request(request, Arc::new(StubEmbedder), store, ingests, None, bus).await;
+        let tools = response["result"]["tools"]
+            .as_array()
+            .expect("tools/list returns an array");
+        let tool = tools
+            .iter()
+            .find(|t| t["name"] == "neurostrata_search_memory")
+            .expect("search_memory tool is listed");
+        let description = tool["description"].as_str().unwrap_or("");
+        assert!(
+            description.contains("array_distance"),
+            "description must name the exact vector distance scan: {description}"
+        );
+        assert!(
+            description.contains("exact LadybugDB vector distance scan"),
+            "{description}"
+        );
+        assert!(
+            !description.contains("HNSW"),
+            "top-level description must not claim HNSW: {description}"
+        );
+        let mode_desc = tool["inputSchema"]["properties"]["mode"]["description"]
+            .as_str()
+            .unwrap_or("");
+        assert!(mode_desc.contains("array_distance"), "{mode_desc}");
+        assert!(
+            mode_desc.contains("no ANN/HNSW index"),
+            "mode description must state there is no ANN/HNSW index: {mode_desc}"
+        );
+        assert!(
+            !mode_desc.contains("fuses HNSW"),
+            "HNSW must not be an active claim: {mode_desc}"
+        );
+    }
+
+    /// Discriminating regression: terminal consumed snapshot with
+    /// `index_exhausted=false` must emit bounded-scan exhaustion and NO usable
+    /// snapshot token; the following terminal offset cannot re-emit the same
+    /// cursor. This exercises the pure helper `lexical_has_unread_rows` and
+    /// the page-line form via `append_lexical_page_line`.
+    #[test]
+    fn lexical_unread_rows_terminal_boundary_returns_none() {
+        // Terminal consumed: next_offset == ranked_len → no unread rows.
+        assert!(
+            !crate::server::lexical_has_unread_rows(3, 3),
+            "terminal consumed snapshot must yield no unread rows"
+        );
+        // Emitted page line with token=None must contain the exhaustion verdict
+        // and NOT carry a snapshot token.
+        let report = "body".to_string();
+        let page_line = crate::server::append_lexical_page_line(report, true, 3, None);
+        assert!(
+            page_line.contains("bounded scan exhausted"),
+            "exhaustion line must be emitted: {page_line}"
+        );
+        assert!(
+            !page_line.contains("snapshot="),
+            "exhaustion line must not carry a snapshot token: {page_line}"
+        );
+    }
+
+    /// Control case: unread frozen rows still emit a continuation token.
+    #[test]
+    fn lexical_unread_rows_control_unread_returns_some() {
+        // Unread frozen rows remain: next_offset < ranked_len → unread rows.
+        assert!(
+            crate::server::lexical_has_unread_rows(5, 2),
+            "unread frozen rows must report unread"
+        );
+        // Emitted page line with token=Some must carry the snapshot and the
+        // "more matches remain" verdict.
+        let report = "body".to_string();
+        let page_line = crate::server::append_lexical_page_line(report, true, 2, Some("lx-xxx"));
+        assert!(
+            page_line.contains("more matches remain"),
+            "progress line must be emitted: {page_line}"
+        );
+        assert!(
+            page_line.contains("snapshot=lx-xxx"),
+            "snapshot token must appear in progress line: {page_line}"
+        );
+    }
+
+    /// Handler-level regression: terminal consumed frozen snapshot with
+    /// index_exhausted=false emits bounded exhaustion and NO snapshot token.
+    #[tokio::test]
+    async fn handler_terminal_consumed_snapshot_emit_exhaustion_no_token() {
+        let (store, _) = store_with_one_rule("handler-test-ns-1").await;
+        let ingests = Arc::new(crate::ingest_jobs::IngestJobs::new());
+
+        // Build a snapshot with 3 rows and index_exhausted=false, then drive
+        // the handler with a terminal offset (offset == ranked.len()).
+        let args = serde_json::json!({
+            "query": "terminal test",
+            "namespace": "handler-test-ns-1",
+            "mode": "lexical"
+        });
+        let signature = crate::server::lexical_signature(&args);
+        let rows: Vec<SearchResult> = (0..3)
+            .map(|i| SearchResult {
+                id: format!("r{}", i),
+                score: 1.0 - i as f32 * 0.1,
+                payload: crate::traits::MemoryPayload {
+                    content: format!("row {}", i),
+                    user_id: "tester".to_string(),
+                    memory_type: "fact".to_string(),
+                    agent_name: None,
+                    location: String::new(),
+                    location_lines: String::new(),
+                    metadata: serde_json::json!({}),
+                },
+                evidence: None,
+            })
+            .collect();
+        let token = crate::server::lexical_store_snapshot(rows, signature, false, false);
+
+        let mut cont_args = args.clone();
+        cont_args["snapshot"] = serde_json::json!(token);
+        cont_args["offset"] = serde_json::json!(3); // terminal consumed
+
+        let request = JsonRpcRequest {
+            jsonrpc: "2.0".to_string(),
+            id: Some(serde_json::json!(1)),
+            method: "tools/call".to_string(),
+            params: Some(serde_json::json!({
+                "name": "neurostrata_search_memory",
+                "arguments": cont_args
+            })),
+        };
+        let (bus, _seen) = recording_bus();
+        let response =
+            process_mcp_request(request, Arc::new(StubEmbedder), store, ingests, None, bus).await;
+
+        let response_text = response["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap_or("");
+        assert!(
+            !response_text.contains("snapshot="),
+            "terminal consumed snapshot must not carry a snapshot token; response was: {response_text}"
+        );
+        assert!(
+            response_text.contains("bounded scan exhausted"),
+            "exhaustion verdict must be emitted; response was: {response_text}"
+        );
+    }
+
+    /// Handler-level regression: unread-row control emits snapshot token.
+    #[tokio::test]
+    async fn handler_unread_row_control_emit_snapshot() {
+        let (store, _) = store_with_one_rule("handler-test-ns-2").await;
+        let ingests = Arc::new(crate::ingest_jobs::IngestJobs::new());
+
+        // Build a snapshot with 8 rows and index_exhausted=false, then drive
+        // the handler with offset=0 so unread rows remain below the page.
+        let args = serde_json::json!({
+            "query": "unread test",
+            "namespace": "handler-test-ns-2",
+            "mode": "lexical"
+        });
+        let signature = crate::server::lexical_signature(&args);
+        let rows: Vec<SearchResult> = (0..8)
+            .map(|i| SearchResult {
+                id: format!("r{}", i),
+                score: 1.0 - i as f32 * 0.05,
+                payload: crate::traits::MemoryPayload {
+                    content: format!("row {}", i),
+                    user_id: "tester".to_string(),
+                    memory_type: "fact".to_string(),
+                    agent_name: None,
+                    location: String::new(),
+                    location_lines: String::new(),
+                    metadata: serde_json::json!({}),
+                },
+                evidence: None,
+            })
+            .collect();
+        let token = crate::server::lexical_store_snapshot(rows, signature, false, false);
+
+        let mut cont_args = args.clone();
+        cont_args["snapshot"] = serde_json::json!(token);
+        cont_args["offset"] = serde_json::json!(0);
+
+        let request = JsonRpcRequest {
+            jsonrpc: "2.0".to_string(),
+            id: Some(serde_json::json!(1)),
+            method: "tools/call".to_string(),
+            params: Some(serde_json::json!({
+                "name": "neurostrata_search_memory",
+                "arguments": cont_args
+            })),
+        };
+        let (bus, _seen) = recording_bus();
+        let response =
+            process_mcp_request(request, Arc::new(StubEmbedder), store, ingests, None, bus).await;
+
+        let response_text = response["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap_or("");
+        assert!(
+            response_text.contains("snapshot="),
+            "unread-row control must emit a snapshot token; response was: {response_text}"
+        );
+        assert!(
+            response_text.contains("more matches remain"),
+            "progress line must indicate more matches remain; response was: {response_text}"
+        );
+    }
+
     /// Every tool the surface exposes, in the order tools/list returns them.
     /// Clients pin this list; a silent rename orphans their wiring.
     /// Keep in sync with the entries in `process_mcp_request` -> `"tools/list"`.
@@ -20296,6 +26665,7 @@ mod tests {
                 "neurostrata_task_create",
                 "neurostrata_task_claim",
                 "neurostrata_task_update",
+                "neurostrata_task_get",
                 "neurostrata_task_list",
                 "neurostrata_task_complete",
                 "neurostrata_task_validate",
@@ -22443,6 +28813,76 @@ mod tests {
         );
     }
 
+    /// A SCIP ingest with no path cannot run: the required argument is
+    /// refused before `resolve_namespace` spends a catalog listing on it.
+    #[tokio::test]
+    async fn scip_ingest_refuses_a_missing_path_before_catalog_access() {
+        let mock = Arc::new(MockStore::new());
+        let store: Arc<dyn VectorStore> = mock.clone();
+        let ingests = Arc::new(crate::ingest_jobs::IngestJobs::new());
+        let request = JsonRpcRequest {
+            jsonrpc: "2.0".to_string(),
+            id: Some(serde_json::json!(1)),
+            method: "tools/call".to_string(),
+            params: Some(serde_json::json!({
+                "name": "neurostrata_ingest_scip",
+                "arguments": { "namespace": "probe" }
+            })),
+        };
+        let (bus, _seen) = recording_bus();
+        let reply =
+            process_mcp_request(request, Arc::new(StubEmbedder), store, ingests, None, bus).await;
+        let text = reply["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap_or_default();
+        assert_eq!(text, "Error: scip_path is required");
+        assert_eq!(
+            mock.list_namespaces_calls(),
+            0,
+            "a missing scip_path must not consult the namespace catalog"
+        );
+    }
+
+    /// A graph tool whose handler refused a malformed namespace never reached
+    /// the store; the post-dispatch receipt layer must not resolve (list) that
+    /// namespace afterwards either.
+    #[tokio::test]
+    async fn graph_receipt_skips_resolution_when_the_namespace_was_refused() {
+        let root = std::env::temp_dir().join(format!("ns-mcp-bad-ns-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(root.join(".git")).expect("worktree marker");
+        let mock = Arc::new(MockStore::new());
+        let store: Arc<dyn VectorStore> = mock.clone();
+        let ingests = Arc::new(crate::ingest_jobs::IngestJobs::new());
+        let request = JsonRpcRequest {
+            jsonrpc: "2.0".to_string(),
+            id: Some(serde_json::json!(1)),
+            method: "tools/call".to_string(),
+            params: Some(serde_json::json!({
+                "name": "neurostrata_related",
+                "arguments": {
+                    "namespace": "team:proj",
+                    "id": "rule-1",
+                    "project_root": root.display().to_string()
+                }
+            })),
+        };
+        let (bus, _seen) = recording_bus();
+        let reply =
+            process_mcp_request(request, Arc::new(StubEmbedder), store, ingests, None, bus).await;
+        let text = reply["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap_or_default();
+        assert!(
+            text.starts_with("ERROR [NAMESPACE]"),
+            "the handler must refuse the namespace: {reply}"
+        );
+        assert_eq!(
+            mock.list_namespaces_calls(),
+            0,
+            "the receipt layer must not resolve a namespace the handler refused"
+        );
+    }
+
     /// End-to-end MCP path: tools/call → dispatch → handler → JSON with recalled.
     /// Uses the branch-tolerant pattern from disabled_mode_is_a_no_op.
     #[tokio::test]
@@ -22528,6 +28968,488 @@ mod tests {
                 Some("domain")
             );
         }
+    }
+
+    /// How the claimed task stops being in progress before the next snapshot.
+    enum TaskEnd {
+        Complete,
+        Release,
+        Block,
+    }
+
+    /// `.NeuroStrata/active_session.json` is what the session-start hook
+    /// injects. Once the task is finished (completed or released), the next
+    /// snapshot must drop the task fields, or every new session is told to
+    /// work on a task that is no longer in progress. The golden rules stay.
+    async fn session_file_after_task_ends(end: TaskEnd) {
+        use crate::traits::MemoryPayload;
+        let (store, _) = store_with_one_rule("probe").await;
+        store
+            .upsert(
+                "probe",
+                "pinned-session-rule",
+                StubEmbedder.embed("pinned session rule").await.unwrap(),
+                MemoryPayload {
+                    content: "Always run the tests before pushing.".to_string(),
+                    user_id: "kenton".to_string(),
+                    memory_type: "rule".to_string(),
+                    agent_name: None,
+                    location: String::new(),
+                    location_lines: String::new(),
+                    metadata: serde_json::json!({ "pinned": true }),
+                },
+            )
+            .await
+            .expect("seed the pinned rule");
+
+        let proj_root =
+            std::env::temp_dir().join(format!("ns-session-file-{}", uuid::Uuid::new_v4()));
+        // A `.NeuroStrata` folder marks a project; the session file is written only there.
+        std::fs::create_dir_all(proj_root.join(".NeuroStrata")).unwrap();
+        let session_file = proj_root.join(".NeuroStrata").join("active_session.json");
+        let read_session = || -> Value {
+            serde_json::from_str(&std::fs::read_to_string(&session_file).expect("session file"))
+                .expect("session file is json")
+        };
+        let snapshot_args = serde_json::json!({
+            "namespace": "probe",
+            "project_root": proj_root.to_string_lossy(),
+        });
+        // The claim writes the session file only when the namespace's
+        // registry row knows the project root, as it does in a real project.
+        let emb: Arc<dyn Embedder> = Arc::new(StubEmbedder);
+        crate::registry::cache_project_root(
+            &store,
+            Some(&emb),
+            "probe",
+            &proj_root.to_string_lossy(),
+        )
+        .await;
+        handle_get_snapshot(snapshot_args.clone(), store.clone())
+            .await
+            .expect("snapshot");
+        assert!(read_session().get("task_id").is_none(), "no task yet");
+
+        let created = crate::task::handle_task_create(
+            serde_json::json!({ "namespace": "probe", "title": "the work" }),
+            Arc::new(StubEmbedder),
+            store.clone(),
+        )
+        .await;
+        let created: Value = serde_json::from_str(&created).expect("create replies with json");
+        let id = created["id"].as_str().expect("id").to_string();
+        let claimed = crate::task::handle_task_claim(
+            serde_json::json!({
+                "namespace": "probe",
+                "id": id,
+                "assignee": "agent-a",
+                "session_id": "ses_a"
+            }),
+            store.clone(),
+        )
+        .await;
+        assert!(claimed.contains("in_progress"), "claim failed: {}", claimed);
+        let during = read_session();
+        assert_eq!(
+            during["task_id"],
+            serde_json::json!(id),
+            "the claim writes the task: {during}"
+        );
+        assert_eq!(
+            during["status"],
+            serde_json::json!("in_progress"),
+            "{during}"
+        );
+
+        match end {
+            TaskEnd::Complete => {
+                let lesson = uuid::Uuid::new_v4().to_string();
+                store
+                    .upsert(
+                        "probe",
+                        &lesson,
+                        StubEmbedder.embed("a lesson").await.unwrap(),
+                        MemoryPayload {
+                            content: "a lesson".to_string(),
+                            user_id: "kenton".to_string(),
+                            memory_type: "fact".to_string(),
+                            agent_name: None,
+                            location: String::new(),
+                            location_lines: String::new(),
+                            metadata: serde_json::json!({}),
+                        },
+                    )
+                    .await
+                    .expect("seed the lesson");
+                let (bus, _seen) = recording_bus();
+                crate::task::handle_task_complete(
+                    serde_json::json!({ "namespace": "probe", "id": id, "session_id": "ses_a", "link_memory_id": lesson }),
+                    Arc::new(StubEmbedder),
+                    store.clone(),
+                    None,
+                    bus,
+                )
+                .await
+                .expect("the task completes");
+            }
+            TaskEnd::Release => {
+                let released = crate::task::handle_task_update(
+                    serde_json::json!({
+                        "namespace": "probe",
+                        "id": id,
+                        "status": "open",
+                        "session_id": "ses_a",
+                        "note": "release"
+                    }),
+                    Arc::new(StubEmbedder),
+                    store.clone(),
+                )
+                .await;
+                assert!(
+                    released.contains("\"open\""),
+                    "release failed: {}",
+                    released
+                );
+            }
+            TaskEnd::Block => {
+                let blocked = crate::task::handle_task_update(
+                    serde_json::json!({
+                        "namespace": "probe",
+                        "id": id,
+                        "status": "blocked",
+                        "session_id": "ses_a",
+                        "note": "waiting on review"
+                    }),
+                    Arc::new(StubEmbedder),
+                    store.clone(),
+                )
+                .await;
+                assert!(blocked.contains("\"blocked\""), "block failed: {}", blocked);
+            }
+        }
+        // Ending the task already clears it, before any snapshot runs: a
+        // session that ends right after would otherwise leave it for the next.
+        let ended = read_session();
+        for key in [
+            "task_id",
+            "status",
+            "session_id",
+            "subagent_prompt_injection",
+        ] {
+            assert!(
+                ended.get(key).is_none(),
+                "'{key}' cleared when the task ended: {ended}"
+            );
+        }
+
+        // A cleanup that never ran (the process stopped first) leaves the
+        // claim's fields behind; the snapshot must drop them on its own.
+        std::fs::write(
+            &session_file,
+            serde_json::to_string_pretty(&during).unwrap(),
+        )
+        .expect("restore the stale session file");
+        handle_get_snapshot(snapshot_args, store.clone())
+            .await
+            .expect("snapshot");
+        let after = read_session();
+        for key in [
+            "task_id",
+            "status",
+            "session_id",
+            "subagent_prompt_injection",
+        ] {
+            assert!(
+                after.get(key).is_none(),
+                "no task is in progress, so the session file must not carry '{key}': {after}"
+            );
+        }
+        assert_eq!(after["namespace"], serde_json::json!("probe"), "{after}");
+        let golden = after["golden_rules"]
+            .as_array()
+            .expect("golden_rules array");
+        assert!(
+            golden.iter().any(|g| g
+                .as_str()
+                .unwrap_or("")
+                .contains("Always run the tests before pushing.")),
+            "the golden rules stay: {after}"
+        );
+        let _ = std::fs::remove_dir_all(&proj_root);
+    }
+
+    #[tokio::test]
+    async fn the_session_file_drops_a_completed_task() {
+        session_file_after_task_ends(TaskEnd::Complete).await;
+    }
+
+    #[tokio::test]
+    async fn the_session_file_drops_a_released_task() {
+        session_file_after_task_ends(TaskEnd::Release).await;
+    }
+
+    #[tokio::test]
+    async fn the_session_file_drops_a_blocked_task() {
+        session_file_after_task_ends(TaskEnd::Block).await;
+    }
+
+    /// A claim made from a linked worktree writes the session file there, not
+    /// at the registered root. Ending the task must clear that file, also
+    /// when the call that ends it does not name the worktree, and also after
+    /// a release has dropped the worktree mark from the task row.
+    #[tokio::test]
+    async fn ending_a_task_clears_the_session_file_in_its_worktree() {
+        let _env_guard = crate::daemon::project_root_env_test_lock();
+        for release in [false, true] {
+            let (store, _) = store_with_one_rule("probe").await;
+            let registered = tempfile::tempdir().unwrap();
+            let worktree = tempfile::tempdir().unwrap();
+            let status = std::process::Command::new("git")
+                .args(["init", "-q"])
+                .current_dir(worktree.path())
+                .status()
+                .unwrap();
+            assert!(status.success());
+            let emb: Arc<dyn Embedder> = Arc::new(StubEmbedder);
+            crate::registry::cache_project_root(
+                &store,
+                Some(&emb),
+                "probe",
+                &registered.path().to_string_lossy(),
+            )
+            .await;
+            let created = crate::task::handle_task_create(
+                serde_json::json!({ "namespace": "probe", "title": "the work" }),
+                Arc::new(StubEmbedder),
+                store.clone(),
+            )
+            .await;
+            let created: Value = serde_json::from_str(&created).expect("json");
+            let id = created["id"].as_str().expect("id").to_string();
+            let claimed = crate::task::handle_task_claim(
+                serde_json::json!({
+                    "namespace": "probe",
+                    "id": id,
+                    "assignee": "agent-a",
+                    "session_id": "ses_a",
+                    "worktree": worktree.path().to_string_lossy(),
+                }),
+                store.clone(),
+            )
+            .await;
+            assert!(claimed.contains("in_progress"), "claim failed: {claimed}");
+            let (_, row) = store.get("probe", &id).await.unwrap().unwrap();
+            let recorded = row.metadata["task"]["worktree"]
+                .as_str()
+                .expect("the claim records its worktree")
+                .to_string();
+            let session_file = std::path::Path::new(&recorded)
+                .join(".NeuroStrata")
+                .join("active_session.json");
+            let read = || -> Value {
+                serde_json::from_str(&std::fs::read_to_string(&session_file).expect("session file"))
+                    .expect("json")
+            };
+            assert_eq!(read()["task_id"], serde_json::json!(id), "{}", read());
+
+            if release {
+                let released = crate::task::handle_task_update(
+                    serde_json::json!({
+                        "namespace": "probe",
+                        "id": id,
+                        "status": "open",
+                        "session_id": "ses_a",
+                    }),
+                    Arc::new(StubEmbedder),
+                    store.clone(),
+                )
+                .await;
+                assert!(released.contains("\"open\""), "release failed: {released}");
+            } else {
+                let lesson = uuid::Uuid::new_v4().to_string();
+                store
+                    .upsert(
+                        "probe",
+                        &lesson,
+                        StubEmbedder.embed("a lesson").await.unwrap(),
+                        crate::traits::MemoryPayload {
+                            content: "a lesson".to_string(),
+                            user_id: "kenton".to_string(),
+                            memory_type: "fact".to_string(),
+                            agent_name: None,
+                            location: String::new(),
+                            location_lines: String::new(),
+                            metadata: serde_json::json!({}),
+                        },
+                    )
+                    .await
+                    .expect("seed the lesson");
+                let (bus, _seen) = recording_bus();
+                crate::task::handle_task_complete(
+                    serde_json::json!({ "namespace": "probe", "id": id, "session_id": "ses_a", "link_memory_id": lesson }),
+                    Arc::new(StubEmbedder),
+                    store.clone(),
+                    None,
+                    bus,
+                )
+                .await
+                .expect("the task completes");
+            }
+            let after = read();
+            for key in [
+                "task_id",
+                "status",
+                "session_id",
+                "subagent_prompt_injection",
+            ] {
+                assert!(
+                    after.get(key).is_none(),
+                    "release={release}: the worktree's session file still has '{key}': {after}"
+                );
+            }
+        }
+    }
+
+    /// The cleanup after a release can run late, after another session has
+    /// claimed the same task again. It must leave that new claim in the
+    /// session file, and so must a snapshot that listed the tasks before the
+    /// claim landed.
+    #[tokio::test]
+    async fn a_late_cleanup_keeps_a_new_claim_of_the_same_task() {
+        let (store, _) = store_with_one_rule("probe").await;
+        let proj_root =
+            std::env::temp_dir().join(format!("ns-session-reclaim-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(proj_root.join(".NeuroStrata")).unwrap();
+        let session_file = proj_root.join(".NeuroStrata").join("active_session.json");
+        let read_session = || -> Value {
+            serde_json::from_str(&std::fs::read_to_string(&session_file).expect("session file"))
+                .expect("session file is json")
+        };
+        let emb: Arc<dyn Embedder> = Arc::new(StubEmbedder);
+        crate::registry::cache_project_root(
+            &store,
+            Some(&emb),
+            "probe",
+            &proj_root.to_string_lossy(),
+        )
+        .await;
+        let created = crate::task::handle_task_create(
+            serde_json::json!({ "namespace": "probe", "title": "the work" }),
+            Arc::new(StubEmbedder),
+            store.clone(),
+        )
+        .await;
+        let created: Value = serde_json::from_str(&created).expect("create replies with json");
+        let id = created["id"].as_str().expect("id").to_string();
+        let claim = |session: &'static str| {
+            let store = store.clone();
+            let id = id.clone();
+            async move {
+                crate::task::handle_task_claim(
+                    serde_json::json!({
+                        "namespace": "probe", "id": id, "assignee": session, "session_id": session
+                    }),
+                    store,
+                )
+                .await
+            }
+        };
+        assert!(claim("ses_a").await.contains("in_progress"));
+        let released = crate::task::handle_task_update(
+            serde_json::json!({ "namespace": "probe", "id": id, "status": "open", "session_id": "ses_a" }),
+            Arc::new(StubEmbedder),
+            store.clone(),
+        )
+        .await;
+        assert!(
+            released.contains("\"open\""),
+            "release failed: {}",
+            released
+        );
+        assert!(claim("ses_b").await.contains("in_progress"));
+        assert_eq!(read_session()["session_id"], serde_json::json!("ses_b"));
+
+        // The release's cleanup, arriving after the new claim.
+        crate::task::clear_finished_task_from_session_file(&store, "probe", &id, &[]).await;
+        let after = read_session();
+        assert_eq!(
+            after["task_id"],
+            serde_json::json!(id),
+            "the new claim stays: {after}"
+        );
+        assert_eq!(after["session_id"], serde_json::json!("ses_b"), "{after}");
+
+        // A snapshot that saw no task in progress before the claim landed.
+        crate::task::refresh_active_session_file(&store, &proj_root, "probe", &[], None, None)
+            .await;
+        let after = read_session();
+        assert_eq!(
+            after["task_id"],
+            serde_json::json!(id),
+            "the snapshot keeps it too: {after}"
+        );
+        assert_eq!(after["status"], serde_json::json!("in_progress"), "{after}");
+        let _ = std::fs::remove_dir_all(&proj_root);
+    }
+
+    /// A task another session has taken over no longer belongs in the old
+    /// worktree's session file: neither the cleanup nor a snapshot there
+    /// keeps it, though the row is still in progress.
+    #[tokio::test]
+    async fn a_task_taken_over_by_another_session_leaves_the_old_session_file() {
+        let (store, _) = store_with_one_rule("probe").await;
+        let created = crate::task::handle_task_create(
+            serde_json::json!({ "namespace": "probe", "title": "the work" }),
+            Arc::new(StubEmbedder),
+            store.clone(),
+        )
+        .await;
+        let created: Value = serde_json::from_str(&created).expect("create replies with json");
+        let id = created["id"].as_str().expect("id").to_string();
+        let claimed = crate::task::handle_task_claim(
+            serde_json::json!({
+                "namespace": "probe", "id": id, "assignee": "ses_b", "session_id": "ses_b"
+            }),
+            store.clone(),
+        )
+        .await;
+        assert!(claimed.contains("in_progress"), "claim failed: {claimed}");
+
+        // The old worktree's file still names the task under its old session.
+        let old_root =
+            std::env::temp_dir().join(format!("ns-session-takeover-{}", uuid::Uuid::new_v4()));
+        let session_file = old_root.join(".NeuroStrata").join("active_session.json");
+        std::fs::create_dir_all(session_file.parent().unwrap()).unwrap();
+        let stale = serde_json::json!({
+            "namespace": "probe", "task_id": id, "status": "in_progress", "session_id": "ses_a"
+        });
+        let read_session = || -> Value {
+            serde_json::from_str(&std::fs::read_to_string(&session_file).expect("session file"))
+                .expect("session file is json")
+        };
+
+        std::fs::write(&session_file, stale.to_string()).unwrap();
+        crate::task::clear_finished_task_from_session_file(
+            &store,
+            "probe",
+            &id,
+            &[old_root.clone()],
+        )
+        .await;
+        assert!(
+            read_session().get("task_id").is_none(),
+            "cleanup: {}",
+            read_session()
+        );
+
+        std::fs::write(&session_file, stale.to_string()).unwrap();
+        crate::task::refresh_active_session_file(&store, &old_root, "probe", &[], None, None).await;
+        assert!(
+            read_session().get("task_id").is_none(),
+            "snapshot: {}",
+            read_session()
+        );
+        let _ = std::fs::remove_dir_all(&old_root);
     }
 
     /// The printed path carries the graph's own direction. The store's
@@ -22918,6 +29840,90 @@ mod tests {
         assert!(
             text2.contains(&low_id),
             "strap holds the low fact (explicit): {text2}"
+        );
+    }
+
+    #[tokio::test]
+    async fn snapshot_doctor_does_not_report_a_stored_plain_target() {
+        let dir = std::env::temp_dir().join(format!("ns-snap-doc-{}", uuid::Uuid::new_v4()));
+        let store: Arc<dyn VectorStore> = Arc::new(
+            crate::store::ladybug::LadybugStore::for_testing(&dir, 4).expect("open temp database"),
+        );
+        store.init("ns").await.expect("create the schema");
+
+        // Ingested node (generation-qualified id).
+        let node = crate::traits::MemoryPayload {
+            content: "fn x()".to_string(),
+            user_id: "auto-ingestor".to_string(),
+            memory_type: "file".to_string(),
+            agent_name: None,
+            location: String::new(),
+            location_lines: String::new(),
+            metadata: serde_json::json!({}),
+        };
+        let vec = Arc::new(StubEmbedder).embed("fn x()").await.unwrap();
+        store
+            .upsert("ns", "ns::3::src/x.rs", vec, node)
+            .await
+            .unwrap();
+
+        // Rule points at the plain own-namespace target (stored form).
+        let rule = crate::traits::MemoryPayload {
+            content: "governs x".to_string(),
+            user_id: "agent".to_string(),
+            memory_type: "rule".to_string(),
+            agent_name: None,
+            location: String::new(),
+            location_lines: String::new(),
+            metadata: serde_json::json!({ "governs": ["ns::src/x.rs"] }),
+        };
+        let vec2 = Arc::new(StubEmbedder).embed("governs x").await.unwrap();
+        store.upsert("ns", "rule-1", vec2, rule).await.unwrap();
+
+        let text = handle_get_snapshot(serde_json::json!({ "namespace": "ns" }), store.clone())
+            .await
+            .expect("snapshot");
+        assert!(
+            !text.contains("resolvable declared targets (older form)"),
+            "plain stored target must not be reported as resolvable declared: {text}"
+        );
+        assert!(
+            !text.contains("declared targets matching nothing"),
+            "plain stored target must not be reported as missing: {text}"
+        );
+
+        // Positive control: a genuinely orphaned reference in another
+        // namespace MUST be reported, so the absence assertions above cannot
+        // pass vacuously because the doctor never rendered.
+        store.init("ns2").await.expect("create second namespace");
+        let orphan = crate::traits::MemoryPayload {
+            content: "governs nothing".to_string(),
+            user_id: "agent".to_string(),
+            memory_type: "rule".to_string(),
+            agent_name: None,
+            location: String::new(),
+            location_lines: String::new(),
+            metadata: serde_json::json!({ "governs": ["other-ns::src/not-ingested.rs"] }),
+        };
+        let vec3 = Arc::new(StubEmbedder)
+            .embed("governs nothing")
+            .await
+            .unwrap();
+        store
+            .upsert("ns2", "rule-orphan", vec3, orphan)
+            .await
+            .unwrap();
+
+        let text = handle_get_snapshot(serde_json::json!({ "namespace": "ns2" }), store)
+            .await
+            .expect("snapshot");
+        assert!(
+            text.contains("declared targets matching nothing: 1"),
+            "the doctor must report the real orphan count: {text}"
+        );
+        assert!(
+            !text.contains("declared targets matching nothing: 1 (e.g."),
+            "P3-12: doctor findings are count-only, with no raw-target samples: {text}"
         );
     }
 
@@ -23406,6 +30412,45 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn feedback_on_a_pre_existing_noncanonical_row_does_not_fork() {
+        let mock = Arc::new(crate::guard::testkit::MockStore::new());
+        let store: Arc<dyn VectorStore> = mock.clone();
+        store
+            .upsert(
+                "probe",
+                "Probe::row-1",
+                vec![0.0; 4],
+                payload("raw spelling"),
+            )
+            .await
+            .unwrap();
+        let upserts_after_seed = mock.upsert_calls();
+
+        let text = handle_feedback_memory(
+            json!({ "namespace": "probe", "id": "Probe::row-1", "rating": 0.5 }),
+            store.clone(),
+        )
+        .await;
+        assert!(text.contains("\"ok\":true"), "{text}");
+        assert!(text.contains("\"id\":\"Probe::row-1\""), "{text}");
+        assert_eq!(
+            mock.upsert_calls(),
+            upserts_after_seed + 1,
+            "exactly one write lands"
+        );
+        assert!(
+            store.get("probe", "probe::row-1").await.unwrap().is_none(),
+            "the canonical spelling must not be created as a fork"
+        );
+        let (_, payload) = store
+            .get("probe", "Probe::row-1")
+            .await
+            .unwrap()
+            .expect("the raw row carries the rating");
+        assert_eq!(payload.metadata["feedback_score"], json!(0.5));
+    }
+
+    #[tokio::test]
     async fn test_handle_search_memory_applies_search_filters() {
         let dir = std::env::temp_dir().join(format!("ns-sf-{}", uuid::Uuid::new_v4()));
         let store: Arc<dyn crate::traits::VectorStore> =
@@ -23628,6 +30673,32 @@ mod tests {
         );
     }
 
+    /// Dispatch one MCP request as an authenticated principal, matching the
+    /// daemon path (`process_mcp_request_with_watch_and_principal`). The bare
+    /// compat wrapper falls back to rebac's fail-closed "anonymous" default,
+    /// which no ReBAC-protected action can satisfy.
+    async fn dispatch_as(
+        principal: &str,
+        request: JsonRpcRequest,
+        emb: Arc<dyn Embedder>,
+        store: Arc<dyn VectorStore>,
+        ingests: Arc<crate::ingest_jobs::IngestJobs>,
+        bus: Arc<ThalamicBus>,
+    ) -> Value {
+        process_mcp_request_with_watch_and_principal(
+            request,
+            emb,
+            store,
+            ingests,
+            None,
+            bus,
+            None,
+            crate::context::delivered::DeliveredLedger::default(),
+            principal.to_string(),
+        )
+        .await
+    }
+
     #[tokio::test]
     async fn tool_list_and_mcp_dispatch_expose_all_five_action_operations() {
         let ns = format!("ns-mcp-act-{}", uuid::Uuid::new_v4());
@@ -23642,12 +30713,12 @@ mod tests {
             method: "tools/list".to_string(),
             params: Some(serde_json::json!({})),
         };
-        let list_resp = process_mcp_request(
+        let list_resp = dispatch_as(
+            "alice",
             list_req,
             Arc::new(StubEmbedder),
             store.clone(),
             ingests.clone(),
-            None,
             bus.clone(),
         )
         .await;
@@ -23739,12 +30810,12 @@ mod tests {
                 }
             })),
         };
-        let def_resp = process_mcp_request(
+        let def_resp = dispatch_as(
+            "alice",
             def_req,
             Arc::new(StubEmbedder),
             store.clone(),
             ingests.clone(),
-            None,
             bus.clone(),
         )
         .await;
@@ -23776,12 +30847,12 @@ mod tests {
                 }
             })),
         };
-        let val_resp = process_mcp_request(
+        let val_resp = dispatch_as(
+            "alice",
             val_req,
             Arc::new(StubEmbedder),
             store.clone(),
             ingests.clone(),
-            None,
             bus.clone(),
         )
         .await;
@@ -23806,12 +30877,12 @@ mod tests {
                 }
             })),
         };
-        let apply_resp = process_mcp_request(
+        let apply_resp = dispatch_as(
+            "alice",
             apply_req,
             Arc::new(StubEmbedder),
             store.clone(),
             ingests.clone(),
-            None,
             bus.clone(),
         )
         .await;
@@ -23842,12 +30913,12 @@ mod tests {
                 }
             })),
         };
-        let rev_resp = process_mcp_request(
+        let rev_resp = dispatch_as(
+            "alice",
             rev_req,
             Arc::new(StubEmbedder),
             store.clone(),
             ingests.clone(),
-            None,
             bus.clone(),
         )
         .await;
@@ -23874,8 +30945,15 @@ mod tests {
                 }
             })),
         };
-        let log_resp =
-            process_mcp_request(log_req, Arc::new(StubEmbedder), store, ingests, None, bus).await;
+        let log_resp = dispatch_as(
+            "alice",
+            log_req,
+            Arc::new(StubEmbedder),
+            store,
+            ingests,
+            bus,
+        )
+        .await;
         let log_json: Value =
             serde_json::from_str(log_resp["result"]["content"][0]["text"].as_str().unwrap())
                 .expect("log returns JSON");
@@ -24122,6 +31200,9 @@ async fn handle_distill(arguments: Value, store: Arc<dyn VectorStore>) -> String
         Some(n) if !n.trim().is_empty() => n.to_string(),
         _ => return "ERROR: 'namespace' is required and cannot be empty.".to_string(),
     };
+    if let Err(e) = check_namespace_arg(&namespace_raw) {
+        return e;
+    }
     let namespace = crate::server::resolve_namespace(&store, &namespace_raw).await;
 
     // J22 path containment.
@@ -24352,6 +31433,173 @@ mod context_plan_tests {
         }
     }
 
+    fn median(mut samples: Vec<f64>) -> f64 {
+        samples.sort_by(f64::total_cmp);
+        samples[samples.len() / 2]
+    }
+
+    /// Prints the time of one per-file lookup per file at limits 5, 10 and
+    /// 20, and of one context_plan over all the files.
+    async fn print_lookup_cost(
+        store: &Arc<dyn VectorStore>,
+        embedder: Arc<dyn Embedder>,
+        namespace: &str,
+        files: &[String],
+    ) {
+        let ls = crate::traits::VectorStore::as_any(store.as_ref())
+            .downcast_ref::<crate::store::LadybugStore>()
+            .expect("ladybug store");
+        let types: Vec<String> = crate::graph_read::memories_for_file::DEFAULT_MEMORY_TYPES
+            .iter()
+            .map(|t| t.to_string())
+            .collect();
+        for with_bridges in [true, false] {
+            for limit in [5usize, 10, 20] {
+                let mut hits = 0;
+                let mut samples = Vec::new();
+                for _ in 0..5 {
+                    hits = 0;
+                    let start = std::time::Instant::now();
+                    for file in files {
+                        hits += memories_for_forms(
+                            ls,
+                            namespace,
+                            None,
+                            std::slice::from_ref(file),
+                            None,
+                            true,
+                            &types,
+                            &[],
+                            limit,
+                            with_bridges,
+                        )
+                        .await
+                        .expect("lookup")
+                        .hits
+                        .len();
+                    }
+                    samples.push(start.elapsed().as_secs_f64() * 1000.0);
+                }
+                println!(
+                    "{} file lookups, bridges {with_bridges}, limit {limit}: median {:.1} ms, {hits} hits",
+                    files.len(),
+                    median(samples)
+                );
+            }
+        }
+        for max_items in [10u64, 20] {
+            let args = serde_json::json!({
+                "namespace": namespace,
+                "query": "which rules govern these files",
+                "files": files,
+                "max_items": max_items,
+            });
+            let mut samples = Vec::new();
+            for _ in 0..5 {
+                let start = std::time::Instant::now();
+                let reply = handle_context_plan(&args, embedder.clone(), store.clone()).await;
+                samples.push(start.elapsed().as_secs_f64() * 1000.0);
+                let plan: serde_json::Value = serde_json::from_str(&reply).expect("plan json");
+                assert!(
+                    plan["items"].is_array(),
+                    "a failed plan is not a sample: {plan}"
+                );
+            }
+            let ms = median(samples);
+            println!(
+                "context_plan, {} files, max_items {max_items}: median {ms:.1} ms",
+                files.len()
+            );
+        }
+    }
+
+    /// Per-file lookup and context_plan cost on a seeded store of 1,100
+    /// memories: 5 files governed by 20 rules each, plus 1,000 facts. Run
+    /// with `cargo test context_plan_lookup_cost_seeded -- --ignored
+    /// --nocapture`.
+    #[ignore]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn context_plan_lookup_cost_seeded() {
+        use crate::traits::{MemoryPayload, VectorStore};
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let store: Arc<dyn VectorStore> = Arc::new(
+            crate::store::LadybugStore::for_testing(tmp.path().join("db"), 4).expect("open"),
+        );
+        store.init("ns").await.expect("init ns");
+        let files: Vec<String> = (0..5).map(|f| format!("src/f{f}.rs")).collect();
+        for (f, file) in files.iter().enumerate() {
+            for i in 0..20 {
+                let id = format!("rule:{f}:{i}");
+                store
+                    .upsert(
+                        "ns",
+                        &id,
+                        vec![f as f32 + 0.5, i as f32 + 0.25, 1.5, 2.5],
+                        MemoryPayload {
+                            content: format!("rule {i} for {file}"),
+                            user_id: "test".to_string(),
+                            memory_type: "rule".to_string(),
+                            agent_name: None,
+                            location: String::new(),
+                            location_lines: String::new(),
+                            metadata: serde_json::json!({"governs": [file]}),
+                        },
+                    )
+                    .await
+                    .expect("upsert rule");
+            }
+        }
+        for i in 0..1000 {
+            store
+                .upsert(
+                    "ns",
+                    &format!("fact:{i}"),
+                    vec![i as f32 + 0.5, 3.5, 0.25, 1.25],
+                    MemoryPayload {
+                        content: format!("background fact {i}"),
+                        user_id: "test".to_string(),
+                        memory_type: "fact".to_string(),
+                        agent_name: None,
+                        location: String::new(),
+                        location_lines: String::new(),
+                        metadata: serde_json::json!({}),
+                    },
+                )
+                .await
+                .expect("upsert fact");
+        }
+        print_lookup_cost(&store, Arc::new(LocalStubEmbedder), "ns", &files).await;
+    }
+
+    /// The same measurement on a COPY of a real store, with the real
+    /// embedder. Set NEUROSTRATA_LOOKUP_STORE_COPY to the copied `ladybug.db`
+    /// (its `.wal`, `.tantivy` and `.store-state.json` beside it),
+    /// NEUROSTRATA_LOOKUP_NAMESPACE (default NeuroStrata) and
+    /// NEUROSTRATA_LOOKUP_FILES (comma-separated relative paths). Never point
+    /// it at a live daemon's database: the lookups record graph queries.
+    #[ignore = "needs a copied store: NEUROSTRATA_LOOKUP_STORE_COPY"]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn context_plan_lookup_cost_on_a_store_copy() {
+        let db = std::env::var("NEUROSTRATA_LOOKUP_STORE_COPY")
+            .expect("set NEUROSTRATA_LOOKUP_STORE_COPY to a copied ladybug.db");
+        let ns =
+            std::env::var("NEUROSTRATA_LOOKUP_NAMESPACE").unwrap_or_else(|_| "NeuroStrata".into());
+        let files: Vec<String> = std::env::var("NEUROSTRATA_LOOKUP_FILES")
+            .unwrap_or_else(|_| {
+                "src/server.rs,src/store/ladybug.rs,src/task/mod.rs,plugins/core/index.ts,src/daemon.rs"
+                    .into()
+            })
+            .split(',')
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        let embedder = crate::embed::build_embedder().expect("real embedder");
+        let store: Arc<dyn VectorStore> = Arc::new(
+            crate::store::LadybugStore::new(&db, embedder.dimensions()).expect("open store copy"),
+        );
+        print_lookup_cost(&store, embedder, &ns, &files).await;
+    }
+
     #[tokio::test]
     async fn context_plan_hoists_registry_root_dedupes_equivalent_files_and_enriches_once_per_logical_file(
     ) {
@@ -24402,29 +31650,28 @@ mod context_plan_tests {
                 .expect("upsert governing rule");
         }
 
-        let _instrumentation = super::context_plan_benchmark_instrumentation::enable();
-        super::context_plan_benchmark_instrumentation::begin_request();
-        let result = handle_context_plan(
-            &serde_json::json!({
-                "namespace": "ns",
-                "query": "rule",
-                "files": ["src/one.rs", abs1, "src/two.rs", abs2],
-                "max_items": 20,
-            }),
-            embedder.clone(),
-            store.clone(),
-        )
-        .await;
-        let snap = super::context_plan_benchmark_instrumentation::snapshot();
+        let (result, measured) =
+            super::context_plan_benchmark_instrumentation::measure(handle_context_plan(
+                &serde_json::json!({
+                    "namespace": "ns",
+                    "query": "rule",
+                    "files": ["src/one.rs", abs1, "src/two.rs", abs2],
+                    "max_items": 20,
+                }),
+                embedder.clone(),
+                store.clone(),
+            ))
+            .await;
+        let snap = measured.snapshot;
         let plan: serde_json::Value = serde_json::from_str(&result).expect("plan json");
 
         // Registry root is read once per request, not once per requested file.
         assert_eq!(snap["registry_root_reads_per_request"], 1, "snap={snap}");
         // Absolute and relative spellings collapse to two logical files.
         assert_eq!(snap["logical_files_enriched_per_request"], 2, "snap={snap}");
-        // One enrichment pass per logical file's final merged hit set.
+        // A plan never carries conceptual bridges, so it reads none.
         assert_eq!(
-            snap["bridge_enrichment_passes_per_request"], 2,
+            snap["bridge_enrichment_passes_per_request"], 0,
             "snap={snap}"
         );
         // Two logical files × two distinct forms each (down from 8 before dedupe); no duplicate equivalent-file work.
@@ -24442,6 +31689,1100 @@ mod context_plan_tests {
         assert!(ids.contains(&"rule:one:rel"), "ids={ids:?}");
         assert!(ids.contains(&"rule:one:abs"), "ids={ids:?}");
         assert!(ids.contains(&"rule:two:rel"), "ids={ids:?}");
+    }
+
+    /// A relative governed path is hashed under the root it is given, so
+    /// the same rule is current in the worktree whose file matches its hash
+    /// and stale in another whose file differs.
+    #[test]
+    fn context_item_freshness_reads_the_given_worktree() {
+        use sha2::{Digest, Sha256};
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let (a, b) = (tmp.path().join("wt-a"), tmp.path().join("wt-b"));
+        for (root, text) in [
+            (
+                &a,
+                "pub fn a() {}
+",
+            ),
+            (
+                &b,
+                "pub fn b() {}
+",
+            ),
+        ] {
+            std::fs::create_dir_all(root.join("src")).expect("src dir");
+            std::fs::write(root.join("src/one.rs"), text).expect("write");
+        }
+        let hash = hex::encode(Sha256::digest(
+            b"pub fn b() {}
+",
+        ));
+        let metadata = serde_json::json!({"file_path": "src/one.rs", "file_sha256": hash});
+        let in_b = super::context_item_freshness(&metadata, true, &b);
+        let in_a = super::context_item_freshness(&metadata, true, &a);
+        assert!(!crate::context::freshness::is_stale(&in_b), "{in_b:?}");
+        assert!(crate::context::freshness::is_stale(&in_a), "{in_a:?}");
+    }
+
+    /// Stores one rule governing `governs`, with `content` and `vector`.
+    async fn seed_rule(
+        store: &Arc<dyn VectorStore>,
+        id: &str,
+        vector: Vec<f32>,
+        governs: &str,
+        content: &str,
+    ) {
+        store
+            .upsert(
+                "ns",
+                id,
+                vector,
+                crate::traits::MemoryPayload {
+                    content: content.to_string(),
+                    user_id: "test".to_string(),
+                    memory_type: "rule".to_string(),
+                    agent_name: None,
+                    location: String::new(),
+                    location_lines: String::new(),
+                    metadata: serde_json::json!({"governs": [governs]}),
+                },
+            )
+            .await
+            .expect("upsert rule");
+    }
+
+    async fn test_store(tmp: &tempfile::TempDir) -> Arc<dyn VectorStore> {
+        let store: Arc<dyn VectorStore> = Arc::new(
+            crate::store::LadybugStore::for_testing(tmp.path().join("db"), 4).expect("open"),
+        );
+        store.init("ns").await.expect("init ns");
+        store
+    }
+
+    async fn plan_for(store: &Arc<dyn VectorStore>, args: serde_json::Value) -> serde_json::Value {
+        let embedder: Arc<dyn Embedder> = Arc::new(LocalStubEmbedder);
+        let result = handle_context_plan(&args, embedder, store.clone()).await;
+        serde_json::from_str(&result).expect("plan json")
+    }
+
+    /// The rules sent whole. Search hits also bring the file's own node,
+    /// which is not a rule.
+    fn item_ids(plan: &serde_json::Value) -> Vec<String> {
+        plan["items"]
+            .as_array()
+            .expect("items array")
+            .iter()
+            .filter(|it| it["memory_type"] == "rule")
+            .filter_map(|it| it["id"].as_str().map(String::from))
+            .collect()
+    }
+
+    fn pointers(plan: &serde_json::Value) -> Vec<serde_json::Value> {
+        plan["not_shown"]
+            .as_array()
+            .unwrap_or_else(|| panic!("not_shown array: {plan}"))
+            .clone()
+    }
+
+    /// A pointer names the rule and how to fetch it; it never carries text.
+    fn assert_pointer_shape(pointer: &serde_json::Value) {
+        let mut keys: Vec<&str> = pointer
+            .as_object()
+            .expect("pointer object")
+            .keys()
+            .map(String::as_str)
+            .collect();
+        keys.sort_unstable();
+        assert_eq!(
+            keys,
+            vec!["fetch", "file", "governs", "id", "match", "query_rank"],
+            "pointer={pointer}"
+        );
+        assert_eq!(pointer["fetch"], "neurostrata_get_memory", "{pointer}");
+    }
+
+    /// Broad before deep: with two files of six rules each and room for four,
+    /// each file gets two rules whole and the other eight are pointers.
+    #[tokio::test]
+    async fn context_plan_deals_governing_rules_across_files_in_turns() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let store = test_store(&tmp).await;
+        for file in ["one", "two"] {
+            for i in 0..6 {
+                seed_rule(
+                    &store,
+                    &format!("rule:{file}:{i}"),
+                    vec![0.1f32; 4],
+                    &format!("src/{file}.rs"),
+                    &format!("rule {i} for {file}"),
+                )
+                .await;
+            }
+        }
+        let plan = plan_for(
+            &store,
+            serde_json::json!({
+                "namespace": "ns",
+                "query": "rule",
+                "files": ["src/one.rs", "src/two.rs"],
+                "max_items": 4,
+            }),
+        )
+        .await;
+        let ids = item_ids(&plan);
+        let whole = |file: &str| {
+            ids.iter()
+                .filter(|id| id.starts_with(&format!("rule:{file}:")))
+                .count()
+        };
+        assert_eq!((whole("one"), whole("two")), (2, 2), "ids={ids:?}");
+        let not_shown = pointers(&plan);
+        assert_eq!(not_shown.len(), 8, "{plan}");
+        for pointer in &not_shown {
+            assert_pointer_shape(pointer);
+            let id = pointer["id"].as_str().expect("pointer id");
+            assert!(
+                !ids.iter().any(|it| it == id),
+                "{id} both whole and pointer"
+            );
+            let file = id.split(':').nth(1).expect("file part");
+            assert_eq!(pointer["file"], format!("src/{file}.rs"), "{pointer}");
+            assert_eq!(pointer["governs"], "file", "{pointer}");
+        }
+    }
+
+    /// The rule that best matches the query is sent whole even when the
+    /// fixed order (symbol > file > folder) puts it last.
+    #[tokio::test]
+    async fn context_plan_sends_the_rule_that_best_matches_the_query_whole() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let store = test_store(&tmp).await;
+        let query = "podman";
+        let query_vector = LocalStubEmbedder.embed(query).await.expect("embed");
+        for i in 0..3 {
+            seed_rule(
+                &store,
+                &format!("rule:file:{i}"),
+                vec![0.1f32, 0.0, 0.0, 0.0],
+                "src/one.rs",
+                &format!("file rule {i}"),
+            )
+            .await;
+        }
+        seed_rule(&store, "rule:folder", query_vector, "src/", "use podman").await;
+        let plan = plan_for(
+            &store,
+            serde_json::json!({
+                "namespace": "ns",
+                "query": query,
+                "files": ["src/one.rs"],
+                "max_items": 1,
+            }),
+        )
+        .await;
+        assert_eq!(item_ids(&plan), vec!["rule:folder"], "{plan}");
+        let not_shown = pointers(&plan);
+        assert_eq!(not_shown.len(), 3, "{plan}");
+        for pointer in &not_shown {
+            assert_pointer_shape(pointer);
+        }
+    }
+
+    /// Without a query the fixed order alone decides: a rule on the file
+    /// comes before a rule on its folder.
+    #[tokio::test]
+    async fn context_plan_without_a_query_keeps_the_fixed_order() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let store = test_store(&tmp).await;
+        let folder_vector = LocalStubEmbedder.embed("").await.expect("embed");
+        seed_rule(&store, "rule:folder", folder_vector, "src/", "folder rule").await;
+        for i in 0..3 {
+            seed_rule(
+                &store,
+                &format!("rule:file:{i}"),
+                vec![-1.0f32, 0.0, 0.0, 0.0],
+                "src/one.rs",
+                &format!("file rule {i}"),
+            )
+            .await;
+        }
+        let plan = plan_for(
+            &store,
+            serde_json::json!({
+                "namespace": "ns",
+                "files": ["src/one.rs"],
+                "max_items": 1,
+            }),
+        )
+        .await;
+        let ids = item_ids(&plan);
+        assert_eq!(ids.len(), 1, "{plan}");
+        assert!(ids[0].starts_with("rule:file:"), "{plan}");
+        let folder = pointers(&plan)
+            .into_iter()
+            .find(|p| p["id"] == "rule:folder")
+            .unwrap_or_else(|| panic!("folder rule is a pointer: {plan}"));
+        assert_eq!(folder["governs"], "folder", "{folder}");
+        assert_eq!(folder["query_rank"], "4 of 4", "{folder}");
+    }
+
+    /// Each pointer says how well it matched the query, compared with the
+    /// rules sent whole: `close` at or above the weakest whole rule, `weaker`
+    /// below it, `none` only when there is no query or no embedding. The text format
+    /// names each pointer and the call that fetches it, never its content.
+    #[tokio::test]
+    async fn context_plan_pointers_carry_match_bands_and_no_content() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let store = test_store(&tmp).await;
+        let query = "rule";
+        let q = LocalStubEmbedder.embed(query).await.expect("embed");
+        let long = |tag: &str| format!("{tag} {}", "x".repeat(1000));
+        seed_rule(&store, "rule:a", q.clone(), "src/one.rs", "short rule a").await;
+        seed_rule(&store, "rule:b", q.clone(), "src/one.rs", &long("secret b")).await;
+        let weaker = vec![q[0], q[1], q[2] * 0.2, q[3]];
+        seed_rule(&store, "rule:c", weaker, "src/one.rs", &long("secret c")).await;
+        seed_rule(
+            &store,
+            "rule:d",
+            vec![-1.0f32, 0.0, 0.0, 0.0],
+            "src/one.rs",
+            &long("secret d"),
+        )
+        .await;
+        // 256 bytes is 64 tokens: room for rule a, not for b, c or d.
+        let args = serde_json::json!({
+            "namespace": "ns",
+            "query": query,
+            "files": ["src/one.rs"],
+            "max_items": 4,
+            "max_bytes": 256,
+        });
+        let plan = plan_for(&store, args.clone()).await;
+        assert_eq!(item_ids(&plan), vec!["rule:a"], "{plan}");
+        let not_shown = pointers(&plan);
+        let band = |id: &str| {
+            let p = not_shown
+                .iter()
+                .find(|p| p["id"] == id)
+                .unwrap_or_else(|| panic!("{id} is a pointer: {plan}"));
+            assert_pointer_shape(p);
+            assert_eq!(p["file"], "src/one.rs", "{p}");
+            assert_eq!(p["governs"], "file", "{p}");
+            p["match"].as_str().expect("match").to_string()
+        };
+        // b sits on the query exactly as a does. c and d are farther: every
+        // governing rule's distance is read from its stored embedding, so
+        // they are `weaker`, never `none`.
+        assert_eq!(band("rule:b"), "close");
+        for id in ["rule:c", "rule:d"] {
+            assert_eq!(band(id), "weaker", "{id}");
+        }
+
+        let mut text_args = args;
+        text_args["format"] = serde_json::json!("text");
+        let embedder: Arc<dyn Embedder> = Arc::new(LocalStubEmbedder);
+        let text = handle_context_plan(&text_args, embedder, store.clone()).await;
+        assert!(text.contains("short rule a"), "{text}");
+        for id in ["rule:b", "rule:c", "rule:d"] {
+            let line = text
+                .lines()
+                .find(|l| l.contains(id))
+                .unwrap_or_else(|| panic!("{id} line: {text}"));
+            assert!(line.contains("not shown"), "{line}");
+            assert!(line.contains("neurostrata_get_memory"), "{line}");
+        }
+        assert!(!text.contains("secret"), "{text}");
+    }
+
+    /// `truncation` is true when a governing rule is only a pointer, even
+    /// when no search hit was cut; with room for every rule there are no
+    /// pointers, `not_shown` is an empty list and nothing is truncated.
+    #[tokio::test]
+    async fn context_plan_reports_truncation_when_a_rule_is_a_pointer() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let store = test_store(&tmp).await;
+        for i in 0..2 {
+            seed_rule(
+                &store,
+                &format!("rule:{i}"),
+                vec![0.1f32; 4],
+                "src/one.rs",
+                &format!("rule {i}"),
+            )
+            .await;
+        }
+        let args = |max_items: u64| {
+            serde_json::json!({
+                "namespace": "ns",
+                "query": "rule",
+                "files": ["src/one.rs"],
+                "max_items": max_items,
+            })
+        };
+        let plan = plan_for(&store, args(1)).await;
+        assert_eq!(item_ids(&plan).len(), 1, "{plan}");
+        assert_eq!(pointers(&plan).len(), 1, "{plan}");
+        assert_eq!(plan["truncation"], true, "{plan}");
+
+        let plan = plan_for(&store, args(5)).await;
+        assert_eq!(item_ids(&plan).len(), 2, "{plan}");
+        assert!(pointers(&plan).is_empty(), "{plan}");
+        assert_eq!(plan["truncation"], false, "{plan}");
+    }
+
+    /// Stores one memory of `memory_type` with `metadata`.
+    async fn seed_typed(
+        store: &Arc<dyn VectorStore>,
+        id: &str,
+        vector: Vec<f32>,
+        memory_type: &str,
+        metadata: serde_json::Value,
+        content: &str,
+    ) {
+        store
+            .upsert(
+                "ns",
+                id,
+                vector,
+                crate::traits::MemoryPayload {
+                    content: content.to_string(),
+                    user_id: "test".to_string(),
+                    memory_type: memory_type.to_string(),
+                    agent_name: None,
+                    location: String::new(),
+                    location_lines: String::new(),
+                    metadata,
+                },
+            )
+            .await
+            .unwrap_or_else(|e| panic!("upsert {id}: {e}"));
+    }
+
+    fn item_types(plan: &serde_json::Value) -> Vec<String> {
+        plan["items"]
+            .as_array()
+            .expect("items array")
+            .iter()
+            .filter_map(|it| it["memory_type"].as_str().map(String::from))
+            .collect()
+    }
+
+    fn has_item(plan: &serde_json::Value, id: &str) -> bool {
+        plan["items"]
+            .as_array()
+            .expect("items array")
+            .iter()
+            .any(|it| it["id"] == id)
+    }
+
+    /// A file touch carries no query, and an empty query embeds to the same
+    /// vector on every call, so a search would serve the same rows to every
+    /// file. Without a query the plan runs no search: it holds the file's
+    /// governing rules plus its governing facts, never ingested code or
+    /// document rows and never a rule that governs another file or none,
+    /// however near the empty query's vector they sit.
+    #[tokio::test]
+    async fn context_plan_without_a_query_holds_only_what_governs_the_files() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let store = test_store(&tmp).await;
+        let empty = LocalStubEmbedder.embed("").await.expect("embed");
+        let far = vec![-1.0f32, 0.0, 0.0, 0.0];
+        seed_rule(&store, "rule:mine", far.clone(), "src/one.rs", "my rule").await;
+        seed_rule(
+            &store,
+            "rule:other",
+            empty.clone(),
+            "src/two.rs",
+            "other rule",
+        )
+        .await;
+        let none = serde_json::json!({});
+        let governs_one = serde_json::json!({"governs": ["src/one.rs"]});
+        seed_typed(
+            &store,
+            "rule:nowhere",
+            empty.clone(),
+            "rule",
+            none.clone(),
+            "loose rule",
+        )
+        .await;
+        seed_typed(&store, "fact:mine", far, "fact", governs_one, "my fact").await;
+        seed_typed(
+            &store,
+            "code:near",
+            empty.clone(),
+            "code_ast",
+            none.clone(),
+            "fn near()",
+        )
+        .await;
+        seed_typed(
+            &store,
+            "doc:near",
+            empty,
+            "doc_section",
+            none,
+            "near section",
+        )
+        .await;
+        // Related to the file, not governing it: the file lookup returns it
+        // with the RELATES_TO match kind.
+        let related = serde_json::json!({"related_to": ["ns::src/one.rs"]});
+        seed_typed(
+            &store,
+            "fact:related",
+            vec![-1.0f32, 0.0, 0.0, 0.0],
+            "fact",
+            related,
+            "related fact",
+        )
+        .await;
+        // Cites the file without a link: a citation is not governance, but
+        // it is no RELATES_TO match either, so it stays as a fill item.
+        let cites_one = serde_json::json!({"refs": [{"file": "src/one.rs"}]});
+        seed_typed(
+            &store,
+            "fact:cites",
+            vec![-1.0f32, 0.0, 0.0, 0.0],
+            "fact",
+            cites_one,
+            "citing fact",
+        )
+        .await;
+        let ls = crate::traits::VectorStore::as_any(store.as_ref())
+            .downcast_ref::<crate::store::LadybugStore>()
+            .expect("ladybug store");
+        let lookup = ls
+            .memories_for_file(
+                "ns",
+                None,
+                "src/one.rs",
+                None,
+                true,
+                &["fact".to_string()],
+                &[],
+                20,
+            )
+            .await
+            .expect("file lookup");
+        assert!(
+            lookup.iter().any(|hit| hit.id == "fact:related"
+                && hit.match_kind == crate::graph_read::memories_for_file::GraphMatchKind::Related),
+            "{lookup:?}"
+        );
+        for query in [None, Some(""), Some("   ")] {
+            let mut args = serde_json::json!({
+                "namespace": "ns",
+                "files": ["src/one.rs"],
+                "max_items": 10,
+            });
+            if let Some(query) = query {
+                args["query"] = serde_json::json!(query);
+            }
+            let plan = plan_for(&store, args).await;
+            let types = item_types(&plan);
+            assert!(
+                !types.iter().any(|t| t == "code_ast" || t == "doc_section"),
+                "query={query:?} {plan}"
+            );
+            assert_eq!(item_ids(&plan), vec!["rule:mine"], "query={query:?} {plan}");
+            assert!(has_item(&plan, "fact:mine"), "query={query:?} {plan}");
+            assert!(!has_item(&plan, "fact:related"), "query={query:?} {plan}");
+            assert!(has_item(&plan, "fact:cites"), "query={query:?} {plan}");
+            assert!(pointers(&plan).is_empty(), "query={query:?} {plan}");
+        }
+    }
+
+    /// With a query, search hits fill what the governing rules leave, but
+    /// ingested code and document rows only when the caller sets
+    /// `include_code_ast`.
+    #[tokio::test]
+    async fn context_plan_with_a_query_sends_code_and_doc_rows_only_when_asked() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let store = test_store(&tmp).await;
+        let query = "parser";
+        let q = LocalStubEmbedder.embed(query).await.expect("embed");
+        let none = serde_json::json!({});
+        seed_rule(
+            &store,
+            "rule:mine",
+            vec![-1.0f32, 0.0, 0.0, 0.0],
+            "src/one.rs",
+            "my rule",
+        )
+        .await;
+        // The fact is near the query but clearly farther than the code rows,
+        // so a search that let code rows in would rank them all above it.
+        seed_typed(
+            &store,
+            "fact:near",
+            vec![q[0], q[1], 0.0, 0.0],
+            "fact",
+            none.clone(),
+            "parser fact",
+        )
+        .await;
+        seed_typed(
+            &store,
+            "code:near",
+            q.clone(),
+            "code_ast",
+            none.clone(),
+            "fn parser()",
+        )
+        .await;
+        seed_typed(
+            &store,
+            "doc:near",
+            q.clone(),
+            "doc_section",
+            none.clone(),
+            "parser section",
+        )
+        .await;
+        // More code rows on the query than the plan has slots: filtered only
+        // after the search, they would take every search slot and keep the
+        // fact out. The include_code_ast run below shows that they do.
+        for i in 0..12 {
+            let id = format!("code:more:{i:02}");
+            seed_typed(
+                &store,
+                &id,
+                q.clone(),
+                "code_ast",
+                none.clone(),
+                "fn parse()",
+            )
+            .await;
+        }
+        let args = |include: Option<bool>| {
+            let mut args = serde_json::json!({
+                "namespace": "ns",
+                "query": query,
+                "files": ["src/one.rs"],
+                "max_items": 4,
+            });
+            if let Some(include) = include {
+                args["include_code_ast"] = serde_json::json!(include);
+            }
+            args
+        };
+        for include in [None, Some(false)] {
+            let plan = plan_for(&store, args(include)).await;
+            let types = item_types(&plan);
+            assert!(
+                !types.iter().any(|t| t == "code_ast" || t == "doc_section"),
+                "include={include:?} {plan}"
+            );
+            assert!(has_item(&plan, "fact:near"), "include={include:?} {plan}");
+            assert!(has_item(&plan, "rule:mine"), "include={include:?} {plan}");
+        }
+        let plan = plan_for(&store, args(Some(true))).await;
+        assert!(item_types(&plan).iter().any(|t| t == "code_ast"), "{plan}");
+        assert!(!has_item(&plan, "fact:near"), "{plan}");
+        let mut roomy = args(Some(true));
+        roomy["max_items"] = serde_json::json!(20);
+        let plan = plan_for(&store, roomy).await;
+        assert!(has_item(&plan, "code:near"), "{plan}");
+        assert!(has_item(&plan, "doc:near"), "{plan}");
+        assert!(has_item(&plan, "rule:mine"), "{plan}");
+    }
+
+    /// Every governing rule is ranked by its distance to the query, not only
+    /// the ones inside the plan's search hits. Here a fact takes the only
+    /// search slot, yet the folder rule nearest the query is sent whole ahead
+    /// of the file's own rules, and the rules left out carry a real band.
+    /// When the nearest rule does not fit, its pointer is `close`.
+    #[tokio::test]
+    async fn context_plan_ranks_governing_rules_outside_the_search_hits_by_query() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let store = test_store(&tmp).await;
+        let query = "podman";
+        let q = LocalStubEmbedder.embed(query).await.expect("embed");
+        // The fact sits on the query and takes the single search slot.
+        store
+            .upsert(
+                "ns",
+                "fact:hit",
+                q.clone(),
+                crate::traits::MemoryPayload {
+                    content: "a fact on the query".to_string(),
+                    user_id: "test".to_string(),
+                    memory_type: "fact".to_string(),
+                    agent_name: None,
+                    location: String::new(),
+                    location_lines: String::new(),
+                    metadata: serde_json::json!({}),
+                },
+            )
+            .await
+            .expect("upsert fact");
+        let near: Vec<f32> = q.iter().map(|x| x * 1.05).collect();
+        for i in 0..2 {
+            seed_rule(
+                &store,
+                &format!("rule:file:{i}"),
+                vec![-1.0f32, 0.5, 0.0, 0.0],
+                "src/one.rs",
+                &format!("file rule {i}"),
+            )
+            .await;
+        }
+        seed_rule(&store, "rule:near", near.clone(), "src/", "use podman").await;
+        let args = serde_json::json!({
+            "namespace": "ns",
+            "query": query,
+            "files": ["src/one.rs"],
+            "max_items": 1,
+        });
+        let plan = plan_for(&store, args).await;
+        assert_eq!(item_ids(&plan), vec!["rule:near"], "{plan}");
+        let not_shown = pointers(&plan);
+        assert_eq!(not_shown.len(), 2, "{plan}");
+        for pointer in &not_shown {
+            assert_eq!(pointer["match"], "weaker", "{pointer}");
+        }
+
+        // Too big to fit: the nearest rule becomes a `close` pointer and
+        // ranks first in its file.
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let store = test_store(&tmp).await;
+        seed_rule(
+            &store,
+            "rule:file:0",
+            vec![-1.0f32, 0.5, 0.0, 0.0],
+            "src/one.rs",
+            "small",
+        )
+        .await;
+        seed_rule(
+            &store,
+            "rule:near",
+            near,
+            "src/",
+            &format!("use podman {}", "x".repeat(1000)),
+        )
+        .await;
+        let plan = plan_for(
+            &store,
+            serde_json::json!({
+                "namespace": "ns",
+                "query": query,
+                "files": ["src/one.rs"],
+                "max_items": 4,
+                "max_bytes": 256,
+            }),
+        )
+        .await;
+        assert_eq!(item_ids(&plan), vec!["rule:file:0"], "{plan}");
+        let near = pointers(&plan)
+            .into_iter()
+            .find(|p| p["id"] == "rule:near")
+            .unwrap_or_else(|| panic!("near rule is a pointer: {plan}"));
+        assert_eq!(near["match"], "close", "{near}");
+        assert_eq!(near["query_rank"], "1 of 2", "{near}");
+    }
+
+    /// A governing rule that `exclude_stale` dropped from the search hits
+    /// does not come back through the file lookup, neither whole nor as a
+    /// pointer.
+    #[tokio::test]
+    async fn context_plan_exclude_stale_keeps_stale_governing_rules_out() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let store = test_store(&tmp).await;
+        let governed = tmp.path().join("one.rs");
+        std::fs::write(&governed, "pub fn one() {}\n").expect("write governed file");
+        let query = "rule";
+        let q = LocalStubEmbedder.embed(query).await.expect("embed");
+        // The stored hash no longer matches the file on disk: stale.
+        store
+            .upsert(
+                "ns",
+                "rule:stale",
+                q,
+                crate::traits::MemoryPayload {
+                    content: "stale rule".to_string(),
+                    user_id: "test".to_string(),
+                    memory_type: "rule".to_string(),
+                    agent_name: None,
+                    location: "src/one.rs".to_string(),
+                    location_lines: String::new(),
+                    metadata: serde_json::json!({
+                        "governs": ["src/one.rs"],
+                        "file_path": governed.to_string_lossy(),
+                        "file_sha256": "0".repeat(64),
+                    }),
+                },
+            )
+            .await
+            .expect("upsert stale rule");
+        seed_rule(
+            &store,
+            "rule:fresh",
+            vec![-1.0f32, 0.0, 0.0, 0.0],
+            "src/one.rs",
+            "fresh rule",
+        )
+        .await;
+        let args = |exclude_stale: bool| {
+            serde_json::json!({
+                "namespace": "ns",
+                "query": query,
+                "files": ["src/one.rs"],
+                "max_items": 1,
+                "exclude_stale": exclude_stale,
+            })
+        };
+        let plan = plan_for(&store, args(false)).await;
+        assert_eq!(item_ids(&plan), vec!["rule:stale"], "{plan}");
+
+        let plan = plan_for(&store, args(true)).await;
+        assert_eq!(item_ids(&plan), vec!["rule:fresh"], "{plan}");
+        assert!(
+            !pointers(&plan).iter().any(|p| p["id"] == "rule:stale"),
+            "{plan}"
+        );
+    }
+
+    /// A stale governing rule the search did not return is judged by the
+    /// file lookup the same way: left out under `exclude_stale`.
+    #[tokio::test]
+    async fn context_plan_exclude_stale_judges_rules_only_the_lookup_found() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let store = test_store(&tmp).await;
+        let governed = tmp.path().join("one.rs");
+        std::fs::write(
+            &governed,
+            "pub fn one() {}
+",
+        )
+        .expect("write governed file");
+        let query = "rule";
+        let q = LocalStubEmbedder.embed(query).await.expect("embed");
+        seed_rule(&store, "rule:fresh", q, "src/one.rs", "fresh rule").await;
+        store
+            .upsert(
+                "ns",
+                "rule:stale",
+                vec![-1.0f32, 0.0, 0.0, 0.0],
+                crate::traits::MemoryPayload {
+                    content: "stale rule".to_string(),
+                    user_id: "test".to_string(),
+                    memory_type: "rule".to_string(),
+                    agent_name: None,
+                    location: "src/one.rs".to_string(),
+                    location_lines: String::new(),
+                    metadata: serde_json::json!({
+                        "governs": ["src/one.rs"],
+                        "file_path": governed.to_string_lossy(),
+                        "file_sha256": "0".repeat(64),
+                    }),
+                },
+            )
+            .await
+            .expect("upsert stale rule");
+        let args = |exclude_stale: bool| {
+            serde_json::json!({
+                "namespace": "ns",
+                "query": query,
+                "files": ["src/one.rs"],
+                "max_items": 1,
+                "exclude_stale": exclude_stale,
+            })
+        };
+        let plan = plan_for(&store, args(false)).await;
+        assert_eq!(item_ids(&plan), vec!["rule:fresh"], "{plan}");
+        assert!(
+            pointers(&plan).iter().any(|p| p["id"] == "rule:stale"),
+            "{plan}"
+        );
+
+        let plan = plan_for(&store, args(true)).await;
+        assert_eq!(item_ids(&plan), vec!["rule:fresh"], "{plan}");
+        assert!(pointers(&plan).is_empty(), "{plan}");
+    }
+
+    /// The store returns at most MAX_LIMIT memories per file. When more
+    /// rules govern a file than that, the plan says it was cut instead of
+    /// looking complete.
+    #[tokio::test]
+    async fn context_plan_reports_governing_rules_past_the_store_limit() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let store = test_store(&tmp).await;
+        let total = crate::graph_read::memories_for_file::MAX_LIMIT + 1;
+        for i in 0..total {
+            seed_rule(
+                &store,
+                &format!("rule:gov:{i:02}"),
+                vec![0.1f32; 4],
+                "src/one.rs",
+                &format!("governing rule {i}"),
+            )
+            .await;
+        }
+        let plan = plan_for(
+            &store,
+            serde_json::json!({
+                "namespace": "ns",
+                "query": "rule",
+                "files": ["src/one.rs"],
+                "max_items": 1,
+            }),
+        )
+        .await;
+        // One slot: the search can add at most one rule, and only as a cut
+        // candidate, so every rule seen came through the file lookup. Its
+        // full page of 20 reaches the planner; the rule past it is missing,
+        // and the plan says so.
+        assert_eq!(item_ids(&plan).len(), 1, "{plan}");
+        assert_eq!(
+            pointers(&plan).len(),
+            crate::graph_read::memories_for_file::MAX_LIMIT - 1,
+            "{plan}"
+        );
+        assert_eq!(plan["truncation"], true, "{plan}");
+    }
+
+    /// Two worktrees of one project can hold different rules for the same
+    /// file. `project_root` pins each requested file to the caller's
+    /// worktree, as it does on neurostrata_memories_for_file.
+    #[tokio::test]
+    async fn context_plan_files_resolve_against_the_callers_worktree() {
+        use crate::traits::{MemoryPayload, VectorStore};
+        use std::sync::Arc;
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let store: Arc<dyn VectorStore> = Arc::new(
+            crate::store::LadybugStore::for_testing(tmp.path().join("db"), 4).expect("open"),
+        );
+        store.init("ns").await.expect("init ns");
+        let root_a = tmp.path().join("wt-a");
+        let root_b = tmp.path().join("wt-b");
+        for root in [&root_a, &root_b] {
+            std::fs::create_dir_all(root.join("src")).expect("create src dir");
+            std::fs::write(root.join("src/one.rs"), "pub fn one() {}\n").expect("write one.rs");
+        }
+        let key_a = crate::parser::ingest::source_key_for(&root_a);
+        let key_b = crate::parser::ingest::source_key_for(&root_b);
+        assert_ne!(key_a, key_b);
+
+        let embedder: Arc<dyn Embedder> = Arc::new(LocalStubEmbedder);
+        let query = "fact";
+        let query_vector = embedder.embed(query).await.expect("embed query");
+        // Each worktree's ingest made its own generation of src/one.rs, and
+        // each holds a rule governing its own copy of the file.
+        let file_a = crate::parser::ingest::generation_scoped_id("ns", 1, "src/one.rs");
+        let file_b = crate::parser::ingest::generation_scoped_id("ns", 2, "src/one.rs");
+        let rule_a = "rule:worktree-a".to_string();
+        let rule_b = "rule:worktree-b".to_string();
+        let mut seed: Vec<(String, &str, Vec<f32>, serde_json::Value, &str)> = vec![
+            (
+                file_a.clone(),
+                "file",
+                vec![0.0f32; 4],
+                serde_json::json!({}),
+                "src/one.rs",
+            ),
+            (
+                file_b.clone(),
+                "file",
+                vec![0.0f32; 4],
+                serde_json::json!({}),
+                "src/one.rs",
+            ),
+            (
+                rule_a.clone(),
+                "rule",
+                vec![0.1f32; 4],
+                serde_json::json!({"governs": [file_a]}),
+                "",
+            ),
+            (
+                rule_b.clone(),
+                "rule",
+                vec![0.1f32; 4],
+                serde_json::json!({"governs": [file_b]}),
+                "",
+            ),
+        ];
+        // Facts on the query vector take every search slot, so a rule can
+        // only enter the plan through the per-file lookup.
+        for i in 0..3 {
+            seed.push((
+                format!("fact:hit:{i}"),
+                "fact",
+                query_vector.clone(),
+                serde_json::json!({}),
+                "",
+            ));
+        }
+        for (id, memory_type, vector, metadata, location) in seed {
+            store
+                .upsert(
+                    "ns",
+                    &id,
+                    vector,
+                    MemoryPayload {
+                        content: format!("content of {id}"),
+                        user_id: "test".to_string(),
+                        memory_type: memory_type.to_string(),
+                        agent_name: None,
+                        location: location.to_string(),
+                        location_lines: String::new(),
+                        metadata,
+                    },
+                )
+                .await
+                .expect("upsert seed");
+        }
+        store
+            .publish_generation("ns", &key_a, 1)
+            .await
+            .expect("publish worktree a");
+        store
+            .publish_generation("ns", &key_b, 2)
+            .await
+            .expect("publish worktree b");
+
+        let result = handle_context_plan(
+            &serde_json::json!({
+                "namespace": "ns",
+                "query": query,
+                "files": ["src/one.rs"],
+                // The older worktree: a lookup that fell back to the newest
+                // generation would return worktree b's rule instead.
+                "project_root": root_a.to_string_lossy(),
+                "max_items": 2,
+            }),
+            embedder.clone(),
+            store.clone(),
+        )
+        .await;
+        let plan: serde_json::Value = serde_json::from_str(&result).expect("plan json");
+        let ids: Vec<&str> = plan["items"]
+            .as_array()
+            .expect("items array")
+            .iter()
+            .filter_map(|it| it["id"].as_str())
+            .collect();
+        assert!(ids.contains(&rule_a.as_str()), "caller's rule: ids={ids:?}");
+        assert!(
+            !ids.contains(&rule_b.as_str()),
+            "other worktree's rule: ids={ids:?}"
+        );
+        let not_shown = plan
+            .get("not_shown")
+            .map(|v| v.to_string())
+            .unwrap_or_default();
+        assert!(
+            !not_shown.contains(rule_b.as_str()),
+            "other worktree's rule as a pointer: {not_shown}"
+        );
+    }
+
+    /// Measures what ranking every governing rule by query distance adds:
+    /// one `embedding_distances` read for 5 files x 20 rules, in a store of
+    /// 1,100 memories. Run with `--ignored --nocapture`.
+    #[ignore]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn context_plan_rule_distance_cost_100_rules() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let store = test_store(&tmp).await;
+        let mut ids = Vec::new();
+        for file in 0..5 {
+            for i in 0..20 {
+                let id = format!("rule:{file}:{i}");
+                let v = vec![file as f32 + 0.5, i as f32 + 0.25, 1.5, 2.5];
+                seed_rule(&store, &id, v, &format!("src/f{file}.rs"), &id).await;
+                ids.push(id);
+            }
+        }
+        for i in 0..1000 {
+            store
+                .upsert(
+                    "ns",
+                    &format!("fact:{i}"),
+                    vec![i as f32 + 0.5, 3.5, 0.25, 1.25],
+                    crate::traits::MemoryPayload {
+                        content: format!("background fact {i}"),
+                        user_id: "test".to_string(),
+                        memory_type: "fact".to_string(),
+                        agent_name: None,
+                        location: String::new(),
+                        location_lines: String::new(),
+                        metadata: serde_json::json!({}),
+                    },
+                )
+                .await
+                .expect("upsert fact");
+        }
+        let ls = crate::traits::VectorStore::as_any(store.as_ref())
+            .downcast_ref::<crate::store::LadybugStore>()
+            .expect("ladybug store");
+        let q = LocalStubEmbedder.embed("rule").await.expect("embed");
+        let mut samples = Vec::new();
+        for _ in 0..30 {
+            let start = std::time::Instant::now();
+            let distances = ls
+                .embedding_distances("ns", &ids, &q)
+                .await
+                .expect("distances");
+            samples.push(start.elapsed().as_secs_f64() * 1000.0);
+            assert_eq!(distances.len(), ids.len());
+        }
+        samples.sort_by(f64::total_cmp);
+        let files: Vec<String> = (0..5).map(|f| format!("src/f{f}.rs")).collect();
+        let mut plans = Vec::new();
+        for _ in 0..10 {
+            let start = std::time::Instant::now();
+            plan_for(
+                &store,
+                serde_json::json!({"namespace": "ns", "query": "rule", "files": files}),
+            )
+            .await;
+            plans.push(start.elapsed().as_secs_f64() * 1000.0);
+        }
+        plans.sort_by(f64::total_cmp);
+        // The per-file lookup the plan already made, at the old per-file
+        // limit (max_items, default 10) and at the store's 20.
+        let types: Vec<String> = crate::graph_read::memories_for_file::DEFAULT_MEMORY_TYPES
+            .iter()
+            .map(|t| t.to_string())
+            .collect();
+        let mut lookups = Vec::new();
+        for limit in [10usize, 20] {
+            let mut runs = Vec::new();
+            for _ in 0..5 {
+                let start = std::time::Instant::now();
+                for file in &files {
+                    ls.memories_for_file_forms(
+                        "ns",
+                        None,
+                        std::slice::from_ref(file),
+                        None,
+                        true,
+                        &types,
+                        &[],
+                        limit,
+                    )
+                    .await
+                    .expect("lookup");
+                }
+                runs.push(start.elapsed().as_secs_f64() * 1000.0);
+            }
+            runs.sort_by(f64::total_cmp);
+            lookups.push(runs[runs.len() / 2]);
+        }
+        println!(
+            "rule distances, 100 ids: median {:.2} ms, max {:.2} ms; whole plan, 5 files: median {:.2} ms; 5 file lookups: limit 10 {:.2} ms, limit 20 {:.2} ms",
+            samples[samples.len() / 2],
+            samples[samples.len() - 1],
+            plans[plans.len() / 2],
+            lookups[0],
+            lookups[1]
+        );
     }
 
     #[ignore]
@@ -24675,19 +33016,19 @@ mod context_plan_tests {
             })
         );
 
-        let _instrumentation = super::context_plan_benchmark_instrumentation::enable();
         let mut measured_ms = Vec::with_capacity(MEASURED_ITERATIONS);
         let mut expected_counts: Option<serde_json::Value> = None;
         for iteration in 0..(WARMUP_ITERATIONS + MEASURED_ITERATIONS) {
-            super::context_plan_benchmark_instrumentation::begin_request();
             let started = Instant::now();
-            let result =
-                handle_context_plan(&arguments, embedder.clone(), vector_store.clone()).await;
+            let (result, measured) = super::context_plan_benchmark_instrumentation::measure(
+                handle_context_plan(&arguments, embedder.clone(), vector_store.clone()),
+            )
+            .await;
             let elapsed_ms = started.elapsed().as_secs_f64() * 1_000.0;
-            let counts = super::context_plan_benchmark_instrumentation::snapshot();
+            let counts = measured.snapshot;
             let plan: serde_json::Value = serde_json::from_str(&result).expect("plan JSON");
             assert!(plan["items"].is_array(), "context plan must contain items");
-            let enriched = super::context_plan_benchmark_instrumentation::logical_files_enriched();
+            let enriched = measured.logical_files_enriched;
             let missing: Vec<&String> = logical_files
                 .iter()
                 .filter(|path| !enriched.contains(*path))
@@ -24695,9 +33036,12 @@ mod context_plan_tests {
             if !missing.is_empty() {
                 use crate::traits::GraphRead;
                 for path in &missing {
-                    let (_lookup, forms) = lookup_path_for(&vector_store, NAMESPACE, path, None)
-                        .await
-                        .expect("benchmark diagnostic lookup_path_for");
+                    let marker = lookup_marker(&vector_store, NAMESPACE, path).await;
+                    let (_lookup, forms) =
+                        lookup_path_for(&vector_store, NAMESPACE, path, None, &marker)
+                            .await
+                            .0
+                            .expect("benchmark diagnostic lookup_path_for");
                     for form in forms {
                         let hits = store
                             .memories_for_file(
@@ -24730,9 +33074,8 @@ mod context_plan_tests {
             assert!(counts["store_memory_multiform_ops_per_request"]
                 .as_u64()
                 .is_some_and(|count| count > 0));
-            assert!(counts["bridge_enrichment_passes_per_request"]
-                .as_u64()
-                .is_some_and(|count| count > 0));
+            // A plan never carries conceptual bridges, so it reads none.
+            assert_eq!(counts["bridge_enrichment_passes_per_request"], 0);
             if let Some(expected) = &expected_counts {
                 assert_eq!(&counts, expected, "invocation counts must be deterministic");
             } else {
@@ -24782,9 +33125,9 @@ mod context_plan_tests {
         let args_json =
             serde_json::json!({"namespace":"test","max_items":2,"format":"json","query":"test"});
         let embedder = Arc::new(LocalStubEmbedder);
+        let dir = tempfile::tempdir().expect("temp dir");
         let store: Arc<dyn crate::traits::VectorStore> = Arc::new(
-            crate::store::LadybugStore::for_testing(std::env::temp_dir().join("plan-test"), 4)
-                .expect("open"),
+            crate::store::LadybugStore::for_testing(dir.path().join("db"), 4).expect("open"),
         );
         store.init("test").await.unwrap();
         let seed = vec![0.1f32; 4];
@@ -24822,12 +33165,9 @@ mod context_plan_tests {
     async fn test_handle_context_plan_honors_legacy_and_token_key_aliases() {
         use crate::traits::MemoryPayload;
         let embedder = Arc::new(LocalStubEmbedder);
+        let dir = tempfile::tempdir().expect("temp dir");
         let store: Arc<dyn crate::traits::VectorStore> = Arc::new(
-            crate::store::LadybugStore::for_testing(
-                std::env::temp_dir().join("plan-alias-test"),
-                4,
-            )
-            .expect("open"),
+            crate::store::LadybugStore::for_testing(dir.path().join("db"), 4).expect("open"),
         );
         store.init("test").await.unwrap();
         let seed = vec![0.1f32; 4];
@@ -24861,14 +33201,14 @@ mod context_plan_tests {
         };
         // Legacy key names from the original schema.
         let legacy = handle_context_plan(
-            &serde_json::json!({"namespace":"test","turn_used": 1_000_000_000u64, "session_used": 1_000_000_000u64}),
+            &serde_json::json!({"namespace":"test","query":"alias seed memory","turn_used": 1_000_000_000u64, "session_used": 1_000_000_000u64}),
             embedder.clone(),
             store.clone(),
         )
         .await;
         // Token-named keys from the newer schema.
         let token_keys = handle_context_plan(
-            &serde_json::json!({"namespace":"test","turn_tokens_used": 1_000_000_000u64, "session_tokens_used": 1_000_000_000u64}),
+            &serde_json::json!({"namespace":"test","query":"alias seed memory","turn_tokens_used": 1_000_000_000u64, "session_tokens_used": 1_000_000_000u64}),
             embedder.clone(),
             store.clone(),
         )
@@ -24967,7 +33307,9 @@ mod context_plan_tests {
         }
 
         let proj_root = tmp_dir.join("repo");
-        std::fs::create_dir_all(&proj_root).unwrap();
+        // A marked project: on Windows the temp folder is under the home
+        // folder, where an unmarked folder is never a project root.
+        std::fs::create_dir_all(proj_root.join(".NeuroStrata")).unwrap();
         let text = handle_get_snapshot(
             serde_json::json!({
                 "namespace": "probe",
@@ -25012,6 +33354,442 @@ mod context_plan_tests {
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 
+    /// A session that holds no task is shown none: the folder's latest task
+    /// is another session's, and no line offers it as a fallback.
+    #[tokio::test]
+    async fn snapshot_names_no_task_to_a_session_holding_nothing() {
+        use crate::traits::MemoryPayload;
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root = dunce::canonicalize(tmp.path()).unwrap().join("repo");
+        std::fs::create_dir_all(root.join(".NeuroStrata")).unwrap();
+        let store: Arc<dyn crate::traits::VectorStore> = Arc::new(
+            crate::store::LadybugStore::for_testing(tmp.path().join("db"), 4)
+                .expect("open temp database"),
+        );
+        store.init("probe").await.expect("init namespace");
+        store
+            .upsert(
+                "probe",
+                "task-a",
+                vec![0.1f32; 4],
+                MemoryPayload {
+                    content: "session A's work".to_string(),
+                    user_id: "tester".to_string(),
+                    memory_type: "task".to_string(),
+                    agent_name: None,
+                    location: String::new(),
+                    location_lines: String::new(),
+                    metadata: serde_json::json!({ "task": {
+                        "status": "in_progress",
+                        "title": "session A's work",
+                        "session_id": "ses-a",
+                        "worktree": root.to_string_lossy(),
+                        "updated_at": crate::task::machine::timestamp(),
+                    }}),
+                },
+            )
+            .await
+            .expect("seed task");
+
+        let snapshot = |session: Option<&str>| {
+            let mut args = serde_json::json!({
+                "namespace": "probe",
+                "project_root": root.to_string_lossy(),
+            });
+            if let Some(s) = session {
+                args["session_id"] = serde_json::json!(s);
+            }
+            handle_get_snapshot(args, store.clone())
+        };
+        let other = snapshot(Some("ses-new")).await.expect("snapshot");
+        assert!(!other.contains("Active task: task-a"), "{other}");
+        assert!(!other.contains("held by another session"), "{other}");
+        let file = std::fs::read_to_string(root.join(".NeuroStrata/active_session.json"))
+            .unwrap_or_default();
+        let sessions = serde_json::from_str::<serde_json::Value>(&file)
+            .ok()
+            .and_then(|f| f.get("sessions").cloned());
+        assert!(
+            sessions.as_ref().and_then(|s| s.get("ses-new")).is_none(),
+            "{file}"
+        );
+    }
+
+    /// A snapshot seeded with in-progress tasks in `root`, each with a claim
+    /// object `(id, holder session, ended, handoff note)`.
+    async fn handoff_snapshot_store(
+        root: &std::path::Path,
+        tasks: &[(&str, &str, bool, &str)],
+    ) -> Arc<dyn crate::traits::VectorStore> {
+        use crate::traits::MemoryPayload;
+        let store: Arc<dyn crate::traits::VectorStore> = Arc::new(
+            crate::store::LadybugStore::for_testing(root.parent().unwrap().join("db"), 4)
+                .expect("open temp database"),
+        );
+        store.init("probe").await.expect("init namespace");
+        let now = crate::task::machine::timestamp();
+        for (id, session, ended, note) in tasks {
+            let mut task = serde_json::Map::new();
+            task.insert("status".into(), serde_json::json!("in_progress"));
+            task.insert("updated_at".into(), serde_json::json!(now));
+            task.insert(
+                "history".into(),
+                serde_json::json!([{ "from": "in_progress", "to": "in_progress",
+                    "at": now, "by": "agent", "session": session, "note": note }]),
+            );
+            let mut c = crate::task::claim::Claim {
+                holder: crate::task::claim::Holder {
+                    session_id: session.to_string(),
+                    agent_id: None,
+                },
+                worktree: Some(root.to_string_lossy().into_owned()),
+                branch: None,
+                claimed_at: Some(now.clone()),
+                seen_at: Some(now.clone()),
+                ended: None,
+                history: vec![],
+                legacy: false,
+                corrupt_downgraded: false,
+            };
+            if *ended {
+                crate::task::claim::end_claim(
+                    &mut c,
+                    crate::task::claim::EndReason::SessionEnded,
+                    &now,
+                    None,
+                    None,
+                );
+            }
+            crate::task::claim::write_claim(&mut task, &c, Some("agent"));
+            store
+                .upsert(
+                    "probe",
+                    id,
+                    vec![0.1f32; 4],
+                    MemoryPayload {
+                        content: format!("title {id}"),
+                        user_id: "tester".to_string(),
+                        memory_type: "task".to_string(),
+                        agent_name: None,
+                        location: String::new(),
+                        location_lines: String::new(),
+                        metadata: serde_json::json!({ "task": serde_json::Value::Object(task) }),
+                    },
+                )
+                .await
+                .expect("seed task");
+        }
+        store
+    }
+
+    async fn snapshot_handoffs(
+        store: &Arc<dyn crate::traits::VectorStore>,
+        root: &std::path::Path,
+        session: &str,
+    ) -> Vec<serde_json::Value> {
+        let text = handle_get_snapshot(
+            serde_json::json!({
+                "namespace": "probe",
+                "project_root": root.to_string_lossy(),
+                "session_id": session,
+            }),
+            store.clone(),
+        )
+        .await
+        .expect("snapshot");
+        let line = text
+            .lines()
+            .find_map(|l| l.strip_prefix("handoffs: "))
+            .unwrap_or_else(|| panic!("no handoffs line: {text}"));
+        serde_json::from_str::<Vec<serde_json::Value>>(line).unwrap()
+    }
+
+    fn handoff_root() -> (tempfile::TempDir, std::path::PathBuf) {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root = dunce::canonicalize(tmp.path()).unwrap().join("repo");
+        std::fs::create_dir_all(root.join(".NeuroStrata")).unwrap();
+        (tmp, root)
+    }
+
+    /// x3oh: after `/clear` the new session holds its predecessor's task and
+    /// is shown the handoff written there.
+    #[tokio::test]
+    async fn snapshot_shows_the_handoff_the_session_inherited() {
+        let (_tmp, root) = handoff_root();
+        let note = "handoff (clear, 2026-12-08T10:00:00Z): status in_progress.";
+        let store = handoff_snapshot_store(&root, &[("task-a", "ses-new", false, note)]).await;
+        let handoffs = snapshot_handoffs(&store, &root, "ses-new").await;
+        assert_eq!(handoffs.len(), 1, "{handoffs:?}");
+        assert_eq!(handoffs[0]["task_id"], serde_json::json!("task-a"));
+        assert_eq!(handoffs[0]["reason"], serde_json::json!("clear"));
+        assert_eq!(handoffs[0]["note"], serde_json::json!(note));
+        assert_eq!(handoffs[0]["title"], serde_json::json!("title task-a"));
+    }
+
+    #[tokio::test]
+    async fn snapshot_hides_handoffs_of_tasks_another_live_session_holds() {
+        let (_tmp, root) = handoff_root();
+        let note = "handoff (compact, 2026-12-08T10:00:00Z): status in_progress.";
+        let store = handoff_snapshot_store(&root, &[("task-a", "ses-a", false, note)]).await;
+        assert!(snapshot_handoffs(&store, &root, "ses-b").await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn snapshot_shows_handoffs_of_ended_claims() {
+        let (_tmp, root) = handoff_root();
+        let note = "handoff (prompt_input_exit, 2026-12-08T10:00:00Z): status in_progress.";
+        let store = handoff_snapshot_store(&root, &[("task-a", "ses-a", true, note)]).await;
+        let handoffs = snapshot_handoffs(&store, &root, "ses-b").await;
+        assert_eq!(handoffs.len(), 1, "{handoffs:?}");
+        assert_eq!(
+            handoffs[0]["reason"],
+            serde_json::json!("prompt_input_exit")
+        );
+        // A call with no session gets no handoffs field.
+        let text = handle_get_snapshot(
+            serde_json::json!({ "namespace": "probe", "project_root": root.to_string_lossy() }),
+            store.clone(),
+        )
+        .await
+        .unwrap();
+        assert!(!text.contains("handoffs: "), "{text}");
+    }
+
+    /// A snapshot refreshes a detected harness using the namespace the caller
+    /// already resolved, not the daemon's environment.
+    #[tokio::test]
+    async fn snapshot_wires_a_detected_harness_with_its_namespace() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root = dunce::canonicalize(tmp.path())
+            .unwrap()
+            .join("example-project");
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+        std::fs::create_dir_all(root.join(".claude")).unwrap();
+        let store: Arc<dyn crate::traits::VectorStore> = Arc::new(
+            crate::store::LadybugStore::for_testing(tmp.path().join("db"), 4)
+                .expect("open temp database"),
+        );
+        store.init("probe-wire").await.expect("init namespace");
+
+        let _ = handle_get_snapshot(
+            serde_json::json!({
+                "namespace": "probe-wire",
+                "project_root": root.to_string_lossy(),
+            }),
+            store,
+        )
+        .await
+        .expect("snapshot");
+
+        let cfg = std::fs::read_to_string(root.join(".claude/settings.local.json"))
+            .expect("snapshot must wire the detected Claude harness");
+        assert!(cfg.contains("probe-wire"), "{cfg}");
+    }
+
+    /// The task block that get_snapshot writes to active_session.json (and that
+    /// session start quotes) is the block cached on the task row at claim time
+    /// without the rules retired since: archived or superseded rules are left
+    /// out, live ones stay.
+    #[tokio::test]
+    async fn snapshot_writes_task_block_without_rules_retired_after_claim() {
+        use crate::traits::MemoryPayload;
+        let tmp_dir =
+            std::env::temp_dir().join(format!("ns-fresh-task-snap-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let store: Arc<dyn crate::traits::VectorStore> = Arc::new(
+            crate::store::LadybugStore::for_testing(&tmp_dir.join("db"), 4).expect("open"),
+        );
+        store.init("global").await.unwrap();
+        store.init("probe").await.unwrap();
+
+        let payload =
+            |content: &str, memory_type: &str, metadata: serde_json::Value| MemoryPayload {
+                content: content.to_string(),
+                user_id: "kenton".to_string(),
+                memory_type: memory_type.to_string(),
+                agent_name: None,
+                location: String::new(),
+                location_lines: String::new(),
+                metadata,
+            };
+        store
+            .upsert(
+                "probe",
+                "rule-old-deploy",
+                vec![0.1f32; 4],
+                payload("Deploy with the old script.", "rule", serde_json::json!({})),
+            )
+            .await
+            .unwrap();
+        store
+            .upsert(
+                "probe",
+                "rule-old-release",
+                vec![0.1f32; 4],
+                payload(
+                    "Release from the old branch.",
+                    "rule",
+                    serde_json::json!({}),
+                ),
+            )
+            .await
+            .unwrap();
+        store
+            .upsert(
+                "probe",
+                "rule-live-tests",
+                vec![0.1f32; 4],
+                payload(
+                    "Run the tests before a deploy.",
+                    "rule",
+                    serde_json::json!({}),
+                ),
+            )
+            .await
+            .unwrap();
+        store
+            .upsert(
+                "probe",
+                "rule-expiring",
+                vec![0.1f32; 4],
+                payload("Freeze deploys this week.", "rule", serde_json::json!({})),
+            )
+            .await
+            .unwrap();
+        store
+            .upsert(
+                "global",
+                "global-rule-live",
+                vec![0.1f32; 4],
+                payload("Keep commits small.", "rule", serde_json::json!({})),
+            )
+            .await
+            .unwrap();
+
+        // An in-progress task whose cached block was built while the rule was live,
+        // the way task_claim stamps it.
+        let proj_root = tmp_dir.join("repo");
+        // A .git marker: a markerless folder under the home folder gets no session file.
+        std::fs::create_dir_all(proj_root.join(".git")).unwrap();
+        let proj_root_str = proj_root.to_string_lossy().to_string();
+        // get_snapshot binds only a task claimed from this worktree.
+        let mut task = payload(
+            "Fix the deploy",
+            "task",
+            serde_json::json!({ "task": {
+                "status": "in_progress",
+                "session_id": "ses_snap",
+                "worktree": proj_root_str,
+            } }),
+        );
+        let (_hits, cached) =
+            crate::task::build_task_graph_context(&store, "probe", "probe-t1", &[0.1f32; 4], &task)
+                .await;
+        for id in [
+            "rule-old-deploy",
+            "rule-old-release",
+            "rule-expiring",
+            "rule-live-tests",
+            "global-rule-live",
+        ] {
+            assert!(
+                cached.contains(id),
+                "precondition: the claim-time block quotes {id}: {cached}"
+            );
+        }
+        task.metadata["task"]["subagent_prompt_injection"] = serde_json::json!(cached);
+        store
+            .upsert("probe", "probe-t1", vec![0.1f32; 4], task)
+            .await
+            .unwrap();
+
+        // The rule is retired after the claim.
+        let bus = Arc::new(crate::events::ThalamicBus::new(16));
+        let _ = crate::handlers::archive_memory::handle_archive_memory(
+            serde_json::json!({ "namespace": "probe", "id": "rule-old-deploy" }),
+            store.clone(),
+            bus,
+        )
+        .await;
+        let (_, rule_row) = store
+            .get("probe", "rule-old-deploy")
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            crate::handlers::archive_memory::is_archived(&rule_row),
+            "precondition: the rule is archived"
+        );
+        // Another is superseded the way supersede_memory leaves it.
+        store
+            .upsert(
+                "probe",
+                "rule-old-release",
+                vec![0.1f32; 4],
+                payload(
+                    "Release from the old branch.",
+                    "rule",
+                    serde_json::json!({ "superseded_by": "rule-new-release", "valid_to": 1 }),
+                ),
+            )
+            .await
+            .unwrap();
+        // A third expires: its valid_to is in the past.
+        store
+            .upsert(
+                "probe",
+                "rule-expiring",
+                vec![0.1f32; 4],
+                payload(
+                    "Freeze deploys this week.",
+                    "rule",
+                    serde_json::json!({ "valid_to": 1 }),
+                ),
+            )
+            .await
+            .unwrap();
+
+        handle_get_snapshot(
+            serde_json::json!({
+                "namespace": "probe",
+                "project_root": proj_root_str,
+            }),
+            store,
+        )
+        .await
+        .expect("snapshot");
+
+        let session_file = proj_root.join(".NeuroStrata").join("active_session.json");
+        let session_json: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&session_file).unwrap()).unwrap();
+        assert_eq!(session_json["task_id"], "probe-t1");
+        let block = session_json["subagent_prompt_injection"]
+            .as_str()
+            .expect("active_session.json carries the task block");
+        assert!(
+            block.contains("probe-t1") && block.contains("Fix the deploy"),
+            "the task block names the active task: {block}"
+        );
+        assert!(
+            !block.contains("rule-old-deploy") && !block.contains("Deploy with the old script."),
+            "the task block must not quote a rule archived after the claim: {block}"
+        );
+        assert!(
+            !block.contains("rule-old-release") && !block.contains("Release from the old branch."),
+            "the task block must not quote a rule superseded after the claim: {block}"
+        );
+        assert!(
+            !block.contains("rule-expiring") && !block.contains("Freeze deploys this week."),
+            "the task block must not quote a rule expired after the claim: {block}"
+        );
+        assert!(
+            block.contains("Run the tests before a deploy.")
+                && block.contains("Keep commits small."),
+            "live rules stay in the task block: {block}"
+        );
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
     #[tokio::test]
     async fn scenario_plan_ontology_diff_dispatches_zero_mutation_report() {
         let tmp = tempfile::tempdir().expect("tempdir");
@@ -25035,5 +33813,1547 @@ mod context_plan_tests {
         assert!(plan["removed_entailments"].as_array().unwrap().is_empty());
         assert!(plan["schema_ddl_diff"].as_array().unwrap().is_empty());
         assert_eq!(plan["validation_conforms"], true);
+    }
+
+    use crate::context::delivered::{EpochStart, SessionScope};
+
+    fn touch_scope(session: &str) -> SessionScope {
+        SessionScope::new("ns", session, None)
+    }
+
+    /// A store with rule:a governing src/one.rs, and an empty ledger.
+    async fn touch_fixture() -> (
+        tempfile::TempDir,
+        Arc<dyn VectorStore>,
+        crate::context::delivered::DeliveredLedger,
+    ) {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let store = test_store(&tmp).await;
+        seed_rule(&store, "rule:a", vec![0.1f32; 4], "src/one.rs", "rule a").await;
+        (tmp, store, Default::default())
+    }
+
+    async fn touch(
+        store: &Arc<dyn VectorStore>,
+        ledger: &crate::context::delivered::DeliveredLedger,
+        files: &[&str],
+        extra: Value,
+    ) -> Value {
+        let mut args = json!({"namespace": "ns", "trigger": "file_touch", "files": files});
+        if let (Some(args), Some(extra)) = (args.as_object_mut(), extra.as_object()) {
+            args.extend(extra.clone());
+        }
+        let reply = file_touch_plan(&args, store, ledger).await;
+        serde_json::from_str(&reply).expect("file touch json")
+    }
+
+    /// Asserts that file 0 of `reply` holds exactly `ids` under `key`.
+    fn assert_ids(reply: &Value, key: &str, ids: &[&str]) {
+        assert_eq!(touched_ids(reply, 0, key), ids, "{reply}");
+    }
+
+    /// The ids of what `reply` holds for its file `n`, under `key`
+    /// (`memories` or `not_shown`).
+    fn touched_ids(reply: &Value, n: usize, key: &str) -> Vec<String> {
+        reply["files"][n][key]
+            .as_array()
+            .unwrap_or_else(|| panic!("files[{n}].{key}: {reply}"))
+            .iter()
+            .filter_map(|m| m["id"].as_str().map(String::from))
+            .collect()
+    }
+
+    /// For one file a file touch serves what the file-touch lookup on main
+    /// served: memories_for_file with limit 5 and max_chars 6,500, whole or
+    /// as pointers, with no AST neighborhood.
+    #[tokio::test]
+    async fn file_touch_serves_one_file_as_memories_for_file_does() {
+        let (_tmp, store, ledger) = touch_fixture().await;
+        for tag in ["b", "c", "d"] {
+            let long = format!("rule {tag} {}", "x".repeat(3000));
+            seed_rule(
+                &store,
+                &format!("rule:{tag}"),
+                vec![0.1f32; 4],
+                "src/one.rs",
+                &long,
+            )
+            .await;
+        }
+        let governs = json!({"governs": ["src/one.rs"]});
+        seed_typed(&store, "fact:e", vec![0.1f32; 4], "fact", governs, "fact e").await;
+        let direct: Value = serde_json::from_str(
+            &handle_memories_for_file(
+                json!({"namespace": "ns", "path": "src/one.rs", "limit": 5, "max_chars": 6500}),
+                store.clone(),
+            )
+            .await,
+        )
+        .expect("memories_for_file json");
+        let ids = |rows: &Value| -> Vec<String> {
+            rows.as_array()
+                .expect("array")
+                .iter()
+                .filter_map(|r| r["id"].as_str().map(String::from))
+                .collect()
+        };
+        assert!(
+            !ids(&direct["not_shown"]).is_empty(),
+            "needs a pointer: {direct}"
+        );
+        let reply = touch(&store, &ledger, &["src/one.rs"], json!({})).await;
+        assert_eq!(
+            touched_ids(&reply, 0, "memories"),
+            ids(&direct["memories"]),
+            "{reply}"
+        );
+        assert_eq!(
+            reply["files"][0]["not_shown"], direct["not_shown"],
+            "{reply}"
+        );
+        let file = reply["files"][0].as_object().expect("file entry");
+        for absent in ["ast_summary", "related_memories", "error"] {
+            assert!(!file.contains_key(absent), "{absent}: {reply}");
+        }
+        assert!(
+            reply.get("already_delivered").is_none(),
+            "stateless: {reply}"
+        );
+    }
+
+    /// A banner added after delivery (the memory was deprecated) changes the
+    /// text the agent reads, so the next touch in the epoch sends it again.
+    #[tokio::test]
+    async fn file_touch_resends_a_memory_whose_banner_changed() {
+        let (_tmp, store, ledger) = touch_fixture().await;
+        let s1 = json!({"session_id": "s1"});
+        let first = touch(&store, &ledger, &["src/one.rs"], s1.clone()).await;
+        assert_ids(&first, "memories", &["rule:a"]);
+        let again = touch(&store, &ledger, &["src/one.rs"], s1.clone()).await;
+        assert!(touched_ids(&again, 0, "memories").is_empty(), "{again}");
+        let (vector, mut row) = store.get("ns", "rule:a").await.expect("get").expect("row");
+        row.metadata["deprecation"] = json!({
+            "status": "deprecated", "superseded_by": "rule:b", "reason": "retired"
+        });
+        store
+            .upsert("ns", "rule:a", vector, row)
+            .await
+            .expect("mark deprecated");
+        let banner = touch(&store, &ledger, &["src/one.rs"], s1).await;
+        assert_ids(&banner, "memories", &["rule:a"]);
+        let content = banner["files"][0]["memories"][0]["content"]
+            .as_str()
+            .expect("content");
+        assert!(content.starts_with("[DEPRECATED"), "{banner}");
+    }
+
+    /// With a session each memory goes out once per epoch: a second touch
+    /// names it in already_delivered; clear, compact and startup send it
+    /// again, resume does not; another session and a subagent have their
+    /// own sets; a pointer is never recorded.
+    #[tokio::test]
+    async fn file_touch_sends_each_memory_once_per_session_epoch() {
+        let (_tmp, store, ledger) = touch_fixture().await;
+        let long = format!("rule big {}", "x".repeat(7000));
+        seed_rule(&store, "rule:big", vec![0.1f32; 4], "src/one.rs", &long).await;
+        let s1 = json!({"session_id": "s1"});
+        let first = touch(&store, &ledger, &["src/one.rs"], s1.clone()).await;
+        assert_ids(&first, "memories", &["rule:a"]);
+        assert_ids(&first, "not_shown", &["rule:big"]);
+        let key = first["files"][0]["memories"][0]["delivery_key"]
+            .as_str()
+            .expect("key");
+        assert!(key.starts_with("rule:a#"), "{first}");
+        let second = touch(&store, &ledger, &["src/one.rs"], s1.clone()).await;
+        assert!(touched_ids(&second, 0, "memories").is_empty(), "{second}");
+        assert_ids(&second, "not_shown", &["rule:big"]);
+        assert_eq!(second["already_delivered"], json!(["rule:a"]), "{second}");
+        ledger.begin_epoch(&touch_scope("s1"), EpochStart::Resume);
+        let resumed = touch(&store, &ledger, &["src/one.rs"], s1.clone()).await;
+        assert!(touched_ids(&resumed, 0, "memories").is_empty(), "{resumed}");
+        for start in ["clear", "compact", "startup"] {
+            let parsed = EpochStart::parse(start).expect("epoch start");
+            ledger.begin_epoch(&touch_scope("s1"), parsed);
+            let again = touch(&store, &ledger, &["src/one.rs"], s1.clone()).await;
+            assert_eq!(
+                touched_ids(&again, 0, "memories"),
+                vec!["rule:a"],
+                "{start}: {again}"
+            );
+        }
+        for other in [
+            json!({"session_id": "s2"}),
+            json!({"session_id": "s1", "agent_id": "a1"}),
+        ] {
+            let fresh = touch(&store, &ledger, &["src/one.rs"], other).await;
+            assert_ids(&fresh, "memories", &["rule:a"]);
+        }
+        let held = touch(&store, &ledger, &["src/one.rs"], s1).await;
+        assert_eq!(held["already_delivered"], json!(["rule:a"]), "{held}");
+    }
+
+    /// A pending call (the guard may deny it) does not keep a read from
+    /// getting the rule; once settled, its rule counts as delivered.
+    #[tokio::test]
+    async fn file_touch_holds_a_pending_call_until_settled() {
+        let (_tmp, store, ledger) = touch_fixture().await;
+        let edit =
+            |s: &str| json!({"session_id": s, "request_id": format!("e-{s}"), "pending": true});
+        touch(&store, &ledger, &["src/one.rs"], edit("s1")).await;
+        let read = touch(
+            &store,
+            &ledger,
+            &["src/one.rs"],
+            json!({"session_id": "s1"}),
+        )
+        .await;
+        assert_eq!(touched_ids(&read, 0, "memories"), vec!["rule:a"], "{read}");
+        touch(&store, &ledger, &["src/one.rs"], edit("s2")).await;
+        let settled = json!({"session_id": "s2", "settled": ["e-s2"]});
+        let after = touch(&store, &ledger, &["src/one.rs"], settled).await;
+        assert!(touched_ids(&after, 0, "memories").is_empty(), "{after}");
+    }
+
+    /// A stateless call with a session credits that session's lookup but
+    /// leaves nothing out and records nothing.
+    #[tokio::test]
+    async fn file_touch_stateless_records_nothing() {
+        let (_tmp, store, ledger) = touch_fixture().await;
+        // Another session's task with a lower id: the one a lookup naming
+        // no session would credit.
+        for (id, session) in [("task-0", "s2"), ("task-1", "s1")] {
+            let claimed = json!({"task": {"status": "in_progress", "session_id": session}});
+            seed_typed(&store, id, vec![0.1f32; 4], "task", claimed, "task").await;
+        }
+        let call = json!({"session_id": "s1", "stateless": true});
+        for _ in 0..2 {
+            let reply = touch(&store, &ledger, &["src/one.rs"], call.clone()).await;
+            assert_ids(&reply, "memories", &["rule:a"]);
+            assert!(reply.get("already_delivered").is_none(), "{reply}");
+        }
+        assert_eq!(ledger.epoch(&touch_scope("s1")), 0);
+        for (id, count) in [("task-0", Value::Null), ("task-1", 2.into())] {
+            let (_, task) = store.get("ns", id).await.unwrap().unwrap();
+            assert_eq!(
+                task.metadata["task"]["graph_queries_count"], count,
+                "only the session's task is credited: {id} {}",
+                task.metadata
+            );
+        }
+    }
+
+    /// What the agent never got is sent again: a request the caller gave
+    /// up on (a call with no files carries only the give-back), before or
+    /// after the daemon finished it.
+    #[tokio::test]
+    async fn file_touch_gives_back_what_the_agent_never_got() {
+        let (_tmp, store, ledger) = touch_fixture().await;
+        let s1 = json!({"session_id": "s1"});
+        // Given up after it finished: what it recorded is forgotten.
+        let give_up = json!({"session_id": "s1", "forget_request": "r1"});
+        touch(
+            &store,
+            &ledger,
+            &["src/one.rs"],
+            json!({"session_id": "s1", "request_id": "r1"}),
+        )
+        .await;
+        let released = touch(&store, &ledger, &[], give_up).await;
+        assert_eq!(released["files"], json!([]), "{released}");
+        let after = touch(&store, &ledger, &["src/one.rs"], s1.clone()).await;
+        assert_ids(&after, "memories", &["rule:a"]);
+        // Given up before it finished: it records nothing.
+        ledger.begin_epoch(&touch_scope("s1"), EpochStart::Clear);
+        touch(
+            &store,
+            &ledger,
+            &[],
+            json!({"session_id": "s1", "forget_request": "r2"}),
+        )
+        .await;
+        touch(
+            &store,
+            &ledger,
+            &["src/one.rs"],
+            json!({"session_id": "s1", "request_id": "r2"}),
+        )
+        .await;
+        let last = touch(&store, &ledger, &["src/one.rs"], s1).await;
+        assert_eq!(touched_ids(&last, 0, "memories"), vec!["rule:a"], "{last}");
+        // A give-up that is a fresh session's first call outlives the epoch
+        // its own request opens.
+        touch(
+            &store,
+            &ledger,
+            &[],
+            json!({"session_id": "s3", "forget_request": "r3"}),
+        )
+        .await;
+        ledger.begin_epoch(&touch_scope("s3"), EpochStart::Clear);
+        touch(
+            &store,
+            &ledger,
+            &["src/one.rs"],
+            json!({"session_id": "s3", "request_id": "r3"}),
+        )
+        .await;
+        let fresh = touch(
+            &store,
+            &ledger,
+            &["src/one.rs"],
+            json!({"session_id": "s3"}),
+        )
+        .await;
+        assert_ids(&fresh, "memories", &["rule:a"]);
+    }
+
+    /// A pending touch without a request id could never be settled or given
+    /// back, so it is refused rather than silently recorded as settled
+    /// (#702 F1).
+    #[tokio::test]
+    async fn file_touch_refuses_pending_without_a_request_id() {
+        let (_tmp, store, ledger) = touch_fixture().await;
+        let refused = touch(
+            &store,
+            &ledger,
+            &["src/one.rs"],
+            json!({"session_id": "s1", "pending": true}),
+        )
+        .await;
+        assert_eq!(refused["ok"], false, "{refused}");
+        assert!(
+            refused["error"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("request_id"),
+            "{refused}"
+        );
+        // Nothing was recorded: the next touch still sends the rule.
+        let after = touch(
+            &store,
+            &ledger,
+            &["src/one.rs"],
+            json!({"session_id": "s1"}),
+        )
+        .await;
+        assert_ids(&after, "memories", &["rule:a"]);
+    }
+
+    /// The array form of forget_request, the form the plugin sends, gives
+    /// back every request it names (#705 C-N1).
+    #[tokio::test]
+    async fn file_touch_gives_back_every_request_named_in_an_array() {
+        let (_tmp, store, ledger) = touch_fixture().await;
+        for request in ["r1", "r2"] {
+            touch(
+                &store,
+                &ledger,
+                &["src/one.rs"],
+                json!({"session_id": "s1", "request_id": request}),
+            )
+            .await;
+        }
+        let held = touch(
+            &store,
+            &ledger,
+            &["src/one.rs"],
+            json!({"session_id": "s1"}),
+        )
+        .await;
+        assert!(touched_ids(&held, 0, "memories").is_empty(), "{held}");
+        touch(
+            &store,
+            &ledger,
+            &[],
+            json!({"session_id": "s1", "forget_request": ["r1", "r2"]}),
+        )
+        .await;
+        let after = touch(
+            &store,
+            &ledger,
+            &["src/one.rs"],
+            json!({"session_id": "s1"}),
+        )
+        .await;
+        assert_ids(&after, "memories", &["rule:a"]);
+    }
+
+    /// A patch that touches several files gets every file's memories, dealt
+    /// in turns within one budget: each file's first memory comes whole
+    /// before any file's second; a memory that governs two of the files is
+    /// served once, for the first.
+    #[tokio::test]
+    async fn file_touch_deals_every_files_first_memory_first() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let store = test_store(&tmp).await;
+        let files = ["src/f0.rs", "src/f1.rs", "src/f2.rs"];
+        for (i, file) in files.iter().enumerate() {
+            for j in 0..2 {
+                let body = format!("rule {i}.{j} {}", "x".repeat(1500));
+                seed_rule(
+                    &store,
+                    &format!("rule:{i}:{j}"),
+                    vec![0.1f32; 4],
+                    file,
+                    &body,
+                )
+                .await;
+            }
+        }
+        let both = json!({"governs": ["src/f0.rs", "src/f1.rs"]});
+        seed_typed(
+            &store,
+            "fact:both",
+            vec![0.1f32; 4],
+            "fact",
+            both,
+            "fact both",
+        )
+        .await;
+        let ledger = crate::context::delivered::DeliveredLedger::default();
+        let reply = touch(&store, &ledger, &files, json!({})).await;
+        let all: Vec<String> = (0..3)
+            .flat_map(|n| {
+                touched_ids(&reply, n, "memories")
+                    .into_iter()
+                    .chain(touched_ids(&reply, n, "not_shown"))
+            })
+            .collect();
+        assert_eq!(
+            all.iter().filter(|id| *id == "fact:both").count(),
+            1,
+            "{reply}"
+        );
+        for (n, _) in files.iter().enumerate() {
+            let whole = touched_ids(&reply, n, "memories");
+            assert!(whole.contains(&format!("rule:{n}:0")), "file {n}: {reply}");
+            assert!(!whole.contains(&format!("rule:{n}:1")), "file {n}: {reply}");
+            assert!(
+                touched_ids(&reply, n, "not_shown").contains(&format!("rule:{n}:1")),
+                "{reply}"
+            );
+        }
+    }
+
+    /// A patch stays within the budget, with a pointer for every memory
+    /// left out and the files past the cap in one overflow line; when the
+    /// pointers alone exceed a small budget, every one is still sent.
+    #[tokio::test]
+    async fn file_touch_names_every_memory_it_leaves_out() {
+        use crate::graph_read::memories_for_file::{recall_line_chars, NOT_SHOWN_NOTE};
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let store = test_store(&tmp).await;
+        let files: Vec<String> = (0..FILE_TOUCH_MAX_FILES + 2)
+            .map(|i| format!("src/g{i}.rs"))
+            .collect();
+        for (i, file) in files.iter().enumerate() {
+            for j in 0..5 {
+                let id = format!("rule:{i}:{j}");
+                seed_rule(&store, &id, vec![0.1f32; 4], file, &"y".repeat(400)).await;
+            }
+        }
+        let refs: Vec<&str> = files.iter().map(String::as_str).collect();
+        for max in [FILE_TOUCH_MAX_CHARS, 300] {
+            let ledger = crate::context::delivered::DeliveredLedger::default();
+            let reply = touch(&store, &ledger, &refs, json!({"max_bytes": max})).await;
+            let units = |s: &str| s.encode_utf16().count();
+            let mut shown = 0;
+            for entry in reply["files"].as_array().unwrap() {
+                let rows = |k: &str| entry[k].as_array().cloned().unwrap_or_default();
+                let (whole, pointers) = (rows("memories"), rows("not_shown"));
+                assert_eq!(whole.len() + pointers.len(), 5, "{max}: {reply}");
+                if !whole.is_empty() || !pointers.is_empty() {
+                    let label = entry["resolved_path"].as_str().or(entry["path"].as_str());
+                    shown +=
+                        "[NeuroStrata Governing Memories for ]\n".len() + units(label.unwrap());
+                }
+                let line = |r: &Value, text: &str| {
+                    recall_line_chars(
+                        r["memory_type"].as_str().unwrap(),
+                        r["id"].as_str().unwrap(),
+                        text,
+                    )
+                };
+                shown += whole
+                    .iter()
+                    .map(|r| line(r, r["content"].as_str().unwrap()))
+                    .sum::<usize>();
+                shown += pointers
+                    .iter()
+                    .map(|r| line(r, NOT_SHOWN_NOTE))
+                    .sum::<usize>();
+            }
+            let overflow = reply["overflow"].as_str().unwrap_or_default();
+            shown += units(overflow) + 1;
+            if max < FILE_TOUCH_MAX_CHARS {
+                continue;
+            }
+            assert!(shown <= max, "{shown} > {max}: {reply}");
+            assert!(
+                !touched_ids(&reply, 0, "not_shown").is_empty(),
+                "needs pointers: {reply}"
+            );
+            assert_eq!(
+                reply["files"].as_array().unwrap().len(),
+                FILE_TOUCH_MAX_FILES
+            );
+            assert!(
+                overflow.contains("2 more files not looked up"),
+                "{overflow}"
+            );
+        }
+    }
+
+    /// A file whose lookup fails is named with its error, not left out.
+    #[tokio::test]
+    async fn file_touch_names_a_file_whose_lookup_failed() {
+        let (tmp, store, ledger) = touch_fixture().await;
+        let outside = tmp.path().join("nowhere").join("a.rs");
+        let outside = outside.to_string_lossy();
+        let reply = touch(&store, &ledger, &["src/one.rs", &outside], json!({})).await;
+        assert_ids(&reply, "memories", &["rule:a"]);
+        assert_eq!(reply["files"][1]["path"], outside.as_ref(), "{reply}");
+        assert!(reply["files"][1]["error"].is_string(), "{reply}");
+    }
+
+    /// A file touch writes the memories_for_file receipt it replaces, so
+    /// the rule it sent earns the task's reflection credit; a control call
+    /// with no files writes none.
+    #[tokio::test]
+    async fn file_touch_writes_the_memories_for_file_receipt() {
+        let (tmp, store, _) = touch_fixture().await;
+        let task = crate::traits::MemoryPayload {
+            content: "task".to_string(),
+            user_id: "test".to_string(),
+            memory_type: "task".to_string(),
+            agent_name: None,
+            location: String::new(),
+            location_lines: String::new(),
+            metadata: json!({"task": {"status": "in_progress", "title": "t"}}),
+        };
+        store
+            .upsert("ns", "task-1", vec![0.1f32; 4], task)
+            .await
+            .expect("seed task");
+        std::fs::create_dir_all(tmp.path().join(".NeuroStrata")).unwrap();
+        for files in [vec!["src/one.rs"], vec![]] {
+            let request = JsonRpcRequest {
+                jsonrpc: "2.0".to_string(),
+                id: Some(json!(1)),
+                method: "tools/call".to_string(),
+                params: Some(json!({
+                    "name": "neurostrata_context_plan",
+                    "arguments": {
+                        "namespace": "ns", "trigger": "file_touch", "files": files,
+                        "project_root": tmp.path().to_string_lossy(),
+                    }
+                })),
+            };
+            process_mcp_request(
+                request,
+                Arc::new(LocalStubEmbedder),
+                store.clone(),
+                Arc::new(crate::ingest_jobs::IngestJobs::new()),
+                None,
+                Arc::new(crate::events::ThalamicBus::new(16)),
+            )
+            .await;
+        }
+        let text =
+            std::fs::read_to_string(tmp.path().join(".NeuroStrata/session_queries.json")).unwrap();
+        let doc: Value = serde_json::from_str(&text).unwrap();
+        let events = doc["events"].as_array().expect("events[]");
+        assert_eq!(events.len(), 1, "{doc}");
+        assert_eq!(events[0]["tool"], "neurostrata_memories_for_file", "{doc}");
+        assert_eq!(events[0]["status"], "success", "{doc}");
+        assert_eq!(events[0]["task_id"], "task-1", "{doc}");
+        assert_eq!(events[0]["returned_ids"], json!(["rule:a"]));
+        let rows = store.list("ns", None, None).await.unwrap();
+        let targets = crate::learning::hooks::collect_reflection_targets(
+            &rows,
+            None,
+            &[],
+            &text,
+            Some("task-1"),
+        );
+        assert!(targets.contains("rule:a"), "{targets:?}");
+    }
+}
+
+#[cfg(test)]
+mod snapshot_narrow_read_tests {
+    //! `get_snapshot` reads the knowledge rows and only the ingested rows that
+    //! carry a key it reads. These tests hold it to the whole-namespace read it
+    //! replaced: the same reply, without the whole-namespace listing.
+    use super::*;
+    use crate::store::ladybug::LadybugStore;
+    use crate::traits::MemoryPayload;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    const NS: &str = "probe";
+
+    fn row(memory_type: &str, user_id: &str, content: &str, metadata: Value) -> MemoryPayload {
+        MemoryPayload {
+            content: content.to_string(),
+            user_id: user_id.to_string(),
+            memory_type: memory_type.to_string(),
+            agent_name: None,
+            location: String::new(),
+            location_lines: String::new(),
+            metadata,
+        }
+    }
+
+    async fn test_store() -> LadybugStore {
+        let dir = std::env::temp_dir().join(format!("ns-snapshot-narrow-{}", uuid::Uuid::new_v4()));
+        let store = LadybugStore::for_testing(&dir, 4).expect("open temp database");
+        store.init(NS).await.expect("create the schema");
+        store
+    }
+
+    async fn put(store: &dyn VectorStore, id: &str, payload: MemoryPayload) {
+        store
+            .upsert(NS, id, vec![0.1, 0.2, 0.3, 0.4], payload)
+            .await
+            .unwrap_or_else(|e| panic!("seed {id}: {e}"));
+    }
+
+    /// A registry row whose doctor pass ran just now on this version, so the
+    /// next snapshots do not trigger it (it reads every row by design).
+    async fn put_fresh_registry(store: &dyn VectorStore) {
+        put_registry(store, 1, chrono::Utc::now().timestamp()).await;
+    }
+
+    /// A registry row whose doctor pass last ran at `last_run_ts` on this
+    /// version, after `session_counter` sessions (the 20th session runs it).
+    async fn put_registry(store: &dyn VectorStore, session_counter: i64, last_run_ts: i64) {
+        let now = last_run_ts;
+        put(
+            store,
+            &crate::registry::registry_row_id(NS),
+            row(
+                "fact",
+                "system",
+                &crate::registry::registry_content(NS),
+                json!({
+                    "domain_registry": ["api"],
+                    "doctor_state": {
+                        "session_counter": session_counter,
+                        "last_run_version": env!("CARGO_PKG_VERSION"),
+                        "last_run_ts": now,
+                        "configured_wires": crate::task::wiring::known_wire_ids(),
+                        "configured_fires_on": crate::task::wiring::VALID_FIRES_ON,
+                    }
+                }),
+            ),
+        )
+        .await;
+    }
+
+    /// Knowledge rows of every kind the snapshot reads, and ingested rows:
+    /// pinned and stale ones of the bulk types, one with a high access count,
+    /// plain code rows that carry a domain but no date, and two ids written
+    /// before ids carried the namespace.
+    async fn seed_mixed(store: &dyn VectorStore, accessed_rules: usize) {
+        for i in 0..accessed_rules {
+            put(
+                store,
+                &format!("rule-{i}"),
+                row(
+                    "rule",
+                    "agent",
+                    &format!("accessed rule {i}"),
+                    json!({ "access_count": 10 + i, "valid_from": 1_000 + i }),
+                ),
+            )
+            .await;
+        }
+        // Tie at access_count 3 between a knowledge row and a code row: the
+        // order between them is by id, whichever read found them.
+        put(
+            store,
+            "rule-tied",
+            row("rule", "agent", "tied rule", json!({ "access_count": 3 })),
+        )
+        .await;
+        for (i, domain) in ["api", "api", "api", "database", "docs"].iter().enumerate() {
+            put(
+                store,
+                &format!("fact-{i}"),
+                row(
+                    "fact",
+                    "agent",
+                    &format!("dated fact {i} about {domain}"),
+                    json!({ "domain": domain, "valid_from": 2_000 + i as i64 }),
+                ),
+            )
+            .await;
+        }
+        put(
+            store,
+            "task-1",
+            row(
+                "task",
+                "agent",
+                "a task in flight",
+                json!({ "task": { "status": "in_progress" } }),
+            ),
+        )
+        .await;
+        put(
+            store,
+            "proc-1",
+            row(
+                "procedure",
+                "agent",
+                "run the weekly check",
+                json!({
+                    "trigger": "every-n-days:7",
+                    "last_performed_at": 1_700_000_000,
+                    "remaining_fires": 3
+                }),
+            ),
+        )
+        .await;
+        put(
+            store,
+            "probe::src",
+            row("directory", "auto-ingestor", "src", json!({})),
+        )
+        .await;
+        put(
+            store,
+            "probe::src/pinned.rs",
+            row(
+                "file",
+                "auto-ingestor",
+                "a pinned file",
+                json!({ "pinned": true }),
+            ),
+        )
+        .await;
+        put(
+            store,
+            "probe::docs/a.md#section:pin@aa",
+            row(
+                "doc_section",
+                "auto-ingestor",
+                "a pinned doc section",
+                json!({ "pinned": true, "domain": "docs" }),
+            ),
+        )
+        .await;
+        put(
+            store,
+            "probe::docs/a.md#section:old@bb",
+            row(
+                "doc_section",
+                "auto-ingestor",
+                "a stale doc section",
+                json!({ "stale_after": 1_000, "domain": "docs" }),
+            ),
+        )
+        .await;
+        put(
+            store,
+            "probe::src/hot.rs#functions:hot@cc",
+            row(
+                "code_ast",
+                "auto-ingestor",
+                "a much-read function",
+                json!({ "access_count": 500, "domain": "code_ast" }),
+            ),
+        )
+        .await;
+        put(
+            store,
+            "probe::src/tied.rs#functions:tied@dd",
+            row(
+                "code_ast",
+                "auto-ingestor",
+                "a tied function",
+                json!({ "access_count": 3, "domain": "code_ast" }),
+            ),
+        )
+        .await;
+        for i in 0..12 {
+            put(
+                store,
+                &format!("probe::src/m{i}.rs#functions:f{i}@{i:02}"),
+                row(
+                    "code_ast",
+                    "auto-ingestor",
+                    &format!("function {i}"),
+                    json!({ "domain": "code_ast", "calls": ["x"] }),
+                ),
+            )
+            .await;
+            put(
+                store,
+                &format!("probe::src/m{i}.rs#symbols:s{i}"),
+                row(
+                    "symbol",
+                    "auto-ingestor",
+                    &format!("symbol {i}"),
+                    json!({ "calls": ["x"] }),
+                ),
+            )
+            .await;
+            put(
+                store,
+                &format!("guard-{i}"),
+                row(
+                    "guard_event",
+                    "agent",
+                    &format!("guard event {i}"),
+                    json!({}),
+                ),
+            )
+            .await;
+        }
+        put(
+            store,
+            "legacy.rs",
+            row("file", "auto-ingestor", "legacy file", json!({})),
+        )
+        .await;
+        put(
+            store,
+            "legacy-sym",
+            row(
+                "code_ast",
+                "auto-ingestor",
+                "legacy symbol",
+                json!({ "domain": "code_ast" }),
+            ),
+        )
+        .await;
+    }
+
+    async fn both_reads(store: Arc<dyn VectorStore>, args: Value) -> (String, String) {
+        let full = get_snapshot_reading(args.clone(), store.clone(), SnapshotRead::Full)
+            .await
+            .expect("full-read snapshot");
+        let narrow = get_snapshot_reading(args, store, SnapshotRead::Narrow)
+            .await
+            .expect("narrow-read snapshot");
+        (full, narrow)
+    }
+
+    /// The narrow read gives the reply the whole-namespace read gives, on a
+    /// namespace where it does not fall back: pinned rows of the bulk types
+    /// reach Golden Rules, a stale doc_section still warns, a much-read code
+    /// row still takes its top-five place, and the migration notice still
+    /// counts the unqualified ingested ids out of every ingested row.
+    #[tokio::test]
+    async fn the_narrow_read_gives_the_whole_namespace_reply() {
+        let store = test_store().await;
+        put_fresh_registry(&store).await;
+        seed_mixed(&store, 6).await;
+        let store: Arc<dyn VectorStore> = Arc::new(store);
+        let (full, narrow) = both_reads(store, json!({ "namespace": NS })).await;
+        assert_eq!(narrow, full);
+        // The cases the reply must keep, so this test fails if a key goes.
+        assert!(narrow.contains("`probe::src/pinned.rs`"), "{narrow}");
+        assert!(
+            narrow.contains("`probe::docs/a.md#section:pin@aa`"),
+            "{narrow}"
+        );
+        assert!(
+            narrow.contains("probe::docs/a.md#section:old@bb [stale_memories]"),
+            "{narrow}"
+        );
+        assert!(
+            narrow.contains("probe::src/hot.rs#functions:hot@cc"),
+            "{narrow}"
+        );
+        assert!(narrow.contains("MIGRATION NEEDED -- 2 of"), "{narrow}");
+    }
+
+    /// Each fallback the narrow read takes reads the whole namespace and gives
+    /// the same reply: too few accessed rows for the top five, an explicit
+    /// domain the knowledge rows cannot fill (docs, code_ast), and the doctor
+    /// pass. Two explicit domains the knowledge rows do fill, and an empty
+    /// explicit domain (the strap is empty whatever is read), give the same
+    /// reply without the whole-namespace read. Each mode reads its own,
+    /// identically seeded store, so neither call changes the other's doctor
+    /// state.
+    #[tokio::test]
+    async fn every_fallback_gives_the_whole_namespace_reply() {
+        for (accessed, fresh_registry, args, narrow_full_lists) in [
+            (0, true, json!({ "namespace": NS }), 1),
+            (6, true, json!({ "namespace": NS, "domain": "docs" }), 1),
+            (6, true, json!({ "namespace": NS, "domain": "code_ast" }), 1),
+            (
+                6,
+                true,
+                json!({ "namespace": NS, "domain": ["api", "database"] }),
+                0,
+            ),
+            (6, true, json!({ "namespace": NS, "domain": "" }), 0),
+            (6, false, json!({ "namespace": NS }), 1),
+        ] {
+            let mut replies = Vec::new();
+            for read in [SnapshotRead::Full, SnapshotRead::Narrow] {
+                let store = counting_store_with(accessed, fresh_registry).await;
+                let dyn_store: Arc<dyn VectorStore> = store.clone();
+                let reply = get_snapshot_reading(args.clone(), dyn_store, read)
+                    .await
+                    .unwrap_or_else(|e| panic!("{read:?} snapshot, args {args}: {e}"));
+                let lists = store.full_lists.load(Ordering::SeqCst);
+                let expected = if read == SnapshotRead::Full {
+                    1
+                } else {
+                    narrow_full_lists
+                };
+                assert_eq!(
+                    lists, expected,
+                    "{read:?} whole-namespace lists, args {args}"
+                );
+                if !fresh_registry {
+                    assert!(
+                        reply.contains("DOCTOR REPORT:"),
+                        "the doctor ran in the {read:?} call: {reply}"
+                    );
+                }
+                replies.push(reply);
+            }
+            assert_eq!(replies[1], replies[0], "args {args}");
+        }
+    }
+
+    /// A store that counts whole-namespace listings of `probe`, and can fail
+    /// them or the unqualified-ids read. `as_any` answers with the inner
+    /// LadybugStore, so the handler takes its LadybugStore branches (taxonomy,
+    /// readiness, hygiene) as in production.
+    struct CountingStore {
+        inner: LadybugStore,
+        full_lists: AtomicUsize,
+        fail_full_lists: std::sync::atomic::AtomicBool,
+        fail_unqualified: std::sync::atomic::AtomicBool,
+        /// When set, every `active_generations` read alternates between two
+        /// sets, so the doctor's generation bracket never settles.
+        flip_generations: std::sync::atomic::AtomicBool,
+        generation_reads: AtomicUsize,
+    }
+    impl crate::traits::AsAny for CountingStore {
+        fn as_any(&self) -> &dyn std::any::Any {
+            &self.inner
+        }
+    }
+    #[async_trait::async_trait]
+    impl VectorStore for CountingStore {
+        async fn init(&self, ns: &str) -> anyhow::Result<()> {
+            self.inner.init(ns).await
+        }
+        async fn upsert(
+            &self,
+            ns: &str,
+            id: &str,
+            v: Vec<f32>,
+            p: MemoryPayload,
+        ) -> anyhow::Result<crate::traits::UpsertReport> {
+            self.inner.upsert(ns, id, v, p).await
+        }
+        async fn search(
+            &self,
+            ns: &str,
+            v: Vec<f32>,
+            l: usize,
+            it: bool,
+            ia: bool,
+        ) -> anyhow::Result<Vec<SearchResult>> {
+            self.inner.search(ns, v, l, it, ia).await
+        }
+        async fn delete(&self, ns: &str, id: &str) -> anyhow::Result<()> {
+            self.inner.delete(ns, id).await
+        }
+        async fn clear_ingested(&self, ns: &str) -> anyhow::Result<()> {
+            self.inner.clear_ingested(ns).await
+        }
+        async fn relink_edges(&self, ns: &str, sk: &str) -> anyhow::Result<usize> {
+            self.inner.relink_edges(ns, sk).await
+        }
+        async fn list(
+            &self,
+            ns: &str,
+            u: Option<&str>,
+            mt: Option<&str>,
+        ) -> anyhow::Result<Vec<SearchResult>> {
+            if ns == NS && u.is_none() && mt.is_none() {
+                self.full_lists.fetch_add(1, Ordering::SeqCst);
+                if self.fail_full_lists.load(Ordering::SeqCst) {
+                    anyhow::bail!("injected whole-namespace list failure");
+                }
+            }
+            self.inner.list(ns, u, mt).await
+        }
+        async fn list_pinned(&self, ns: &str) -> anyhow::Result<Vec<SearchResult>> {
+            self.inner.list_pinned(ns).await
+        }
+        async fn list_excluding_types(
+            &self,
+            ns: &str,
+            exclude: &[&str],
+            unless: &[&str],
+        ) -> anyhow::Result<Vec<SearchResult>> {
+            self.inner.list_excluding_types(ns, exclude, unless).await
+        }
+        async fn list_unqualified_ingested(&self, ns: &str) -> anyhow::Result<Vec<SearchResult>> {
+            if self.fail_unqualified.load(Ordering::SeqCst) {
+                anyhow::bail!("injected unqualified-ids read failure");
+            }
+            self.inner.list_unqualified_ingested(ns).await
+        }
+        async fn active_generations(
+            &self,
+            ns: &str,
+        ) -> anyhow::Result<std::collections::HashSet<u64>> {
+            if self.flip_generations.load(Ordering::SeqCst) {
+                let read = self.generation_reads.fetch_add(1, Ordering::SeqCst);
+                return Ok(std::iter::once((read % 2) as u64).collect());
+            }
+            self.inner.active_generations(ns).await
+        }
+        async fn get(
+            &self,
+            ns: &str,
+            id: &str,
+        ) -> anyhow::Result<Option<(Vec<f32>, MemoryPayload)>> {
+            self.inner.get(ns, id).await
+        }
+        async fn get_many(
+            &self,
+            namespaces: &[&str],
+            ids: &[String],
+        ) -> anyhow::Result<Vec<(String, MemoryPayload)>> {
+            self.inner.get_many(namespaces, ids).await
+        }
+        async fn relocate(
+            &self,
+            id: &str,
+            from: &str,
+            to: &str,
+        ) -> anyhow::Result<crate::traits::RelocateOutcome> {
+            self.inner.relocate(id, from, to).await
+        }
+        async fn list_namespaces(&self) -> anyhow::Result<Vec<String>> {
+            self.inner.list_namespaces().await
+        }
+        async fn export_graph(
+            &self,
+            ir: bool,
+            ia: bool,
+            pc: &std::collections::HashMap<String, std::path::PathBuf>,
+            ao: Option<&crate::source_context::ScopedAnchorOverride>,
+        ) -> anyhow::Result<Value> {
+            self.inner.export_graph(ir, ia, pc, ao).await
+        }
+        async fn increment_access_count(&self, ns: &str, id: &str) -> anyhow::Result<()> {
+            self.inner.increment_access_count(ns, id).await
+        }
+        async fn export_database(&self, dir: &str) -> anyhow::Result<()> {
+            self.inner.export_database(dir).await
+        }
+        async fn checkpoint(&self) -> anyhow::Result<()> {
+            self.inner.checkpoint().await
+        }
+    }
+
+    async fn counting_store(accessed: usize) -> Arc<CountingStore> {
+        counting_store_with(accessed, true).await
+    }
+
+    fn wrap_counting(inner: LadybugStore) -> Arc<CountingStore> {
+        Arc::new(CountingStore {
+            inner,
+            full_lists: AtomicUsize::new(0),
+            fail_full_lists: std::sync::atomic::AtomicBool::new(false),
+            fail_unqualified: std::sync::atomic::AtomicBool::new(false),
+            flip_generations: std::sync::atomic::AtomicBool::new(false),
+            generation_reads: AtomicUsize::new(0),
+        })
+    }
+
+    async fn counting_store_with(accessed: usize, fresh_registry: bool) -> Arc<CountingStore> {
+        let inner = test_store().await;
+        if fresh_registry {
+            put_fresh_registry(&inner).await;
+        }
+        seed_mixed(&inner, accessed).await;
+        wrap_counting(inner)
+    }
+
+    /// When the doctor's whole-namespace read fails after a narrow read, the
+    /// snapshot still answers, without a doctor report, and writes no doctor
+    /// state: the stored state stays as it was (so it cannot overwrite a run
+    /// another snapshot recorded). The next snapshot, reads working again,
+    /// meets the same 20th-session trigger and runs the doctor.
+    #[tokio::test]
+    async fn a_failed_doctor_read_skips_the_doctor_and_keeps_the_snapshot() {
+        let inner = test_store().await;
+        let last_run_ts = chrono::Utc::now().timestamp() - 3_600;
+        // The 20th session runs the doctor.
+        put_registry(&inner, 19, last_run_ts).await;
+        seed_mixed(&inner, 6).await;
+        let store = wrap_counting(inner);
+        store.fail_full_lists.store(true, Ordering::SeqCst);
+        let dyn_store: Arc<dyn VectorStore> = store.clone();
+        let reply = handle_get_snapshot(json!({ "namespace": NS }), dyn_store.clone())
+            .await
+            .expect("the snapshot answers although the doctor read failed");
+        assert_eq!(
+            store.full_lists.load(Ordering::SeqCst),
+            1,
+            "the doctor tried"
+        );
+        assert!(!reply.contains("DOCTOR REPORT:"), "{reply}");
+        assert!(
+            reply.contains("probe::src/hot.rs#functions:hot@cc"),
+            "{reply}"
+        );
+        let (_, registry) = dyn_store
+            .get(NS, &crate::registry::registry_row_id(NS))
+            .await
+            .unwrap()
+            .expect("the registry row");
+        let state = &registry.metadata["doctor_state"];
+        assert_eq!(
+            state["session_counter"],
+            json!(19),
+            "the stored state is unchanged"
+        );
+        assert_eq!(
+            state["last_run_ts"],
+            json!(last_run_ts),
+            "not recorded as run"
+        );
+
+        store.fail_full_lists.store(false, Ordering::SeqCst);
+        let reply = handle_get_snapshot(json!({ "namespace": NS }), dyn_store.clone())
+            .await
+            .expect("the next snapshot answers");
+        assert!(
+            reply.contains("probe::src/hot.rs#functions:hot@cc"),
+            "{reply}"
+        );
+        assert_eq!(
+            store.full_lists.load(Ordering::SeqCst),
+            2,
+            "the next snapshot meets the same trigger and the doctor reads again"
+        );
+        let (_, registry) = dyn_store
+            .get(NS, &crate::registry::registry_row_id(NS))
+            .await
+            .unwrap()
+            .expect("the registry row");
+        let state = &registry.metadata["doctor_state"];
+        assert_eq!(state["session_counter"], json!(20));
+        assert_ne!(state["last_run_ts"], json!(last_run_ts), "the doctor ran");
+    }
+
+    /// When the generation bracket never settles, only the target section is
+    /// skipped: the rest of the doctor still runs and reports (here the
+    /// lifecycle delta and a failed enrichment state), and the doctor state is
+    /// left unadvanced so the next snapshot retries (#714).
+    #[tokio::test]
+    async fn an_unstable_generation_bracket_skips_only_the_target_section() {
+        let inner = test_store().await;
+        let last_run_ts = chrono::Utc::now().timestamp() - 3_600;
+        // The 20th session triggers the doctor.
+        put_registry(&inner, 19, last_run_ts).await;
+        let rid = crate::registry::registry_row_id(NS);
+        let (_, mut registry) = inner.get(NS, &rid).await.unwrap().expect("the registry");
+        registry.metadata["doctor_state"]["last_run_version"] = json!("0.0.1");
+        // An empty configured-wire list makes the lifecycle delta non-empty.
+        registry.metadata["doctor_state"]["configured_wires"] = json!([]);
+        registry.metadata["doctor_state"]["configured_fires_on"] = json!([]);
+        registry.metadata["enrichment_state"] = json!({ "state": "failed" });
+        put(&inner, &rid, registry).await;
+        seed_mixed(&inner, 6).await;
+
+        let store = wrap_counting(inner);
+        store.flip_generations.store(true, Ordering::SeqCst);
+        let dyn_store: Arc<dyn VectorStore> = store.clone();
+        let reply = handle_get_snapshot(json!({ "namespace": NS }), dyn_store.clone())
+            .await
+            .expect("the snapshot answers although the generation bracket never settled");
+
+        assert!(reply.contains("DOCTOR REPORT:"), "{reply}");
+        assert!(
+            reply.contains("LIFECYCLE & HOOK DELTA"),
+            "a diagnostic that does not depend on generations still reports: {reply}"
+        );
+        assert!(
+            reply.contains("enrichment state: failed"),
+            "and so does the enrichment warning: {reply}"
+        );
+        assert!(
+            !reply.contains("declared targets matching nothing"),
+            "only the generation-dependent target section is skipped: {reply}"
+        );
+        assert_eq!(
+            store.generation_reads.load(Ordering::SeqCst),
+            16,
+            "eight bracketed attempts, two generation reads each"
+        );
+
+        let (_, registry) = dyn_store
+            .get(NS, &rid)
+            .await
+            .unwrap()
+            .expect("the registry row");
+        let state = &registry.metadata["doctor_state"];
+        assert_eq!(
+            state["session_counter"],
+            json!(19),
+            "the state is unadvanced"
+        );
+        assert_eq!(
+            state["last_run_ts"],
+            json!(last_run_ts),
+            "not recorded as run"
+        );
+        assert_eq!(
+            state["last_run_version"],
+            json!("0.0.1"),
+            "the version is not advanced either"
+        );
+    }
+
+    /// Two worktrees keep one active generation each and share a bare id; the
+    /// older generation's row is much read, the newer one has no access count.
+    /// The whole read keeps only the newer row, so the narrow read must not
+    /// put the older one in the top five.
+    #[tokio::test]
+    async fn a_shadowed_generation_never_reaches_the_top_five() {
+        let mut replies = Vec::new();
+        for read in [SnapshotRead::Full, SnapshotRead::Narrow] {
+            let store = test_store().await;
+            put_fresh_registry(&store).await;
+            seed_mixed(&store, 6).await;
+            let old_id = crate::parser::ingest::generation_scoped_id(NS, 1, "src/w.rs::f");
+            let new_id = crate::parser::ingest::generation_scoped_id(NS, 2, "src/w.rs::f");
+            put(
+                &store,
+                &old_id,
+                row(
+                    "code_ast",
+                    "auto-ingestor",
+                    "an older generation, much read",
+                    json!({ "source_key": "source-a", "access_count": 900 }),
+                ),
+            )
+            .await;
+            put(
+                &store,
+                &new_id,
+                row(
+                    "code_ast",
+                    "auto-ingestor",
+                    "the newer generation",
+                    json!({ "source_key": "source-b" }),
+                ),
+            )
+            .await;
+            store.publish_generation(NS, "source-a", 1).await.unwrap();
+            store.publish_generation(NS, "source-b", 2).await.unwrap();
+            let store: Arc<dyn VectorStore> = Arc::new(store);
+            let reply = get_snapshot_reading(json!({ "namespace": NS }), store, read)
+                .await
+                .expect("snapshot");
+            assert!(!reply.contains(&old_id), "{read:?}: {reply}");
+            replies.push(reply);
+        }
+        assert_eq!(replies[1], replies[0]);
+    }
+
+    /// When the unqualified-ids read fails, the migration notice comes from
+    /// the whole namespace, as it did before the narrow read, instead of
+    /// going missing.
+    #[tokio::test]
+    async fn a_failed_unqualified_ids_read_still_gives_the_migration_notice() {
+        let store = counting_store(6).await;
+        store.fail_unqualified.store(true, Ordering::SeqCst);
+        let dyn_store: Arc<dyn VectorStore> = store.clone();
+        let reply = handle_get_snapshot(json!({ "namespace": NS }), dyn_store)
+            .await
+            .expect("snapshot");
+        assert!(reply.contains("MIGRATION NEEDED -- 2 of"), "{reply}");
+        assert_eq!(store.full_lists.load(Ordering::SeqCst), 1);
+
+        let reference = counting_store(6).await;
+        let dyn_reference: Arc<dyn VectorStore> = reference.clone();
+        let full = get_snapshot_reading(
+            json!({ "namespace": NS }),
+            dyn_reference,
+            SnapshotRead::Full,
+        )
+        .await
+        .expect("full-read snapshot");
+        assert_eq!(reply, full);
+    }
+
+    /// The snapshot no longer lists the whole namespace when its knowledge
+    /// rows decide the reply. The whole-namespace read is counted too, so the
+    /// counter is shown to see the listing main makes.
+    #[tokio::test]
+    async fn the_snapshot_does_not_list_the_whole_namespace() {
+        let store = counting_store(6).await;
+        let dyn_store: Arc<dyn VectorStore> = store.clone();
+        get_snapshot_reading(
+            json!({ "namespace": NS }),
+            dyn_store.clone(),
+            SnapshotRead::Full,
+        )
+        .await
+        .expect("full-read snapshot");
+        assert_eq!(store.full_lists.swap(0, Ordering::SeqCst), 1);
+        handle_get_snapshot(json!({ "namespace": NS }), dyn_store)
+            .await
+            .expect("snapshot");
+        assert_eq!(store.full_lists.load(Ordering::SeqCst), 0);
+    }
+
+    /// With fewer than five accessed rows the top five could reach an unread
+    /// row, so the snapshot falls back to the whole-namespace read.
+    #[tokio::test]
+    async fn too_few_accessed_rows_fall_back_to_the_whole_namespace() {
+        let store = counting_store(0).await;
+        let dyn_store: Arc<dyn VectorStore> = store.clone();
+        handle_get_snapshot(json!({ "namespace": NS }), dyn_store)
+            .await
+            .expect("snapshot");
+        assert_eq!(store.full_lists.load(Ordering::SeqCst), 1);
+    }
+
+    /// Times get_snapshot on a COPY of a real store (never the live one), the
+    /// narrow read against the whole-namespace read, and checks they agree:
+    ///   NS_PROBE_DB=<dir with a copy of ladybug.db>
+    ///   [NS_PROBE_NAMESPACES=<ns1,ns2>] [NS_PROBE_DIMS=768]
+    ///   cargo test --release --bin neurostrata-mcp
+    ///     snapshot_timing_on_a_store_copy -- --ignored --nocapture
+    /// Before each call the doctor state is reset to "ran just now", so no
+    /// call runs the throttled doctor pass.
+    #[tokio::test]
+    #[ignore]
+    async fn snapshot_timing_on_a_store_copy() {
+        let dir = std::path::PathBuf::from(std::env::var("NS_PROBE_DB").expect("NS_PROBE_DB"));
+        let dims: usize = std::env::var("NS_PROBE_DIMS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(768);
+        let store: Arc<dyn VectorStore> = Arc::new(
+            LadybugStore::new(dir.join("ladybug.db").to_string_lossy().to_string(), dims)
+                .expect("open the store copy"),
+        );
+        // Without NS_PROBE_NAMESPACES: NeuroStrata and the largest other one.
+        let namespaces = match std::env::var("NS_PROBE_NAMESPACES") {
+            Ok(v) => v,
+            Err(_) => {
+                let mut sizes = Vec::new();
+                for ns in store.list_namespaces().await.expect("namespaces") {
+                    let n = store
+                        .list(&ns, None, None)
+                        .await
+                        .map(|r| r.len())
+                        .unwrap_or(0);
+                    println!("NAMESPACE_ROWS ns={ns} rows={n}");
+                    sizes.push((n, ns));
+                }
+                sizes.sort();
+                let other = sizes
+                    .iter()
+                    .rev()
+                    .find(|(_, ns)| ns != "NeuroStrata")
+                    .map(|(_, ns)| ns.clone())
+                    .unwrap_or_default();
+                format!("NeuroStrata,{other}")
+            }
+        };
+        // A root with no .git: hook hygiene and the session file stay here.
+        let root = dir.join("snapshot-root");
+        std::fs::create_dir_all(&root).expect("create the probe root");
+        let root = root.to_string_lossy().to_string();
+
+        let reset_doctor = |ns: String| {
+            let store = store.clone();
+            async move {
+                let rid = crate::registry::registry_row_id(&ns);
+                let state = match store.get(&ns, &rid).await {
+                    Ok(Some((_, p))) => p.metadata.get("doctor_state").cloned(),
+                    _ => None,
+                };
+                if let Some(mut state) = state {
+                    state["session_counter"] = json!(1);
+                    state["last_run_ts"] = json!(chrono::Utc::now().timestamp());
+                    state["last_run_version"] = json!(env!("CARGO_PKG_VERSION"));
+                    state["configured_wires"] = json!(crate::task::wiring::known_wire_ids());
+                    state["configured_fires_on"] = json!(crate::task::wiring::VALID_FIRES_ON);
+                    crate::registry::write_doctor_state(&store, &ns, state).await;
+                }
+            }
+        };
+
+        let mut failures: Vec<String> = Vec::new();
+        for ns in namespaces
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let args = json!({ "namespace": ns, "worktree": root });
+            // Warm-up: runs the doctor once on this version, fills the pool.
+            reset_doctor(ns.to_string()).await;
+            let _ = get_snapshot_reading(args.clone(), store.clone(), SnapshotRead::Full).await;
+
+            let all = store.list(ns, None, None).await.expect("list").len();
+            let mut narrow_rows = store
+                .list_excluding_types(ns, SNAPSHOT_BULK_TYPES, SNAPSHOT_BULK_KEYS)
+                .await
+                .expect("narrow list");
+            let read_rows = narrow_rows.len();
+            snapshot_visible_rows(&mut narrow_rows, false);
+            let suffice = snapshot_rows_suffice(
+                &narrow_rows,
+                chrono::Utc::now().timestamp(),
+                "recent_domain",
+                &[],
+            );
+
+            let mut full_ms: Vec<f64> = Vec::new();
+            let mut narrow_ms: Vec<f64> = Vec::new();
+            let mut texts: Vec<(String, String)> = Vec::new();
+            for _ in 0..5 {
+                reset_doctor(ns.to_string()).await;
+                let t = std::time::Instant::now();
+                let full = get_snapshot_reading(args.clone(), store.clone(), SnapshotRead::Full)
+                    .await
+                    .expect("full");
+                full_ms.push(t.elapsed().as_secs_f64() * 1000.0);
+                reset_doctor(ns.to_string()).await;
+                let t = std::time::Instant::now();
+                let narrow =
+                    get_snapshot_reading(args.clone(), store.clone(), SnapshotRead::Narrow)
+                        .await
+                        .expect("narrow");
+                narrow_ms.push(t.elapsed().as_secs_f64() * 1000.0);
+                texts.push((full, narrow));
+            }
+            let median = |v: &[f64]| {
+                let mut v = v.to_vec();
+                v.sort_by(|a, b| a.partial_cmp(b).unwrap());
+                v[v.len() / 2]
+            };
+            // Other parts of the snapshot, timed on their own (median of 5).
+            {
+                let ls = crate::traits::VectorStore::as_any(store.as_ref())
+                    .downcast_ref::<LadybugStore>()
+                    .expect("a LadybugStore");
+                let mut parts: Vec<(&str, Vec<f64>)> = Vec::new();
+                macro_rules! timed {
+                    ($label:expr, $e:expr) => {{
+                        let mut v = Vec::new();
+                        for _ in 0..5 {
+                            let t = std::time::Instant::now();
+                            let _ = $e;
+                            v.push(t.elapsed().as_secs_f64() * 1000.0);
+                        }
+                        parts.push(($label, v));
+                    }};
+                }
+                timed!(
+                    "taxonomy",
+                    crate::rdf::taxonomy::snapshot_taxonomy_section_and_readiness(ls, ns).await
+                );
+                timed!(
+                    "communities",
+                    store.list(ns, None, Some("community_summary")).await
+                );
+                timed!("list_edges", store.list_edges(ns).await);
+                timed!(
+                    "golden_global",
+                    crate::task::collect_golden_rules(&store, ns, Some(&[])).await
+                );
+                timed!(
+                    "registry_get",
+                    store.get(ns, &crate::registry::registry_row_id(ns)).await
+                );
+                timed!("doctor_state_write", reset_doctor(ns.to_string()).await);
+                timed!(
+                    "unqualified_probe",
+                    store.list_unqualified_ingested(ns).await
+                );
+                for (label, v) in &parts {
+                    println!("PART ns={ns} {label}_median_ms={:.1}", median(v));
+                }
+            }
+            // The two reads on their own.
+            let mut list_full_ms = Vec::new();
+            let mut list_narrow_ms = Vec::new();
+            for _ in 0..5 {
+                let t = std::time::Instant::now();
+                let _ = store.list(ns, None, None).await.expect("list");
+                list_full_ms.push(t.elapsed().as_secs_f64() * 1000.0);
+                let t = std::time::Instant::now();
+                let _ = store
+                    .list_excluding_types(ns, SNAPSHOT_BULK_TYPES, SNAPSHOT_BULK_KEYS)
+                    .await
+                    .expect("narrow list");
+                list_narrow_ms.push(t.elapsed().as_secs_f64() * 1000.0);
+            }
+            let sorted_lines = |s: &str| {
+                let mut v: Vec<&str> = s.lines().collect();
+                v.sort();
+                v.join("\n")
+            };
+            let same = texts.iter().all(|(f, n)| f == n);
+            let same_lines = texts
+                .iter()
+                .all(|(f, n)| sorted_lines(f) == sorted_lines(n));
+            let full_stable = texts.windows(2).all(|w| w[0].0 == w[1].0);
+            let full_stable_lines = texts
+                .windows(2)
+                .all(|w| sorted_lines(&w[0].0) == sorted_lines(&w[1].0));
+            println!(
+                "SNAPSHOT_TIMING ns={ns} rows={all} narrow_rows={read_rows} suffice={suffice} \
+                 full_median_ms={:.1} narrow_median_ms={:.1} \
+                 list_full_median_ms={:.1} list_narrow_median_ms={:.1} \
+                 full_ms={full_ms:.1?} narrow_ms={narrow_ms:.1?} \
+                 same_text={same} same_lines_any_order={same_lines} \
+                 full_vs_full_same_text={full_stable} full_vs_full_same_lines={full_stable_lines}",
+                median(&full_ms),
+                median(&narrow_ms),
+                median(&list_full_ms),
+                median(&list_narrow_ms),
+            );
+            for (k, (f, n)) in texts.iter().enumerate() {
+                if f == n {
+                    continue;
+                }
+                let fl: Vec<&str> = f.lines().collect();
+                let nl: Vec<&str> = n.lines().collect();
+                let only_full: Vec<&&str> = fl.iter().filter(|l| !nl.contains(l)).collect();
+                let only_narrow: Vec<&&str> = nl.iter().filter(|l| !fl.contains(l)).collect();
+                println!("RUN {k} DIFF only_full={only_full:?} only_narrow={only_narrow:?}");
+            }
+            for w in texts.windows(2) {
+                if w[0].0 != w[1].0 {
+                    let a: Vec<&str> = w[0].0.lines().collect();
+                    let b: Vec<&str> = w[1].0.lines().collect();
+                    for (i, (x, y)) in a.iter().zip(b.iter()).enumerate() {
+                        if x != y {
+                            println!("FULL VS FULL first diff line {i}:\n  a: {x}\n  b: {y}");
+                            break;
+                        }
+                    }
+                    break;
+                }
+            }
+            if !same_lines {
+                failures.push(ns.to_string());
+            }
+        }
+        // Not asserted: this probe only reports the differences it finds.
+        println!("DIFFER_BEYOND_LINE_ORDER {failures:?}");
     }
 }

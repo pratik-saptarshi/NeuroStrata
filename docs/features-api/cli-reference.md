@@ -10,11 +10,13 @@ NeuroStrata provides a standalone compiled CLI binary (`neurostrata-mcp`) alongs
 
 ### `daemon`
 
-Starts the NeuroStrata MCP server (HTTP loopback on `127.0.0.1:34343` and/or stdio transport). Only one daemon instance may hold the store lock at a time. File-governance MCP calls accept absolute paths, resolving equivalent relative and absolute spellings against the caller and registered project roots; see [MCP & HTTP API](mcp-and-http-api.md).
+Starts the NeuroStrata MCP server (HTTP loopback on `127.0.0.1:34343` and/or stdio transport). Only one daemon instance may hold the store lock at a time. When a CLI command auto-starts the daemon, the detached process does not inherit the starting session's identity environment; caller session identity is supplied per request; a task held by a live session cannot be claimed again, and the harness plugins stamp the caller's real id. File-governance MCP calls accept absolute paths, resolving equivalent relative and absolute spellings against the caller and registered project roots; see [MCP & HTTP API](mcp-and-http-api.md).
 
 ```bash
 neurostrata-mcp daemon
 ```
+
+Startup fails before any hook, daemon, or database work when the retired `NEUROSTRATA_BUFFER_POOL_MB` variable is set or the loaded config contains `storage_hygiene.buffer_pool_mb`. The error names the exact byte replacement: `NEUROSTRATA_BUFFER_POOL_BYTES=<mb * 1048576>` or `store.buffer_pool_bytes=<mb * 1048576>`. The megabyte spellings are recognized only to produce that error, never as pool configuration; bytes-only settings govern (`neurostrata-o6d1`, `#414`). See [Building](ops/building.md).
 
 ### `status`
 
@@ -130,6 +132,8 @@ _Example:_
 neurostrata-mcp ingest ./src my-rust-project
 ```
 
+Namespaces that begin with `__neurostrata_ingest_stage__` are reserved for internal staging. Both `ingest` and `ingest-scip` refuse them before the directory or index is read, before the fallback store is prepared, and before `NEUROSTRATA_CLEAR_BEFORE_INGEST` can clear any stored rows. The dry-run form applies the same refusal before walking the tree, so a reserved destination is never probed. Once an ingest has started, a refusal or failure is recorded as failed in the enrichment registry instead of being left active until the stale-lock timeout.
+
 ### `project-context` & `export-graph`
 
 Binds stable source identifiers to `.NeuroStrata` project markers and exports the relational memory graph as JSON for the Web UI and Obsidian canvas.
@@ -178,22 +182,47 @@ Idempotently imports legacy JSONL task records into the Central Executive store.
 neurostrata-mcp task import <namespace> --from-beads <path>
 ```
 
+On success it prints one summary line: `Imported {created} new task(s) into '{namespace}'; skipped {skipped_existing} already imported; {non_issue_lines} non-issue line(s), {malformed_lines} malformed line(s); {redactions} secret(s) redacted.` The trailing redaction count is the number of secrets the scanner stripped from the imported records before they were written.
+
 ### `hooks install`
 
 Installs `.git/hooks/pre-push` (strict task gate) and `.git/hooks/pre-commit` (graph-query ledger) plus detected agent harness plugins.
 
 ```bash
-neurostrata-mcp hooks install [--force]
+neurostrata-mcp hooks install [--force] [--namespace <ns>]
 ```
-The pre-push hook gates the project's configured namespace (see `namespace resolve`) and the checkout's folder name; the pre-commit hook records against the configured namespace. The pre-push hook blocks the push when `neurostrata-mcp` is missing, when `namespace resolve` fails, or when the gate exits with anything other than 0 or 1.
+
+It also writes the project marker `.NeuroStrata/config.json` at the main checkout's top, for `--namespace` or, without it, for the one namespace the harness configs, `NEUROSTRATA_NAMESPACE` and `.NeuroStrata/session_queries.json` agree on (never the folder name). When they name none or disagree, it writes no marker, still installs the hooks, and lists the candidates. When the namespace's cached root is a subfolder, or the change would stop memories matching, it writes no marker and says which `root set` to run. When another namespace's marker covers the folder, or it runs inside a split subfolder of another namespace, it installs nothing (exit 1). When the marker is in place but the cached root could not be set, it installs the hooks, prints why on stderr and exits 1. `--namespace` is also written into every harness config; without it, a namespace that a marker now covers the checkout for goes into configs that name none. Detected harness hook files (`.claude/settings.local.json`, `.codex/hooks.json`, `.github/hooks/neurostrata.json`, and `.opencode/opencode.json`) are wired idempotently for tool-guard, session lifecycle, and Working-Set GC prompt/context hooks. See [Project root](ops/project-root.md).
+The pre-push hook gates the project's configured namespace (see `namespace resolve`) and the checkout's folder name when that is a valid namespace; the pre-commit hook records against the configured namespace. The pre-push hook blocks the push when `neurostrata-mcp` is missing, when `namespace resolve` fails, or when the gate exits with anything other than 0 or 1.
 
 ### `namespace resolve`
-Prints the namespace configured for a project. Order: `NEUROSTRATA_NAMESPACE` in `.claude/settings.local.json` (its `env` block, else a hook command in the installer's exact form `NEUROSTRATA_NAMESPACE=<ns> node "<runner>"` that runs the installer's `.NeuroStrata/plugins/claude/cli-hook.mjs`), then `namespace` in the opencode, codex, hermes, openclaw or GitHub CLI plugin config, read from the checkout, else from the main checkout of a linked worktree; then `NEUROSTRATA_NAMESPACE` in the environment (surrounding quotes dropped); then the `namespace` field of `.NeuroStrata/session_queries.json`; the main checkout's folder name last (outside git, the same files in `dir` itself, then its folder name). A namespace is letters, digits, `-`, `_`, `.` and `:`, starting with a letter or digit; any other value is skipped, and a config value in quotes is not one. When harness configs name different namespaces, it prints a warning on stderr and uses the first in the order above (Claude, opencode, codex, hermes, openclaw, GitHub CLI). It exits non-zero with an error on stderr, so the `pre-push` hook blocks the push, when `dir` does not exist, when a harness config exists but cannot be read or parsed (a UTF-8 byte order mark included; the error names the file), or when nothing names a namespace and the folder name is not one (a space in it, say). A relative `dir` is taken against the current directory. It opens no database and starts no daemon. The `pre-push` and `pre-commit` hooks use it; the `pre-commit` hook also sets the ledger's `namespace` field to its answer.
 
-`hooks install`, `get_snapshot`'s hook refresh and the daemon's startup install refresh the harness plugin files. They write a namespace into a harness config only when it came from a harness config or, for `hooks install` and the CLI, `NEUROSTRATA_NAMESPACE` (the daemon does not read its own environment: one daemon serves every project); a ledger or folder-name answer is never written there. Each config keeps a usable namespace it already names, a config that cannot be read is left as it is, and a config with no namespace to write is not written. Config files are written through a temporary file and a rename.
+Prints the namespace configured for a project. Order: the `namespace` of the project marker `.NeuroStrata/config.json` found from `dir` upward, then the primary CLI-agent harness's plugin config `.NeuroStrata/plugins/<harness>/neurostrata.json`, else `NEUROSTRATA_NAMESPACE` in that harness's local settings JSON (its `env` block, else a hook command in the installer's exact form `NEUROSTRATA_NAMESPACE=<ns> node "<runner>"` that runs the installer's plugin hook), then `namespace` in the other detected CLI-agent harness plugin configs, read from `dir` itself, then its checkout, else from the main checkout of a linked worktree; then `NEUROSTRATA_NAMESPACE` in the environment (surrounding quotes dropped); then the `namespace` field of `.NeuroStrata/session_queries.json`; the main checkout's folder name last (outside git, the same files in `dir` itself, then its folder name). A namespace is letters, digits, `-`, `_`, `.` and `:`, starting with a letter or digit; any other value is skipped, and a config value in quotes is not one. When harness configs name different namespaces and no marker decides, it prints a warning on stderr and uses the first in the order above (the primary harness, then the other detected harnesses in detection order). Namespaces that differ only in letter case are the same namespace. It exits non-zero with an error on stderr, so the `pre-push` hook blocks the push, when `dir` does not exist, when the project marker or a harness config exists but cannot be read or parsed (a UTF-8 byte order mark included; the error names the file), or when nothing names a namespace and the folder name is not one (a space in it, say). A relative `dir` is taken against the current directory. It opens no database and starts no daemon. The `pre-push` and `pre-commit` hooks use it; the `pre-commit` hook also sets the ledger's `namespace` field to its answer, and when the lookup fails it falls back to the ledger's field, then the folder name, with the lookup's error left on stderr.
+
+`hooks install`, `get_snapshot`'s hook refresh and the daemon's startup install refresh the harness plugin files. Apart from `hooks install`'s `--namespace` or marker namespace (above), they write a namespace into a harness config only when it came from a harness config or, for `hooks install` and the CLI, `NEUROSTRATA_NAMESPACE` (the daemon does not read its own environment: one daemon serves every project); a ledger or folder-name answer is never written there. Each config keeps a usable namespace it already names, a config that cannot be read is left as it is, and a config with no namespace to write is written without one (the runner finds the namespace when it runs). Config files are written through a temporary file and a rename. When the project marker cannot be read, `hooks install` and `get_snapshot`'s refresh write no new namespace into any config and say so; the daemon's startup install logs one warning naming the file and keeps each config's own namespace.
+
 ```bash
 neurostrata-mcp namespace resolve [dir]
+neurostrata-mcp namespace resolve --pushed [dir]
 ```
+
+With `--pushed` it reads the pre-push hook's stdin (`<local ref> <local sha> <remote ref> <remote sha>` lines) and prints, one per line, every namespace the push must pass the task gate for: the checkout's folder name, the resolved namespace, the namespace of the marker over each path the pushed commits change, read from the pushed commit, and the namespace a marker the push deletes or changes named at the remote tip. It exits 1 on an unreadable marker on a pushed path, on a stdin line it cannot read, or when a committed and an untracked marker disagree.
+
+### `root show`, `root set` & `root audit`
+
+Read and write the project marker `.NeuroStrata/config.json` (see [Project root](ops/project-root.md)).
+
+```bash
+neurostrata-mcp root show [dir]
+neurostrata-mcp root audit [dir] [--namespace <ns>] [--for-root <path>] [--json]
+neurostrata-mcp root set <dir> --namespace <ns> [--source-id <id>] [--replace] [--force]
+```
+
+- `root show` (read-only): the marker that applies to `dir` (default: the current folder) and how it was found, its namespace and `source_id`, whether git tracks it (`unknown` when git fails), the cached root, other markers below the marker root (in a linked worktree also those only in the main checkout, labeled), and project-context bindings to missing folders (`unknown` when the user config cannot be read). It notes a `.NeuroStrata` folder spelled in another letter case (also in a linked worktree's main checkout), which is not a marker. Control characters in the text it prints are spelled out (`\x1b`, `\n`). A daemon that does not answer `/info` within 2 seconds counts as unknown. It starts no daemon; with no daemon it takes the store lock and holds it while it reads the store.
+- `root audit` (read-only): memories whose stored paths are absolute inside the root, each with the `neurostrata_supersede_memory` call that fixes it, and paths that need a decision. `--for-root <path>` spells the corrections relative to a planned new root (relative keys of the current root included), so `root set <path>` passes after they are applied. Exits 0 when nothing is fixable, else 1. A user config that cannot be read or parsed is an error; a missing one means no project-context bindings.
+- `root set`: writes the marker (in the main checkout for a linked worktree) and sets the cached root; the command writes every file itself, and a running daemon only updates the cached root (with none, the store is opened directly). Refuses a root change that would stop memories matching unless `--force` (for an unrelated new root: keys whose file exists under the old root but not the new one); refuses another namespace's marker in `<dir>` or a second marker for the namespace in the checkout unless `--replace`; binds `--source-id` only when it is unbound or bound to a missing folder.
+
+The marker is strict JSON: `version` 1, `namespace`, and optionally `source_id` (a string, not `null`); `src/schemas/root-config.schema.json` documents it. A new marker is published with a hard link, so the filesystem must support hard links (exFAT and FAT do not). The home folder, a filesystem or drive root, and a folder outside git with a checkout below it may not hold a marker; that last check looks four levels down and skips `node_modules` and `target`.
 
 ---
 
@@ -228,9 +257,16 @@ neurostrata-mcp learn rollback
 neurostrata-mcp learn reset
 ```
 
+`learn train VERSION` normalizes `VERSION` once (leading/trailing whitespace is trimmed) and uses that same identity for the candidate artifact, evaluation report, and promoted `active_version`. A blank normalized version is refused before any candidate artifact is written, and training for whitespace-equivalent versions is serialized. Promotion requires both the evaluation report and the loaded candidate bundle to declare that exact identity. Persisted active and previous-good versions are trimmed on load, so models promoted by older runs still gate. The serving provider reports the identical manifest identity, so a promoted model leaves shadow mode and can gate bare standalone writes. Evaluation refuses reports whose candidate is missing or the default placeholder.
+
+Dataset files are written under a version-specific directory so concurrent
+trainings for different versions never overwrite shared dataset files. After a
+successful promotion, the active bundle is copied into the serving location so
+`learn train` output and serving readers see the identical bundle.
+
 ### `laya`
 
-Fetches a pinned, checksum-verified Laya ONNX duplicate-judgment bundle into `artifacts/laya-bundle` by default.
+Fetches a pinned, checksum-verified Laya ONNX duplicate-judgment bundle into `artifacts/laya-bundle` by default. Downloads are staged in an isolated directory and validated there (declared identity and non-empty string `embedder_id`) before the target symlink is atomically re-pointed at the new content directory; readers never see a missing bundle, a failed or invalid fetch leaves any usable installed bundle untouched, concurrent fetches cannot interleave their files, and an interrupted legacy conversion is journaled for recovery on the next fetch or load.
 
 ```bash
 neurostrata-mcp laya [MODEL] [--out-dir <dir>]
@@ -252,12 +288,24 @@ Read-only upgrade and schema consistency audit across one or all namespaces, wit
 neurostrata-mcp doctor [--namespace <ns>]
 ```
 
+Each namespace is classified against its live generation set read before and after the row scan (bounded retries). If a concurrent ingest keeps changing the set, `doctor` skips that namespace with a warning on stderr instead of printing transient counts; a plain listing still gets its rows.
+
+Rule targets are stored as `ns::path`, without an ingest generation, so a rule stays on its file across re-ingests and from every worktree. `doctor` counts a stored `ns::path` target as present when it resolves to that same path; on an exact-target vault row the target binds only its literal id or its own-namespace-stripped alias, never a generation node or path suffix. A namespace-qualified target never resolves by the end of its path, so one whose file is gone counts as matching nothing. A plain target on a row with exact targets (vault notes bind only the literal id) counts as resolvable when its literal or stripped spelling names a stored row. The `task_complete` precheck uses the same rule. `normalize-metadata` rewrites a generation-pinned `ns::G::path` target in `related_to`, `contained_by`, `governs`, `extracted_from` or `depends_on` to `ns::path`, as the post-ingest pass does. It leaves rows with exact targets (vault notes, including legacy rows carrying the exact marker without vault provenance) and rows imported through the mesh unchanged.
+
 ### `bus-metrics`
 
 Queries the Thalamic Bus event dispatcher counters (`published`, `delivered`, `dropped`, `queue_depth`) over HTTP.
 
 ```bash
 neurostrata-mcp bus-metrics
+```
+
+### Logging
+
+All `tracing` output goes to **stderr**, never stdout. Stdout is the MCP stdio channel, so a log line there would corrupt the protocol; the process installs one subscriber at startup with ANSI escapes off, and a second install is a no-op. `RUST_LOG` sets the filter. When it is unset or cannot be parsed (for example `RUST_LOG=neurostrata_mcp=lolwut`), the filter falls back to `info` rather than failing startup or going silent.
+
+```bash
+RUST_LOG=debug neurostrata-mcp status
 ```
 
 ### `backup` & `restore`
@@ -270,6 +318,10 @@ neurostrata-mcp restore <backup_dir> --into <new_db_path>
 ```
 
 `backup --no-open` copies the database, its write-ahead log, the checkpoint shadow, and the store-state sidecar directly to disk without opening or checkpointing the store. It **takes the store lock and holds it for the whole copy** (`#209`, `#241`): it refuses while another process holds the lock, and it fails closed when the lock cannot be taken at all, because an untakeable lock is not evidence that the store is free. Holding the lock across the window means a daemon that starts mid-copy cannot change the files being captured. Use a plain `backup <dir>` (daemon-coordinated) or `shutdown` first when the daemon is running.
+
+`restore` likewise **takes the target's store lock before it re-checks the destination and holds it until the database, every companion (`.wal`, `.wal.checkpoint`, `.shadow`, `.pinned.tmp`, `.store-state.json`), the post-install verification open, and the namespace listing have all completed**. A concurrent daemon or CLI command therefore cannot observe a half-restored store; the lock is released only after the restored set is complete or the failed copy has been rolled back.
+
+Each member is staged **inside a private `<parent>/.<target>.restore-<pid>-<nonce>` directory (mode 0700), created exclusively with no symlink followed** (`#212a`, `#594`). On Linux, dead leftovers bearing a `creator-pid` marker from a process that is no longer alive and containing only restore-created member/stash entries are reclaimed automatically; on non-Linux platforms liveness is not probed (a pid is treated as live), so such leftovers are not reclaimed automatically. Any pre-existing foreign entry is left untouched as the restore selects a fresh random nonce. Each staged file is hashed through a held open descriptor against the verified `SnapshotChecksums` map accepted during verification, and the installed inode is re-checked after rename before syncing the parent directory.
 
 ### `semantic-eval`
 
@@ -306,6 +358,19 @@ neurostrata-mcp doc-gate [--root <path>] [--json]
 - **Exit `0`:** All tiers pass; required files present; no prohibited substrings.
 - **Exit `1`:** Manifest violation (missing required files, prohibited substrings, surface-diff failures).
 - `--json`: Machine-readable report for CI integration.
+
+#### Poisoned-lock policy
+
+In the subsystems converted under #415 — the blob store (`src/learning/blob_store.rs`), recall
+metrics (`src/recall_metrics.rs`), ingest jobs (`src/ingest_jobs.rs`), and the event bus
+(`src/events/bus.rs`) — shared state is acquired through `lock_or_err` in `src/util.rs`. In those
+subsystems a poisoned lock (a thread panicked while holding it) never panics the daemon and never
+adopts the half-mutated payload: `Result`-returning operations fail with `LockPoisoned`, and
+non-`Result` operations degrade that one operation (for example, a poisoned event-bus registry
+snapshot skips one pulse while the dispatcher keeps running). Every poison emits `tracing::error!`
+naming the site. This policy does not yet cover the daemon's other shared-state locks (for example
+`src/buffer.rs`, the lexical index, and `TimeSeriesStore`), which still recover the guarded payload
+via `into_inner()`; converting them is follow-up work, not a guarantee this page makes today. (neurostrata-k02x).
 
 ### `workflow`
 
@@ -351,6 +416,16 @@ neurostrata-mcp taxonomy gaps
 neurostrata-mcp taxonomy advise [--top-k 5]
 neurostrata-mcp taxonomy validate-dag
 ```
+
+### `migrate-taxonomy-ids`
+
+Offline, idempotent migration for legacy tilde-escaped taxonomy thesis/concept row IDs (#468).
+
+```bash
+neurostrata-mcp migrate-taxonomy-ids [--namespace <ns>] [--dry-run]
+```
+
+Inventories active thesis/concept rows by namespace, maps legacy tilde IDs to canonical DR-2-safe IDs (`thesis_row_id`/`concept_row_id`), and atomically retires legacy rows with a CAS swap (canonical copy + legacy `superseded_by`/`migrated_to_canonical_id`). Inactive/migrated legacy rows are left readable and skipped. Reports scanned/migrated/skipped/conflicted/failed; exits nonzero on conflicts/failures. Safe to re-run; `--dry-run` reports without writing.
 
 ### `scenario`, `object-view`, `diff-tour` & `insights`
 
@@ -430,3 +505,7 @@ neurostrata-mcp vault-sync import NeuroStrata /path/to/vault /path/to/out [princ
 ```
 
 Export writes one YAML-LD Markdown note per memory readable by `principal` (ReBAC `can_read_memory`; default `default`), plus `topology.canvas` (Open JSON Canvas 1.0) under `output_dir`. Import secret-scans and SHACL-validates (`Mode::Native`) every `*.md` BEFORE any store write — violating notes are skipped and reported in `errors`, never partially stored; each stored note passes a ReBAC `can_write_memory` check. Unresolved `[[WikiLinks]]` materialize as `stub: true` notes. `vault_path`/`output_dir` resolve under the process cwd (CLI/MCP J6 boundary); the HTTP daemon instead validates against its startup root and `allowed_external_dirs`. The same behavior is available over HTTP as `POST /vault-sync`. See [`ops/obsidian.md`](ops/obsidian.md).
+
+## Test-Only Model Environment Serialization
+
+Tests in the CLI binary that override the process-wide `NEUROSTRATA_MODEL` variable acquire one shared `MODEL_ENV_TEST_LOCK` for the whole test. This keeps parallel tests from observing another test's override or restoring a stale value. No CLI command or runtime behavior changes.

@@ -1,5 +1,6 @@
 import NeuroStrata
 import NeuroStrata.DerivationCertificate
+import NeuroStrata.WorkingSetGc
 
 open NeuroStrata.TaskMachine
 open NeuroStrata.SynapticMesh
@@ -16,6 +17,7 @@ open NeuroStrata
 open NeuroStrata.Taxonomy
 open NeuroStrata.WorkflowStage
 open NeuroStrata.DerivationCertificate
+open NeuroStrata.WorkingSetGc
 
 def boolToStr (b : Bool) : String := if b then "true" else "false"
 
@@ -100,12 +102,28 @@ def main : IO Unit := do
             IO.println s!"MESH_MERGE|{l.asStr}|{c.asStr}|{boolToStr sameSup}|{boolToStr contentChanged}|{boolToStr concurrent}|{tag}"
   for (c, m) in [(1, 2), (2, 2), (3, 2)] do
     IO.println s!"EPOCH_GATE|{c}|{m}|{epochGate c m |>.asTag}"
-  let ageCases : List (String × Option Int) := [("none", none), ("live", some 1800), ("stale", some 3601)]
+  let relations : List HolderRelation := [.unheld, .caller, .other]
+  let claimStates : List ClaimState := [.live, .endedByHolderSession, .endedOther, .stale]
   for s in statuses do
-    for sameSession in [false, true] do
-      for (ageLabel, ageVal) in ageCases do
-        let tag := evaluateClaim s sameSession ageVal 3600 |>.asTag
-        IO.println s!"TASK_CLAIM|{s.asStr}|{boolToStr sameSession}|{ageLabel}|{tag}"
+    for r in relations do
+      for cs in claimStates do
+        for takeover in [false, true] do
+          for hasReason in [false, true] do
+            for namesHolder in [false, true] do
+              let tag := evaluateClaim s r cs takeover hasReason namesHolder |>.asTag
+              IO.println s!"TASK_CLAIM|{s.asStr}|{r.asStr}|{cs.asStr}|{boolToStr takeover}|{boolToStr hasReason}|{boolToStr namesHolder}|{tag}"
+  for hasSession in [false, true] do
+    for hasObject in [false, true] do
+      for r in relations do
+        for cs in claimStates do
+          let tag := if mayChangeStatus hasSession hasObject r cs then "allow" else "refuse_not_holder"
+          IO.println s!"HOLDER_STATUS|{boolToStr hasSession}|{boolToStr hasObject}|{r.asStr}|{cs.asStr}|{tag}"
+  for cs in claimStates do
+    for secs in ([none, some (-1), some 0, some 60, some 61] : List (Option Int)) do
+      let secsStr := match secs with
+        | none => "none"
+        | some n => toString n
+      IO.println s!"HANDOVER|{cs.asStr}|{secsStr}|60|{boolToStr (handoverAllowed cs secs 60)}"
   for perm in [false, true] do
     for shareable in [false, true] do
       for counter in [false, true] do
@@ -323,7 +341,7 @@ def main : IO Unit := do
           let tag := evaluateWalVerdict e proved ckpt applied |>.asTag
           IO.println s!"WAL_VERDICT|{e.asTag}|{boolToStr proved}|{boolToStr ckpt}|{boolToStr applied}|{tag}"
   -- OWL 2 RL derivation certificate verification (Capability A, neurostrata-s0l0)
-  for rule in [.prpDom, .prpRng, .prpTrp, .prpSymp, .prpInv, .prpSpo1, .prpSpo2, .prpEqp, .caxSco, .caxEqc, .clsHv, .clsSvf, .clsAvf, .caxDwViolation, .owlUniverse, .scmEqc, .rdfsScoTrans, .eqSym, .eqTrans, .eqRepS, .eqRepP, .eqRepO, .clsInt1, .clsInt2, .clsUni, .rdfsContainer] do
+  for rule in [.prpDom, .prpRng, .prpTrp, .prpSymp, .prpInv, .prpSpo1, .prpSpo2, .prpEqp, .caxSco, .caxEqc, .clsHv, .clsSvf, .clsAvf, .caxDwViolation, .owlUniverse, .scmEqc, .rdfsScoTrans, .eqSym, .eqTrans, .eqRepS, .eqRepP, .eqRepO, .clsInt1, .clsInt2, .clsUni, .rdfsContainer, .scmSpo, .scmEqp1, .scmEqp2, .clsOo, .prpFp, .prpIfp, .prpIrp, .prpAsyp, .prpPdw, .clsCom] do
     let pcOk := minPremiseCount rule
     let pcBad := pcOk - 1
     let vOk := verifyDerivationStepStructure rule pcOk |>.asStr
@@ -360,10 +378,14 @@ def main : IO Unit := do
   -- full certificate verification (C3: no 64-step bypass)
   let stepSco : CertificateStep := ⟨8, 2, true⟩
   let stepTrp : CertificateStep := ⟨2, 3, true⟩
+  let stepClsInt1 : CertificateStep := ⟨22, 4, true⟩
+  let stepClsOo : CertificateStep := ⟨29, 3, true⟩
   let stepBadRule : CertificateStep := ⟨255, 2, true⟩
   let stepBadPc : CertificateStep := ⟨8, 1, true⟩
   let stepBadChain : CertificateStep := ⟨8, 2, false⟩
   let fValid := verifyDerivationCertificate 1 true [stepSco, stepTrp] true |>.asStr
+  let fClsInt1 := verifyDerivationCertificate 1 true [stepClsInt1] true |>.asStr
+  let fClsOo := verifyDerivationCertificate 1 true [stepClsOo] true |>.asStr
   let fUnknown := verifyDerivationCertificate 1 true [stepBadRule] true |>.asStr
   let fPc := verifyDerivationCertificate 1 true [stepBadPc] true |>.asStr
   let fChain := verifyDerivationCertificate 1 true [stepBadChain] true |>.asStr
@@ -380,3 +402,47 @@ def main : IO Unit := do
   IO.println s!"CERT_FULL|2|true|[8:2:true]|true|{fProfile}"
   IO.println s!"CERT_FULL|1|true|[8:2:true]|false|{fProof}"
   IO.println s!"CERT_FULL|1|true|70x[8:2:true]|true|{fBig}"
+  IO.println s!"CERT_FULL|1|true|[22:4:true]|true|{fClsInt1}"
+  IO.println s!"CERT_FULL|1|true|[29:3:true]|true|{fClsOo}"
+  -- Generational working-set GC: 2,560 rows appended in canonical order.
+  let workingSetTiers : List WorkingSetTier :=
+    [.immortal, .pinnedRoot, .youngGen, .evictedStub]
+  let workingSetAges : List Nat := [0, 1, 3, 4, 4294967295]
+  let workingSetIdleLimits : List Nat := [0, 3]
+  let workingSetNodeBytes : List Nat := [0, 1, 256, 4294967295]
+  let workingSetProjections : List Nat := [0, 4096, 4097, 4294967295]
+  let workingSetFrameLimits : List Nat := [0, 4096]
+  for tier in workingSetTiers do
+    for turnAge in workingSetAges do
+      for maxIdleTurns in workingSetIdleLimits do
+        for nodeBytes in workingSetNodeBytes do
+          for projectedFrameBytes in workingSetProjections do
+            for maxFrameBytes in workingSetFrameLimits do
+              for isReReferenced in [false, true] do
+                let input : WorkingSetEvictionInput :=
+                  { tier, turnAge, maxIdleTurns, nodeBytes, projectedFrameBytes
+                    maxFrameBytes, isReReferenced }
+                let action := evaluateWorkingSetEviction input
+                IO.println s!"WORKING_SET_GC|{tier.asStr}|{turnAge}|{maxIdleTurns}|{nodeBytes}|{projectedFrameBytes}|{maxFrameBytes}|{boolToStr isReReferenced}|{action.asTag}"
+  -- KV-cache tier routing: 4 tiers × 2 system-channel states = 8 rows.
+  let cacheTiers : List WorkingSetTier :=
+    [.immortal, .pinnedRoot, .youngGen, .evictedStub]
+  for tier in cacheTiers do
+    for hasSystemChannel in [false, true] do
+      let cacheTier := evaluateWorkingSetCacheTier tier hasSystemChannel
+      IO.println s!"WORKING_SET_CACHE_TIER|{tier.asStr}|{boolToStr hasSystemChannel}|{cacheTier.asTag}"
+  -- Quantized stride folding: 4 × 4 × 2 × 2 × 2 = 128 rows.
+  let foldTotalMessages : List Nat := [0, 12, 20, 28]
+  let foldMessageIndices : List Nat := [0, 7, 8, 19]
+  let foldHotTails : List Nat := [0, 12]
+  let foldStrides : List Nat := [0, 8]
+  for totalMessages in foldTotalMessages do
+    for messageIndex in foldMessageIndices do
+      for hotTailCount in foldHotTails do
+        for stride in foldStrides do
+          for isProtected in [false, true] do
+            let input : WorkingSetStrideInput :=
+              { totalMessages, messageIndex, hotTailCount, stride
+                isProtectedSystemOrPinned := isProtected }
+            let action := evaluateWorkingSetStrideFold input
+            IO.println s!"WORKING_SET_STRIDE_FOLD|{totalMessages}|{messageIndex}|{hotTailCount}|{stride}|{boolToStr isProtected}|{action.asTag}"

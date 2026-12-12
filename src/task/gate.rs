@@ -197,20 +197,21 @@ pub fn stale_memory_violations(memories: &[SearchResult], now: i64) -> Vec<Viola
     out
 }
 
-/// Whether a row is retired history: its `metadata.valid_to` has passed.
+/// Whether a row is retired history. This delegates to the store's single
+/// retirement predicate (`store::ladybug::is_retired_at` over
+/// `effective_valid_to`, itself `formal_kernel::is_retired_at` on the parsed
+/// expiry): a past `valid_to` in integer, float, or RFC 3339 shape, a
+/// replacement named in `superseded_by`, an explicit retirement marker
+/// (`retired`, or a superseded/tombstoned `lifecycle_state`), or a present
+/// but unreadable `valid_to` (read as 0, hidden). One predicate for gate,
+/// store reads, and Lock 2, so no surface forgives a row another hides or
+/// judges a row another forgives.
 ///
 /// A retired row records something that used to be true -- a superseded
 /// memory, an expired rule -- and is not a live claim, so the gate does
-/// not judge it. Malformed expiry metadata is not proof of retirement, so
-/// such a row stays live and keeps failing closed.
-///
-/// This deliberately disagrees with the store's own retirement filter
-/// (`store::ladybug::is_retired_at`), which treats an unparseable expiry as
-/// expired and hides the row from search. The store hides; the gate
-/// refuses to forgive. A row the gate still judges is at least still
-/// visible in `task_list`.
+/// not judge it.
 pub(crate) fn is_retired(metadata: &Value, now: i64) -> bool {
-    crate::formal_kernel::is_retired_at(metadata.get("valid_to").and_then(Value::as_i64), now)
+    crate::store::ladybug::is_retired_at(metadata, now)
 }
 
 /// The chain bound: a namespace is written by many hands, so a loop in the
@@ -322,6 +323,34 @@ pub fn extraction_exists(memories: &[SearchResult], task_id: &str, now: i64) -> 
     })
 }
 
+/// The id of the LIVE lesson row that discharges `task_id`: the memory that
+/// declares `metadata.extracted_from` naming any id in the task's work
+/// lineage. This is the authoritative target of the extraction edge -- the
+/// completion pulse must announce the row the edge actually points at, never
+/// an id guessed from the write path. `None` when no live lesson exists.
+pub fn extraction_target(memories: &[SearchResult], task_id: &str, now: i64) -> Option<String> {
+    let lineage = work_lineage(memories, task_id);
+    memories
+        .iter()
+        .find(|m| {
+            m.id != task_id
+                && !is_retired(&m.payload.metadata, now)
+                && m.payload
+                    .metadata
+                    .get("extracted_from")
+                    .and_then(|v| v.as_array())
+                    .is_some_and(|arr| {
+                        arr.iter().any(|target| {
+                            target
+                                .as_str()
+                                .is_some_and(|t| lineage.iter().any(|id| id == t))
+                        })
+                    })
+        })
+        .map(|m| m.id.clone())
+        .filter(|id| !id.is_empty())
+}
+
 /// Whether a retired row's lesson is carried by a live successor: the row
 /// that replaced it is itself a completed task whose own inbound extraction
 /// edge exists.
@@ -355,6 +384,19 @@ pub fn task_status(result: &SearchResult) -> Status {
         .unwrap_or(Status::Open)
 }
 
+/// The worktree the task's claim stamped, if any, also after its session's
+/// end ([`super::claim::scope_of`]).
+pub fn task_worktree(result: &SearchResult) -> Option<String> {
+    super::claim::scope_of(result.payload.metadata.get("task")).1
+}
+
+/// Whether the task's claim was stamped in the worktree at `root`. The claim
+/// stores a canonicalized path (`\\?\C:\...` on Windows) while callers send
+/// their plain root, so the two are compared as locations, not as strings.
+pub fn task_in_worktree(result: &SearchResult, root: &str) -> bool {
+    task_worktree(result).is_some_and(|w| crate::paths::same_location(&w, root))
+}
+
 /// The age of `metadata.task.<first parseable key>`, in seconds. Crate-visible
 /// because the claim handler needs the same liveness window the gate's
 /// staleness advisory uses.
@@ -367,23 +409,28 @@ pub(crate) fn age_secs(meta: Option<&Value>, keys: &[&str], now: i64) -> Option<
         if s.is_empty() {
             continue;
         }
-        match chrono::DateTime::parse_from_rfc3339(s) {
-            // Corrupt clocks can be arbitrarily far from `now`; saturate
-            // instead of overflowing the i64 age on a debug build.
-            Ok(stamp) => return Some(now.saturating_sub(stamp.timestamp())),
-            // Silence is how a corrupt timestamp hides forever: a stamped
-            // clock that cannot be parsed is logged, then the next key is
-            // tried (a task with one bad and one good stamp still ages).
-            Err(_) => {
-                tracing::warn!("malformed RFC3339 timestamp '{}' in key '{}'", s, key);
-            }
+        // A stamp that cannot be parsed is logged by the helper, then the next
+        // key is tried (a task with one bad and one good stamp still ages).
+        if let Some(age) = age_of_timestamp(s, now) {
+            return Some(age);
         }
     }
     None
 }
 
-fn non_empty<'a>(value: Option<&'a Value>) -> Option<&'a str> {
-    value.and_then(Value::as_str).filter(|s| !s.is_empty())
+/// Seconds since the RFC 3339 stamp `ts`; `None` (logged) when it is malformed.
+/// Corrupt clocks can be arbitrarily far from `now`, so the age saturates
+/// instead of overflowing the i64 on a debug build. A future-dated stamp
+/// yields a **negative** age (never clamped to 0): callers that accept an
+/// age range must exclude negatives, as `revive_due`/`handover_allowed` do.
+pub(crate) fn age_of_timestamp(ts: &str, now: i64) -> Option<i64> {
+    match chrono::DateTime::parse_from_rfc3339(ts) {
+        Ok(stamp) => Some(now.saturating_sub(stamp.timestamp())),
+        Err(_) => {
+            tracing::warn!("malformed RFC3339 timestamp '{}'", ts);
+            None
+        }
+    }
 }
 
 fn claim_blocks_scope(meta: Option<&Value>, scope: Option<&GateScope>) -> bool {
@@ -396,12 +443,15 @@ fn claim_blocks_scope(meta: Option<&Value>, scope: Option<&GateScope>) -> bool {
         .filter(|s| !s.is_empty());
     let caller_identifiable = caller_branch.is_some() || caller_worktree.is_some();
 
-    let claim_branch = non_empty(meta.and_then(|m| m.get("branch")));
-    let claim_worktree = non_empty(meta.and_then(|m| m.get("worktree")));
+    let (claim_branch, claim_worktree) = super::claim::scope_of(meta);
+    let (claim_branch, claim_worktree) = (claim_branch.as_deref(), claim_worktree.as_deref());
     let claim_attributed = claim_branch.is_some() || claim_worktree.is_some();
 
     let branch_matches = claim_branch.is_some() && claim_branch == caller_branch;
-    let worktree_matches = claim_worktree.is_some() && claim_worktree == caller_worktree;
+    let worktree_matches = matches!(
+        (claim_worktree, caller_worktree),
+        (Some(claim), Some(caller)) if crate::paths::same_location(claim, caller)
+    );
 
     crate::formal_kernel::evaluate_claim_scope_gate(
         scoped,
@@ -471,30 +521,50 @@ pub fn evaluate_scoped(
                 if retired {
                     continue;
                 }
-                let assignee = meta
-                    .and_then(|t| t.get("assignee"))
-                    .and_then(|a| a.as_str())
+                let assignee = super::claim::legacy_view_of(meta)
+                    .assignee
                     .unwrap_or("unknown");
+                let archived = row
+                    .payload
+                    .metadata
+                    .get("archived")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
                 if claim_blocks_scope(meta, scope) {
+                    let detail = if archived {
+                        format!(
+                            "task '{}' is archived while still claimed by {} in this branch/worktree; release it via neurostrata_task_update (status: \"open\") or drop it via neurostrata_task_complete (resolution: \"wont_do\", reason: \"...\").",
+                            content, assignee
+                        )
+                    } else {
+                        format!(
+                            "task '{}' is claimed by {} and unfinished in this branch/worktree; finish it via neurostrata_task_complete or release it (task_update status open).",
+                            content, assignee
+                        )
+                    };
                     report.violations.push(Violation {
                         id: row.id.clone(),
                         kind: "in_progress",
-                        detail: format!(
-                            "task '{}' is claimed by {} and unfinished in this branch/worktree; finish it via neurostrata_task_complete or release it (task_update status open).",
-                            content, assignee
-                        ),
+                        detail,
                     });
                 }
-                if age_secs(meta, &["updated_at", "created_at"], now)
-                    .map(|a| a > STALE_AFTER_SECS)
-                    .unwrap_or(false)
+                // The liveness task_claim judges by: the claim's seen_at, and
+                // the task's last update only for a row without a claim object.
+                // A row with neither clock reads stale there too (a claim can
+                // be taken over), so the advisory reports it the same way
+                // instead of giving the opposite answer.
+                let claim = meta.and_then(super::claim::read_claim);
+                let updated = super::claim::updated_at_of(meta, now);
+                if super::claim::liveness(claim.as_ref(), updated, now)
+                    != crate::formal_kernel::KernelClaimState::Live
                 {
                     report.stale.push(Violation {
                         id: row.id.clone(),
                         kind: "stale_in_progress",
                         detail: format!(
-                            "task '{}' has had no update for over 60 minutes; the claim may be dead -- take it over or release it.",
-                            content
+                            "task '{}': {} was over 60 minutes ago; the claim may be dead -- take it over or release it.",
+                            content,
+                            super::claim::clock_name(claim.as_ref())
                         ),
                     });
                 }
@@ -514,7 +584,22 @@ pub fn evaluate_scoped(
                     .and_then(|t| t.get("grandfathered"))
                     .and_then(|g| g.as_bool())
                     .unwrap_or(false);
-                if !grandfathered && !extraction_exists(memories, &row.id, now) {
+                // A parked follow-up is staged by a completion that has not
+                // committed yet: it is not real done work until activated, so
+                // it must not block the gate as an unextracted completion.
+                let staged_follow_up = meta
+                    .and_then(|t| t.get("follow_up_staged"))
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let wont_do = meta
+                    .and_then(|t| t.get("resolution"))
+                    .and_then(Value::as_str)
+                    == Some("wont_do");
+                if !grandfathered
+                    && !staged_follow_up
+                    && !wont_do
+                    && !extraction_exists(memories, &row.id, now)
+                {
                     let violation = Violation {
                         id: row.id.clone(),
                         kind: "done_without_extraction",
@@ -930,6 +1015,56 @@ mod tests {
         assert!(report.ok());
     }
 
+    /// J-5: retirement predicate accepts the same shapes as store/ladybug.
+    /// The gate delegates to the store predicate, so every shape is judged
+    /// identically on both surfaces, positives and negatives alike.
+    #[test]
+    fn retired_accepts_shape_variants_like_store() {
+        let now = 1_700_000_000i64;
+        for retired in [
+            json!({"valid_to": "2020-01-01T00:00:00Z"}),
+            json!({"valid_to": 1_600_000_000.0}),
+            json!({"valid_to": 1_600_000_000}),
+            json!({"retired": "true"}),
+            json!({"retired": true}),
+            json!({"lifecycle_state": "Superseded"}),
+            json!({"lifecycle_state": "tombstoned"}),
+            json!({"superseded_by": "new-id"}),
+            // Present but unreadable expiry reads as 0 on every surface.
+            json!({"valid_to": "soon"}),
+            json!({"valid_to": "invalid"}),
+        ] {
+            assert!(is_retired(&retired, now), "{retired} must be retired");
+            assert_eq!(
+                crate::store::ladybug::is_retired_at(&retired, now),
+                is_retired(&retired, now),
+                "gate/store parity for {retired}"
+            );
+        }
+        for live in [
+            json!({"valid_to": 1_800_000_000i64}),
+            // A future float/RFC3339 expiry is live everywhere, never read
+            // as 0 by one surface and as its epoch by another.
+            json!({"valid_to": 1_800_000_000.0}),
+            json!({"valid_to": "2030-01-01T00:00:00Z"}),
+            json!({"superseded_by": ""}),
+            json!({"superseded_by": "  "}),
+            json!({"superseded_by": null}),
+            json!({"retired": false}),
+            json!({"retired": "false"}),
+            json!({"lifecycle_state": "active"}),
+            json!({"valid_to": null}),
+            json!({}),
+        ] {
+            assert!(!is_retired(&live, now), "{live} must stay live");
+            assert_eq!(
+                crate::store::ladybug::is_retired_at(&live, now),
+                is_retired(&live, now),
+                "gate/store parity for {live}"
+            );
+        }
+    }
+
     /// FEATURE-4: a rule is an assertion until it says where it came from.
     #[test]
     fn a_rule_without_provenance_fails_the_gate() {
@@ -999,7 +1134,7 @@ mod tests {
             row(
                 "malformed-expiry-unsourced",
                 "rule",
-                "Unparseable expiry remains active",
+                "Unparseable expiry is retired on every surface",
                 json!({ "valid_to": "invalid" }),
             ),
         ];
@@ -1012,14 +1147,7 @@ mod tests {
             .map(|violation| violation.id.as_str())
             .collect();
 
-        assert_eq!(
-            unsourced,
-            vec![
-                "active-unsourced",
-                "future-unsourced",
-                "malformed-expiry-unsourced"
-            ]
-        );
+        assert_eq!(unsourced, vec!["active-unsourced", "future-unsourced"]);
         assert!(!report.violations.iter().any(|violation| {
             violation.id == "retired-overclaim" && violation.kind == "rule_overclaims_enforcement"
         }));
@@ -1185,7 +1313,8 @@ mod tests {
                     "valid_to": NOW
                 }),
             ),
-            // An unparseable expiry is not proof of retirement: it stays live.
+            // An unparseable expiry reads as retired (0) on the store predicate
+            // the gate delegates to: hidden everywhere, judged nowhere.
             row(
                 "malformed-expiry-in-progress",
                 "task",
@@ -1384,7 +1513,6 @@ mod tests {
             vec![
                 "live-in-progress",
                 "live-stale-in-progress",
-                "malformed-expiry-in-progress",
                 "future-expiry-in-progress"
             ]
         );
@@ -1445,7 +1573,7 @@ mod tests {
         assert_eq!(report.counts.in_progress, 7);
         assert_eq!(report.counts.open, 3);
         assert_eq!(report.counts.done, 13);
-        assert_eq!(report.counts.retired, 14);
+        assert_eq!(report.counts.retired, 15);
     }
 
     /// A retired lesson row is history: it discharges nothing. A live task
@@ -1710,6 +1838,42 @@ mod tests {
     }
 
     #[test]
+    fn a_claim_ended_by_its_session_blocks_only_its_own_worktree() {
+        // The session's end leaves the task in progress and drops the
+        // compatibility copy; the claim record keeps where it was made.
+        let meta = json!({
+            "status": "in_progress",
+            "assignee": "agent-a",
+            "updated_at": iso(60),
+            "claim": {
+                "holder": { "session_id": "ses_a" },
+                "branch": "feature/a",
+                "worktree": "/repo/a",
+                "claimed_at": iso(600),
+                "seen_at": iso(120),
+                "ended": { "reason": "session_ended", "at": iso(60),
+                           "by": { "session_id": "ses_a" } }
+            }
+        });
+        let other = GateScope {
+            branch: Some("feature/b".to_string()),
+            worktree: Some("/repo/b".to_string()),
+        };
+        let own = GateScope {
+            branch: Some("feature/a".to_string()),
+            worktree: Some("/repo/a".to_string()),
+        };
+        let blocks = |scope: &GateScope| {
+            evaluate_scoped(&[task("ended", meta.clone())], NOW, Some(scope))
+                .violations
+                .iter()
+                .any(|v| v.kind == "in_progress")
+        };
+        assert!(!blocks(&other), "another worktree must not be blocked");
+        assert!(blocks(&own), "the claim's own worktree stays blocked");
+    }
+
+    #[test]
     fn an_uncapturable_caller_scope_fails_closed() {
         let memories = vec![task(
             "attributed-claim",
@@ -1722,6 +1886,59 @@ mod tests {
         )];
         let report = evaluate_scoped(&memories, NOW, Some(&GateScope::default()));
         assert!(report.violations.iter().any(|v| v.kind == "in_progress"));
+    }
+
+    #[test]
+    fn task_in_worktree_compares_locations_not_spellings() {
+        let stamped = |w: &str| task("t", json!({ "status": "in_progress", "worktree": w }));
+        // A claim stores the verbatim form std::fs::canonicalize gives on
+        // Windows; callers send the plain root. Parsed the same on any host.
+        let verbatim = stamped(r"\\?\C:\dev\projects\x");
+        assert!(task_in_worktree(&verbatim, r"C:\dev\projects\x"));
+        assert!(task_in_worktree(&verbatim, "c:/dev/projects/x/"));
+        assert!(!task_in_worktree(&verbatim, r"C:\dev\projects\y"));
+        let posix = stamped("/repo/a");
+        assert!(task_in_worktree(&posix, "/repo/a/"));
+        assert!(task_in_worktree(&posix, "/repo/a/./b/.."));
+        assert!(!task_in_worktree(&posix, "/repo/b"));
+        let unstamped = task("u", json!({ "status": "in_progress" }));
+        assert!(!task_in_worktree(&unstamped, "/repo/a"));
+        assert_eq!(task_worktree(&stamped("")), None);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn task_in_worktree_matches_a_std_canonicalized_claim_on_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let stored = std::fs::canonicalize(dir.path()).unwrap();
+        let stored = stored.to_string_lossy();
+        assert!(stored.starts_with(r"\\?\"), "std form: {stored}");
+        let plain = dunce::canonicalize(dir.path()).unwrap();
+        let row = task("t", json!({ "status": "in_progress", "worktree": stored }));
+        assert!(task_in_worktree(&row, &plain.to_string_lossy()));
+    }
+
+    #[test]
+    fn strict_scope_matches_a_verbatim_claim_worktree() {
+        let current = GateScope {
+            branch: Some("feature/mine".to_string()),
+            worktree: Some(r"C:\repo\release".to_string()),
+        };
+        let memories = vec![task(
+            "verbatim-claim",
+            json!({
+                "status": "in_progress",
+                "updated_at": iso(60),
+                "branch": "feature/other",
+                "worktree": r"\\?\C:\repo\release",
+            }),
+        )];
+        let report = evaluate_scoped(&memories, NOW, Some(&current));
+        assert!(
+            report.violations.iter().any(|v| v.kind == "in_progress"),
+            "a claim in this worktree must block whatever its spelling: {:?}",
+            report.violations
+        );
     }
 
     #[test]
@@ -1925,6 +2142,52 @@ mod tests {
         )];
         let report = evaluate(&memories, NOW);
         assert!(report.stale.is_empty());
+    }
+
+    /// A claim object's liveness is its holder's `seen_at`, as task_claim
+    /// judges it: another session's note does not freshen it, and a renewed
+    /// lease on an old row is not stale.
+    #[test]
+    fn the_stale_advisory_follows_the_claims_seen_at() {
+        let lease = |seen: i64, updated: i64| {
+            json!({ "status": "in_progress", "session_id": "S", "updated_at": iso(updated),
+                    "claim": { "holder": { "session_id": "S" },
+                               "claimed_at": iso(seen), "seen_at": iso(seen) } })
+        };
+        let renewed = task("ns-live", lease(60, DAY));
+        let expired = task("ns-dead", lease(DAY, 60));
+        let report = evaluate(&[renewed, expired], NOW);
+        let stale: Vec<_> = report.stale.iter().map(|v| v.id.as_str()).collect();
+        assert_eq!(stale, ["ns-dead"], "{:?}", report.stale);
+    }
+
+    /// The advisory names the clock it judged: the holder's last call for a
+    /// claim object, the task's last update for a row without one.
+    #[test]
+    fn the_stale_advisory_names_its_clock() {
+        let lease = json!({ "status": "in_progress", "session_id": "S", "updated_at": iso(60),
+                            "claim": { "holder": { "session_id": "S" },
+                                       "claimed_at": iso(DAY), "seen_at": iso(DAY) } });
+        let legacy = json!({ "status": "in_progress", "session_id": "S", "updated_at": iso(DAY) });
+        let report = evaluate(&[task("ns-lease", lease), task("ns-legacy", legacy)], NOW);
+        let detail = |id: &str| {
+            report
+                .stale
+                .iter()
+                .find(|v| v.id == id)
+                .map(|v| v.detail.clone())
+                .unwrap_or_default()
+        };
+        assert!(
+            detail("ns-lease").contains("the holder's last call"),
+            "{:?}",
+            report.stale
+        );
+        assert!(
+            detail("ns-legacy").contains("the task's last update"),
+            "{:?}",
+            report.stale
+        );
     }
 
     // --- self-test (Q4.3 of docs/design-wiring-panel.md) -----------------

@@ -34,7 +34,7 @@ NeuroStrata (`neurostrata-mcp`, `neurostrata-lf3p`) is a single compiled Rust bi
 - **Zero-Action Start:** You are strictly blocked from editing files (`write`, `edit`) or running mutating shell commands until a task exists and is claimed by your session:
   1. Check existing work: `neurostrata_task_list` (`namespace`, `ready: true`).
   2. Create new work if needed: `neurostrata_task_create` (`namespace`, `title`, `description`, `priority`, `task_type`: `"task" | "bug" | "feature" | "epic"` — never `"recurring"`).
-  3. Claim exclusively: `neurostrata_task_claim` (`id`, `namespace`, `assignee`, `session_id`). Claims older than 60 minutes are taken over automatically.
+  3. Claim exclusively: `neurostrata_task_claim` (`id`, `namespace`, `assignee`, `session_id`). A claim whose holder made no call for 60 minutes is taken over automatically. Only the holder's session (its subagents included) may change a task's status or complete it; any session may add a note. Pass `takeover: true` with a `reason` only when the owner says the holding session is gone.
 - **Lock 3 — The Breath Working-Memory Prompt:** Every 3–5 mutation steps, pause and append a state summary to the task using `neurostrata_task_update` (`id`, `namespace`, `session_id`, `note`). Note that `status: "done"` is refused by `neurostrata_task_update`.
 - **Lock 2 — Done-Funnel Mandatory Extraction:** Close a task ONLY via `neurostrata_task_complete` (`id`, `namespace`, `session_id`, `note`, and `memory: { content, memory_type: "rule" | "fact", metadata: { source, governs } }` or `link_memory_id`). With zero extracted memories, `neurostrata_task_complete` fails with `BLOCKED (Lock 2)`.
 - **Lock 1 — Pre-Push Git Gate:** `git push` runs `neurostrata-mcp task gate <namespace> --strict`. Any `in_progress` task, `done` task without an extracted memory, open P0 > 24h, or untracked work-item debt blocks the push.
@@ -67,7 +67,7 @@ NeuroStrata (`neurostrata-mcp`, `neurostrata-lf3p`) is a single compiled Rust bi
   3. Task Stratum — Task working memory stored on the task record via `neurostrata_task_update` (`note`) and linked via `EXTRACTED_FROM`.
 - **Pointer-Wiki Engrams & Anchors:** Pass `locations: [{path, lines, symbol}]` and `metadata.governs: ["<Namespace>::<rel_path>"]` on `neurostrata_add_memory` so rules attach directly to file and symbol nodes in the graph.
 - **Negative Exemplars (Failed Attempts):** Record dead-end approaches using `metadata.attempt: { approach, outcome: "failed", failure_mode }` so future sessions never repeat a failed experiment.
-- **Non-Destructive Corrections:** Never use `bd remember` or `MEMORY.md`. Correct outdated memories with `neurostrata_supersede_memory` (`old_id`, `new_content`, `reason`) or retire with `neurostrata_archive_memory`. Deletion is deliberately absent from MCP.
+- **Non-Destructive Corrections:** Never use `bd remember` or `MEMORY.md`. Correct outdated memories with `neurostrata_supersede_memory` (`id` of the memory being replaced, its `namespace`, new `content`, `reason`) or retire with `neurostrata_archive_memory`. Deletion is deliberately absent from MCP.
 - **Episodic Buffer:** Maintain a running session log using `neurostrata_append_log` (`namespace`, `project_root`, `content`, `tags`), which writes rolling 500 KB transcripts to `.NeuroStrata/sessions/` and returns `task_intent_signals`.
 
 ---

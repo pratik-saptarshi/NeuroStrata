@@ -5,7 +5,7 @@
 //! All types are `Copy` and all functions are `const fn` to enable Charon/Aeneas
 //! translation to pure Lean 4 without borrow/heap complexity.
 
-#![allow(dead_code)]
+#![allow(dead_code, clippy::items_after_test_module)]
 
 /// Task status in the task state machine.
 #[cfg_attr(kani, derive(kani::Arbitrary))]
@@ -341,7 +341,8 @@ pub const fn classify_merge_decision_tag(d: KernelMergeDecision) -> &'static str
     }
 }
 
-/// Task claim decision: idempotency, live-holder refusal, stale takeover, or FSM delegation.
+/// Task claim decision: idempotency, live-holder refusal, stale takeover, revival of the
+/// caller's own ended claim, or FSM delegation.
 #[cfg_attr(kani, derive(kani::Arbitrary))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum KernelClaimDecision {
@@ -350,28 +351,119 @@ pub enum KernelClaimDecision {
     TakeoverStaleHolder,
     ClaimFromOpen,
     DelegateToFsm,
+    ReviveOwnEnded,
+    ExplicitTakeover,
+    RefuseTakeoverWithoutReason,
+    RefuseTakeoverHolderChanged,
 }
 
-/// Classifies a task-claim attempt into the five kernel branches.
+/// How the caller relates to the task's current holder. `Caller` means the same
+/// session id, whatever the agent id.
+#[cfg_attr(kani, derive(kani::Arbitrary))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KernelHolderRelation {
+    Unheld,
+    Caller,
+    Other,
+}
+
+/// State of the holder's claim: live, ended by the holder's own session, ended
+/// some other way, or stale past the staleness window.
+#[cfg_attr(kani, derive(kani::Arbitrary))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KernelClaimState {
+    Live,
+    EndedByHolderSession,
+    EndedOther,
+    Stale,
+}
+
+/// Classifies a task-claim attempt into the nine kernel branches. `takeover`
+/// asks for another session's live claim; it is honored only with a reason,
+/// so the claim history always records who took it and why, and only when it
+/// names the session holding the claim now (`names_holder`): a late or
+/// retried takeover must not evict a session that took the claim since.
+///
+/// `names_holder` is an input the kernel trusts: it must be derived from the
+/// stored claim (the holder the row records now), never from the caller's
+/// requested `holder_session_id`, or a caller could name itself and evict a
+/// live holder. `task::claim::names_holder` does that comparison against the
+/// stored claim; this kernel does not re-check it.
 pub const fn evaluate_claim_decision(
     status: KernelTaskStatus,
-    same_session: bool,
-    age_secs: Option<i64>,
-    stale_after_secs: i64,
+    relation: KernelHolderRelation,
+    state: KernelClaimState,
+    takeover: bool,
+    has_reason: bool,
+    names_holder: bool,
 ) -> KernelClaimDecision {
+    use KernelClaimState as S;
+    use KernelHolderRelation as R;
     match status {
-        KernelTaskStatus::InProgress if same_session => KernelClaimDecision::IdempotentSameSession,
-        KernelTaskStatus::InProgress => match age_secs {
-            Some(age) if age <= stale_after_secs => KernelClaimDecision::RefuseLiveHolder,
-            _ => KernelClaimDecision::TakeoverStaleHolder,
+        KernelTaskStatus::InProgress => match (relation, state) {
+            // A same-session reclaim stays idempotent whatever its age.
+            (R::Caller, S::Live | S::Stale) => KernelClaimDecision::IdempotentSameSession,
+            (R::Caller, S::EndedByHolderSession) => KernelClaimDecision::ReviveOwnEnded,
+            (R::Caller, S::EndedOther) => KernelClaimDecision::TakeoverStaleHolder,
+            (R::Other, S::Live) => match (takeover, has_reason, names_holder) {
+                (true, true, true) => KernelClaimDecision::ExplicitTakeover,
+                (true, true, false) => KernelClaimDecision::RefuseTakeoverHolderChanged,
+                (true, false, _) => KernelClaimDecision::RefuseTakeoverWithoutReason,
+                (false, _, _) => KernelClaimDecision::RefuseLiveHolder,
+            },
+            // No holder to take over from: main's refusal, takeover or not.
+            (R::Unheld, S::Live) => KernelClaimDecision::RefuseLiveHolder,
+            (R::Other | R::Unheld, _) => KernelClaimDecision::TakeoverStaleHolder,
         },
         KernelTaskStatus::Open => KernelClaimDecision::ClaimFromOpen,
         KernelTaskStatus::Blocked | KernelTaskStatus::Done => KernelClaimDecision::DelegateToFsm,
     }
 }
 
+/// Whether a session start that replaces the holder's session may move the
+/// claim to the new session: only a claim its own session's end closed,
+/// within `grace_secs` of that end (on `/clear` the old session's end arrives
+/// just before the new start). The start's word that it replaces a session is
+/// no proof; the daemon's own record of that session's end is, so a live
+/// claim never moves and stays refused to every other session. Any other
+/// claim is claimed the usual way.
+pub const fn handover_allowed(
+    state: KernelClaimState,
+    secs_since_end: Option<i64>,
+    grace_secs: i64,
+) -> bool {
+    match (state, secs_since_end) {
+        // `0 <= s` (#672 PR #631 P3-5): a future-dated end must not pass.
+        (KernelClaimState::EndedByHolderSession, Some(s)) => 0 <= s && s <= grace_secs,
+        _ => false,
+    }
+}
+
+/// Whether a caller may change the task's status or complete it. Only the
+/// holder's session may while its claim object is live; a legacy claim (no
+/// claim object), an unheld row and a claim that is not live keep main's
+/// behavior. A sessionless caller is NOT allowed to bypass a live claim held by
+/// another session (#672 P1/F2): the holder gate requires a session match.
+///
+/// The status→state forcing (`in_progress` uses the claim's liveness; every
+/// other status forces `Stale`) lives in `task::claim::refuse_non_holder`,
+/// not here: this function takes the state as an input, so the Lean parity
+/// surface verifies the holder rule but not that mapping. The split is
+/// deliberate; the mapping has its own review in the separate P2 issue.
+pub const fn may_change_status(
+    _caller_has_session: bool,
+    has_claim_object: bool,
+    relation: KernelHolderRelation,
+    state: KernelClaimState,
+) -> bool {
+    !has_claim_object
+        || !matches!(relation, KernelHolderRelation::Other)
+        || !matches!(state, KernelClaimState::Live)
+}
+
 /// Tag string for a task-claim decision: "idempotent_same_session", "refuse_live_holder",
-/// "takeover_stale_holder", "claim_from_open", "delegate_to_fsm".
+/// "takeover_stale_holder", "claim_from_open", "delegate_to_fsm", "revive_own_ended",
+/// "explicit_takeover", "refuse_takeover_without_reason", "refuse_takeover_holder_changed".
 pub const fn claim_decision_tag(d: KernelClaimDecision) -> &'static str {
     match d {
         KernelClaimDecision::IdempotentSameSession => "idempotent_same_session",
@@ -379,6 +471,19 @@ pub const fn claim_decision_tag(d: KernelClaimDecision) -> &'static str {
         KernelClaimDecision::TakeoverStaleHolder => "takeover_stale_holder",
         KernelClaimDecision::ClaimFromOpen => "claim_from_open",
         KernelClaimDecision::DelegateToFsm => "delegate_to_fsm",
+        KernelClaimDecision::ReviveOwnEnded => "revive_own_ended",
+        KernelClaimDecision::ExplicitTakeover => "explicit_takeover",
+        KernelClaimDecision::RefuseTakeoverWithoutReason => "refuse_takeover_without_reason",
+        KernelClaimDecision::RefuseTakeoverHolderChanged => "refuse_takeover_holder_changed",
+    }
+}
+
+/// Tag string for the holder check: "allow" or "refuse_not_holder".
+pub const fn holder_status_tag(allowed: bool) -> &'static str {
+    if allowed {
+        "allow"
+    } else {
+        "refuse_not_holder"
     }
 }
 
@@ -1647,11 +1752,21 @@ pub enum KernelOwl2RlRuleId {
     ClsInt2,
     ClsUni,
     RdfsContainer,
+    ScmSpo,
+    ScmEqp1,
+    ScmEqp2,
+    ClsOo,
+    PrpFp,
+    PrpIfp,
+    PrpIrp,
+    PrpAsyp,
+    PrpPdw,
+    ClsCom,
 }
 
 impl KernelOwl2RlRuleId {
     /// All rules, in canonical tag order. Tag index == position in this array.
-    pub const ALL: [KernelOwl2RlRuleId; 26] = [
+    pub const ALL: [KernelOwl2RlRuleId; 36] = [
         KernelOwl2RlRuleId::PrpDom,
         KernelOwl2RlRuleId::PrpRng,
         KernelOwl2RlRuleId::PrpTrp,
@@ -1678,6 +1793,16 @@ impl KernelOwl2RlRuleId {
         KernelOwl2RlRuleId::ClsInt2,
         KernelOwl2RlRuleId::ClsUni,
         KernelOwl2RlRuleId::RdfsContainer,
+        KernelOwl2RlRuleId::ScmSpo,
+        KernelOwl2RlRuleId::ScmEqp1,
+        KernelOwl2RlRuleId::ScmEqp2,
+        KernelOwl2RlRuleId::ClsOo,
+        KernelOwl2RlRuleId::PrpFp,
+        KernelOwl2RlRuleId::PrpIfp,
+        KernelOwl2RlRuleId::PrpIrp,
+        KernelOwl2RlRuleId::PrpAsyp,
+        KernelOwl2RlRuleId::PrpPdw,
+        KernelOwl2RlRuleId::ClsCom,
     ];
 
     pub const fn as_str(self) -> &'static str {
@@ -1708,6 +1833,16 @@ impl KernelOwl2RlRuleId {
             KernelOwl2RlRuleId::ClsInt2 => "cls-int2",
             KernelOwl2RlRuleId::ClsUni => "cls-uni",
             KernelOwl2RlRuleId::RdfsContainer => "rdfs-container-membership",
+            KernelOwl2RlRuleId::ScmSpo => "scm-spo",
+            KernelOwl2RlRuleId::ScmEqp1 => "scm-eqp1",
+            KernelOwl2RlRuleId::ScmEqp2 => "scm-eqp2",
+            KernelOwl2RlRuleId::ClsOo => "cls-oo",
+            KernelOwl2RlRuleId::PrpFp => "prp-fp",
+            KernelOwl2RlRuleId::PrpIfp => "prp-ifp",
+            KernelOwl2RlRuleId::PrpIrp => "prp-irp",
+            KernelOwl2RlRuleId::PrpAsyp => "prp-asyp",
+            KernelOwl2RlRuleId::PrpPdw => "prp-pdw",
+            KernelOwl2RlRuleId::ClsCom => "cls-com",
         }
     }
 
@@ -1720,17 +1855,26 @@ impl KernelOwl2RlRuleId {
     pub const fn min_premise_count(self) -> u8 {
         match self {
             KernelOwl2RlRuleId::OwlUniverse => 0,
-            KernelOwl2RlRuleId::ScmEqc | KernelOwl2RlRuleId::EqSym => 1,
+            KernelOwl2RlRuleId::ScmEqc
+            | KernelOwl2RlRuleId::EqSym
+            | KernelOwl2RlRuleId::ScmEqp1
+            | KernelOwl2RlRuleId::ScmEqp2 => 1,
             KernelOwl2RlRuleId::RdfsContainer => 1,
             KernelOwl2RlRuleId::PrpTrp
             | KernelOwl2RlRuleId::PrpSpo2
             | KernelOwl2RlRuleId::ClsHv
             | KernelOwl2RlRuleId::ClsSvf
-            | KernelOwl2RlRuleId::CaxDwViolation => 3,
+            | KernelOwl2RlRuleId::CaxDwViolation
+            | KernelOwl2RlRuleId::ClsOo => 3,
             KernelOwl2RlRuleId::ClsAvf => 4,
             KernelOwl2RlRuleId::ClsInt1
             | KernelOwl2RlRuleId::ClsInt2
             | KernelOwl2RlRuleId::ClsUni => 4,
+            KernelOwl2RlRuleId::PrpFp
+            | KernelOwl2RlRuleId::PrpIfp
+            | KernelOwl2RlRuleId::PrpAsyp
+            | KernelOwl2RlRuleId::PrpPdw
+            | KernelOwl2RlRuleId::ClsCom => 3,
             _ => 2,
         }
     }
@@ -1970,7 +2114,9 @@ impl KernelCertificateVerdict {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct KernelCertificateStep {
     pub rule_tag: u8,
-    pub premise_count: u8,
+    /// Widened to u16 (#622) so owl:oneOf enumerations with >128 members
+    /// (and other N-ary witnesses up to 65,535 premises) remain certifiable.
+    pub premise_count: u16,
     pub premises_available: bool,
 }
 
@@ -2001,7 +2147,7 @@ pub const fn verify_derivation_certificate(
         match kernel_rule_from_tag(st.rule_tag) {
             None => return KernelCertificateVerdict::UnknownRule,
             Some(rule) => {
-                if st.premise_count < rule.min_premise_count() {
+                if st.premise_count < rule.min_premise_count() as u16 {
                     return KernelCertificateVerdict::PremiseCountMismatch;
                 }
             }
@@ -2669,10 +2815,223 @@ pub const fn wal_commit_evidence_tag(evidence: KernelWalCommitEvidence) -> &'sta
     }
 }
 
+/// Hard upper bound for a working-set frame's charged bytes.
+pub const WORKING_SET_MAX_FRAME_BYTES: u32 = 4096;
+
+/// Maximum charged bytes permitted for a deterministic working-set stub.
+pub const WORKING_SET_STUB_MAX_BYTES: u32 = 192;
+
+/// Generational tier of a working-set node.
+#[cfg_attr(kani, derive(kani::Arbitrary))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorkingSetTier {
+    Immortal,
+    PinnedRoot,
+    YoungGen,
+    EvictedStub,
+}
+
+/// Pure working-set garbage-collection decision.
+#[cfg_attr(kani, derive(kani::Arbitrary))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GcAction {
+    RetainFull,
+    PromoteToYoungGen,
+    DemoteToStub,
+    RetainStub,
+}
+
+/// Inputs for one deterministic working-set eviction decision.
+#[cfg_attr(kani, derive(kani::Arbitrary))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WorkingSetEvictionInput {
+    pub tier: WorkingSetTier,
+    pub turn_age: u32,
+    pub max_idle_turns: u32,
+    pub node_bytes: u32,
+    pub projected_frame_bytes: u32,
+    pub max_frame_bytes: u32,
+    pub is_re_referenced: bool,
+}
+
+/// Applies the spec's first-match eviction precedence to one node.
+/// Stub construction and byte accounting belong to the state layer.
+pub const fn evaluate_working_set_eviction(input: WorkingSetEvictionInput) -> GcAction {
+    match input.tier {
+        WorkingSetTier::Immortal => GcAction::RetainFull,
+        WorkingSetTier::EvictedStub => {
+            if input.is_re_referenced && input.projected_frame_bytes <= input.max_frame_bytes {
+                GcAction::PromoteToYoungGen
+            } else {
+                GcAction::RetainStub
+            }
+        }
+        WorkingSetTier::YoungGen => {
+            if (!input.is_re_referenced && input.turn_age > input.max_idle_turns)
+                || input.projected_frame_bytes > input.max_frame_bytes
+            {
+                GcAction::DemoteToStub
+            } else {
+                GcAction::RetainFull
+            }
+        }
+        WorkingSetTier::PinnedRoot => {
+            if !input.is_re_referenced
+                && input.turn_age > 0
+                && input.projected_frame_bytes > input.max_frame_bytes
+            {
+                GcAction::DemoteToStub
+            } else {
+                GcAction::RetainFull
+            }
+        }
+    }
+}
+
+/// KV-cache tier a working-set node projects into.
+#[cfg_attr(kani, derive(kani::Arbitrary))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorkingSetCacheTier {
+    Tier0SystemPrefix,
+    Tier1QuantizedHistory,
+    Tier2TailDelta,
+    EvictedHeapStub,
+}
+
+impl WorkingSetCacheTier {
+    pub const fn as_tag(self) -> &'static str {
+        match self {
+            WorkingSetCacheTier::Tier0SystemPrefix => "tier0_system_prefix",
+            WorkingSetCacheTier::Tier1QuantizedHistory => "tier1_quantized_history",
+            WorkingSetCacheTier::Tier2TailDelta => "tier2_tail_delta",
+            WorkingSetCacheTier::EvictedHeapStub => "evicted_heap_stub",
+        }
+    }
+}
+
+/// Routes a generational tier to its KV-cache projection. Tier 1 is reserved
+/// for the state layer's folded stubs, never emitted by this pure decision.
+pub const fn evaluate_working_set_cache_tier(
+    tier: WorkingSetTier,
+    has_system_channel: bool,
+) -> WorkingSetCacheTier {
+    match tier {
+        WorkingSetTier::Immortal => {
+            if has_system_channel {
+                WorkingSetCacheTier::Tier0SystemPrefix
+            } else {
+                WorkingSetCacheTier::Tier2TailDelta
+            }
+        }
+        WorkingSetTier::EvictedStub => WorkingSetCacheTier::EvictedHeapStub,
+        WorkingSetTier::PinnedRoot | WorkingSetTier::YoungGen => {
+            WorkingSetCacheTier::Tier2TailDelta
+        }
+    }
+}
+
+/// Action applied to one message while projecting the quantized history window.
+#[cfg_attr(kani, derive(kani::Arbitrary))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorkingSetStrideAction {
+    RetainRawMessage,
+    FoldIntoQuantizedStub,
+    InvalidMessageIndex,
+}
+
+impl WorkingSetStrideAction {
+    pub const fn as_tag(self) -> &'static str {
+        match self {
+            WorkingSetStrideAction::RetainRawMessage => "retain_raw_message",
+            WorkingSetStrideAction::FoldIntoQuantizedStub => "fold_into_quantized_stub",
+            WorkingSetStrideAction::InvalidMessageIndex => "invalid_message_index",
+        }
+    }
+}
+
+/// Inputs for one deterministic quantized-stride folding decision.
+#[cfg_attr(kani, derive(kani::Arbitrary))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WorkingSetStrideInput {
+    pub total_messages: u32,
+    pub message_index: u32,
+    pub hot_tail_count: u32,
+    pub stride: u32,
+    pub is_protected_system_or_pinned: bool,
+}
+
+/// Largest message index eligible for folding, stepped down to a stride
+/// boundary. A zero stride or a history fully covered by the hot tail yields
+/// no foldable prefix.
+pub const fn compute_working_set_quantized_frontier(
+    total_messages: u32,
+    hot_tail_count: u32,
+    stride: u32,
+) -> u32 {
+    if stride == 0 || total_messages <= hot_tail_count {
+        0
+    } else {
+        let foldable = total_messages - hot_tail_count;
+        (foldable / stride) * stride
+    }
+}
+
+/// First-match decision: invalid index, protected/stride-disabled/hot-tail
+/// retention, then fold only indices strictly before the quantized frontier.
+pub const fn evaluate_working_set_stride_fold(
+    input: WorkingSetStrideInput,
+) -> WorkingSetStrideAction {
+    if input.message_index >= input.total_messages {
+        WorkingSetStrideAction::InvalidMessageIndex
+    } else if input.is_protected_system_or_pinned
+        || input.stride == 0
+        || input.total_messages <= input.hot_tail_count
+    {
+        WorkingSetStrideAction::RetainRawMessage
+    } else if input.message_index
+        < compute_working_set_quantized_frontier(
+            input.total_messages,
+            input.hot_tail_count,
+            input.stride,
+        )
+    {
+        WorkingSetStrideAction::FoldIntoQuantizedStub
+    } else {
+        WorkingSetStrideAction::RetainRawMessage
+    }
+}
+
 // Unit tests for formal_kernel.rs – covering classify_epistemic_status, validate_taxonomy_dag, validate_skos_disjointness, compute_epistemic_coverage_bps, realization_status_gap_bps, compute_frontier_leverage_bps
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn test_kernel_owl2rl_rule_tags_cover_all_rules() {
+        use KernelOwl2RlRuleId as R;
+        assert_eq!(R::ALL.len(), 36);
+        let extended = [
+            (R::PrpFp, 30, "prp-fp", 3),
+            (R::PrpIfp, 31, "prp-ifp", 3),
+            (R::PrpIrp, 32, "prp-irp", 2),
+            (R::PrpAsyp, 33, "prp-asyp", 3),
+            (R::PrpPdw, 34, "prp-pdw", 3),
+            (R::ClsCom, 35, "cls-com", 3),
+        ];
+        for (rule, tag, name, min_premises) in extended {
+            assert_eq!(kernel_rule_tag(rule), tag, "tag for {name}");
+            assert_eq!(kernel_rule_from_tag(tag), Some(rule), "from_tag {tag}");
+            assert_eq!(owl2rl_rule_tag(rule), name);
+            assert_eq!(rule.min_premise_count(), min_premises, "min for {name}");
+            assert_eq!(rule.expected_premise_count(), min_premises);
+        }
+        for (tag, rule) in R::ALL.iter().enumerate() {
+            assert_eq!(kernel_rule_tag(*rule), tag as u8);
+            assert_eq!(kernel_rule_from_tag(tag as u8), Some(*rule));
+        }
+        assert_eq!(kernel_rule_from_tag(36), None);
+        assert_eq!(kernel_rule_from_tag(255), None);
+    }
+
     #[test]
     fn test_classify_epistemic_status() {
         assert_eq!(
@@ -3064,6 +3423,291 @@ mod tests {
         assert_eq!(
             evaluate_workflow_stage_transition(Completed, LoadContext),
             Err("IllegalWorkflowStageTransition")
+        );
+    }
+
+    fn working_set_input(
+        tier: WorkingSetTier,
+        turn_age: u32,
+        max_idle_turns: u32,
+        node_bytes: u32,
+        projected_frame_bytes: u32,
+        max_frame_bytes: u32,
+        is_re_referenced: bool,
+    ) -> WorkingSetEvictionInput {
+        WorkingSetEvictionInput {
+            tier,
+            turn_age,
+            max_idle_turns,
+            node_bytes,
+            projected_frame_bytes,
+            max_frame_bytes,
+            is_re_referenced,
+        }
+    }
+
+    #[test]
+    fn working_set_immortal_overflow_retains_full() {
+        let input = working_set_input(
+            WorkingSetTier::Immortal,
+            u32::MAX,
+            u32::MAX,
+            u32::MAX,
+            u32::MAX,
+            0,
+            false,
+        );
+        assert_eq!(evaluate_working_set_eviction(input), GcAction::RetainFull);
+    }
+
+    #[test]
+    fn working_set_page_fault_promotes_only_when_fits() {
+        for (projected, expected) in [
+            (0u32, GcAction::PromoteToYoungGen),
+            (WORKING_SET_MAX_FRAME_BYTES, GcAction::PromoteToYoungGen),
+            (WORKING_SET_MAX_FRAME_BYTES + 1, GcAction::RetainStub),
+            (u32::MAX, GcAction::RetainStub),
+        ] {
+            assert_eq!(
+                evaluate_working_set_eviction(working_set_input(
+                    WorkingSetTier::EvictedStub,
+                    4,
+                    3,
+                    256,
+                    projected,
+                    WORKING_SET_MAX_FRAME_BYTES,
+                    true,
+                )),
+                expected
+            );
+        }
+        assert_eq!(
+            evaluate_working_set_eviction(working_set_input(
+                WorkingSetTier::EvictedStub,
+                4,
+                3,
+                256,
+                0,
+                WORKING_SET_MAX_FRAME_BYTES,
+                false,
+            )),
+            GcAction::RetainStub
+        );
+    }
+
+    #[test]
+    fn working_set_ttl_equality_retains_and_expiry_demotes() {
+        for (turn_age, expected) in [
+            (3u32, GcAction::RetainFull),
+            (4, GcAction::DemoteToStub),
+            (u32::MAX, GcAction::DemoteToStub),
+        ] {
+            assert_eq!(
+                evaluate_working_set_eviction(working_set_input(
+                    WorkingSetTier::YoungGen,
+                    turn_age,
+                    3,
+                    256,
+                    0,
+                    WORKING_SET_MAX_FRAME_BYTES,
+                    false,
+                )),
+                expected
+            );
+        }
+        assert_eq!(
+            evaluate_working_set_eviction(working_set_input(
+                WorkingSetTier::YoungGen,
+                u32::MAX,
+                u32::MAX,
+                256,
+                0,
+                WORKING_SET_MAX_FRAME_BYTES,
+                false,
+            )),
+            GcAction::RetainFull
+        );
+    }
+
+    #[test]
+    fn working_set_pinned_root_pressure_respects_current_turn() {
+        for (turn_age, is_re_referenced, expected) in [
+            (0u32, false, GcAction::RetainFull),
+            (1, true, GcAction::RetainFull),
+            (1, false, GcAction::DemoteToStub),
+            (u32::MAX, false, GcAction::DemoteToStub),
+        ] {
+            assert_eq!(
+                evaluate_working_set_eviction(working_set_input(
+                    WorkingSetTier::PinnedRoot,
+                    turn_age,
+                    0,
+                    256,
+                    WORKING_SET_MAX_FRAME_BYTES + 1,
+                    WORKING_SET_MAX_FRAME_BYTES,
+                    is_re_referenced,
+                )),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn working_set_zero_budget_is_total() {
+        for tier in [
+            WorkingSetTier::Immortal,
+            WorkingSetTier::PinnedRoot,
+            WorkingSetTier::YoungGen,
+            WorkingSetTier::EvictedStub,
+        ] {
+            let action =
+                evaluate_working_set_eviction(working_set_input(tier, 0, 0, 0, 0, 0, false));
+            let expected = match tier {
+                WorkingSetTier::Immortal | WorkingSetTier::PinnedRoot => GcAction::RetainFull,
+                WorkingSetTier::YoungGen => GcAction::RetainFull,
+                WorkingSetTier::EvictedStub => GcAction::RetainStub,
+            };
+            assert_eq!(action, expected);
+        }
+    }
+
+    #[test]
+    fn working_set_maximum_integer_inputs() {
+        assert_eq!(
+            evaluate_working_set_eviction(working_set_input(
+                WorkingSetTier::YoungGen,
+                u32::MAX,
+                u32::MAX,
+                u32::MAX,
+                u32::MAX,
+                u32::MAX,
+                false,
+            )),
+            GcAction::RetainFull
+        );
+        assert_eq!(
+            evaluate_working_set_eviction(working_set_input(
+                WorkingSetTier::YoungGen,
+                u32::MAX,
+                u32::MAX,
+                u32::MAX,
+                u32::MAX,
+                u32::MAX - 1,
+                false,
+            )),
+            GcAction::DemoteToStub
+        );
+        assert_eq!(
+            evaluate_working_set_eviction(working_set_input(
+                WorkingSetTier::PinnedRoot,
+                u32::MAX,
+                u32::MAX,
+                u32::MAX,
+                u32::MAX,
+                0,
+                false,
+            )),
+            GcAction::DemoteToStub
+        );
+        assert_eq!(
+            evaluate_working_set_eviction(working_set_input(
+                WorkingSetTier::EvictedStub,
+                u32::MAX,
+                u32::MAX,
+                u32::MAX,
+                u32::MAX,
+                u32::MAX,
+                true,
+            )),
+            GcAction::PromoteToYoungGen
+        );
+    }
+
+    #[test]
+    fn working_set_cache_tier_routes_immortal_to_system_prefix() {
+        assert_eq!(
+            evaluate_working_set_cache_tier(WorkingSetTier::Immortal, true),
+            WorkingSetCacheTier::Tier0SystemPrefix
+        );
+        assert_eq!(
+            evaluate_working_set_cache_tier(WorkingSetTier::Immortal, false),
+            WorkingSetCacheTier::Tier2TailDelta
+        );
+        assert_eq!(
+            evaluate_working_set_cache_tier(WorkingSetTier::PinnedRoot, true),
+            WorkingSetCacheTier::Tier2TailDelta
+        );
+        assert_eq!(
+            evaluate_working_set_cache_tier(WorkingSetTier::YoungGen, true),
+            WorkingSetCacheTier::Tier2TailDelta
+        );
+        assert_eq!(
+            evaluate_working_set_cache_tier(WorkingSetTier::EvictedStub, true),
+            WorkingSetCacheTier::EvictedHeapStub
+        );
+        assert_eq!(
+            WorkingSetCacheTier::Tier0SystemPrefix.as_tag(),
+            "tier0_system_prefix"
+        );
+        assert_eq!(
+            WorkingSetCacheTier::Tier1QuantizedHistory.as_tag(),
+            "tier1_quantized_history"
+        );
+        assert_eq!(
+            WorkingSetCacheTier::Tier2TailDelta.as_tag(),
+            "tier2_tail_delta"
+        );
+        assert_eq!(
+            WorkingSetCacheTier::EvictedHeapStub.as_tag(),
+            "evicted_heap_stub"
+        );
+    }
+
+    #[test]
+    fn working_set_stride_fold_preserves_hot_tail_and_quantizes_frontier() {
+        assert_eq!(compute_working_set_quantized_frontier(20, 12, 8), 8);
+        assert_eq!(compute_working_set_quantized_frontier(27, 12, 8), 8);
+        assert_eq!(compute_working_set_quantized_frontier(28, 12, 8), 16);
+        assert_eq!(compute_working_set_quantized_frontier(20, 12, 0), 0);
+        assert_eq!(compute_working_set_quantized_frontier(12, 12, 8), 0);
+        let stride_input = |total, index, hot, stride, protected| WorkingSetStrideInput {
+            total_messages: total,
+            message_index: index,
+            hot_tail_count: hot,
+            stride,
+            is_protected_system_or_pinned: protected,
+        };
+        assert_eq!(
+            evaluate_working_set_stride_fold(stride_input(20, 20, 12, 8, false)),
+            WorkingSetStrideAction::InvalidMessageIndex
+        );
+        assert_eq!(
+            evaluate_working_set_stride_fold(stride_input(20, 7, 12, 8, false)),
+            WorkingSetStrideAction::FoldIntoQuantizedStub
+        );
+        assert_eq!(
+            evaluate_working_set_stride_fold(stride_input(20, 16, 12, 8, false)),
+            WorkingSetStrideAction::RetainRawMessage
+        );
+        assert_eq!(
+            evaluate_working_set_stride_fold(stride_input(20, 7, 12, 8, true)),
+            WorkingSetStrideAction::RetainRawMessage
+        );
+        assert_eq!(
+            evaluate_working_set_stride_fold(stride_input(20, 7, 12, 0, false)),
+            WorkingSetStrideAction::RetainRawMessage
+        );
+        assert_eq!(
+            WorkingSetStrideAction::RetainRawMessage.as_tag(),
+            "retain_raw_message"
+        );
+        assert_eq!(
+            WorkingSetStrideAction::FoldIntoQuantizedStub.as_tag(),
+            "fold_into_quantized_stub"
+        );
+        assert_eq!(
+            WorkingSetStrideAction::InvalidMessageIndex.as_tag(),
+            "invalid_message_index"
         );
     }
 
@@ -3490,6 +4134,357 @@ mod tests {
             LAST
         );
     }
+
+    #[test]
+    fn main_decisions_are_unchanged() {
+        use KernelTaskStatus::*;
+        // Main's 24 TASK_CLAIM rows: (status, same_session, age case, main's tag).
+        // Age cases: "none" (missing timestamp), "live" (1800s), "stale" (3601s).
+        let main_rows: [(KernelTaskStatus, bool, &str, &str); 24] = [
+            (Open, false, "none", "claim_from_open"),
+            (Open, false, "live", "claim_from_open"),
+            (Open, false, "stale", "claim_from_open"),
+            (Open, true, "none", "claim_from_open"),
+            (Open, true, "live", "claim_from_open"),
+            (Open, true, "stale", "claim_from_open"),
+            (InProgress, false, "none", "takeover_stale_holder"),
+            (InProgress, false, "live", "refuse_live_holder"),
+            (InProgress, false, "stale", "takeover_stale_holder"),
+            (InProgress, true, "none", "idempotent_same_session"),
+            (InProgress, true, "live", "idempotent_same_session"),
+            (InProgress, true, "stale", "idempotent_same_session"),
+            (Blocked, false, "none", "delegate_to_fsm"),
+            (Blocked, false, "live", "delegate_to_fsm"),
+            (Blocked, false, "stale", "delegate_to_fsm"),
+            (Blocked, true, "none", "delegate_to_fsm"),
+            (Blocked, true, "live", "delegate_to_fsm"),
+            (Blocked, true, "stale", "delegate_to_fsm"),
+            (Done, false, "none", "delegate_to_fsm"),
+            (Done, false, "live", "delegate_to_fsm"),
+            (Done, false, "stale", "delegate_to_fsm"),
+            (Done, true, "none", "delegate_to_fsm"),
+            (Done, true, "live", "delegate_to_fsm"),
+            (Done, true, "stale", "delegate_to_fsm"),
+        ];
+        for (status, same_session, age, expected) in main_rows {
+            let relation = if same_session {
+                KernelHolderRelation::Caller
+            } else {
+                KernelHolderRelation::Other
+            };
+            let state = if age == "live" {
+                KernelClaimState::Live
+            } else {
+                KernelClaimState::Stale
+            };
+            assert_eq!(
+                claim_decision_tag(evaluate_claim_decision(
+                    status, relation, state, false, false, false
+                )),
+                expected,
+                "{status:?} same_session={same_session} age={age}"
+            );
+        }
+        // Main refuses a live claim whose holder recorded no session.
+        assert_eq!(
+            evaluate_claim_decision(
+                InProgress,
+                KernelHolderRelation::Unheld,
+                KernelClaimState::Live,
+                false,
+                false,
+                false
+            ),
+            KernelClaimDecision::RefuseLiveHolder
+        );
+    }
+
+    #[test]
+    fn the_holders_session_revives_its_ended_claim() {
+        assert_eq!(
+            evaluate_claim_decision(
+                KernelTaskStatus::InProgress,
+                KernelHolderRelation::Caller,
+                KernelClaimState::EndedByHolderSession,
+                false,
+                false,
+                false
+            ),
+            KernelClaimDecision::ReviveOwnEnded
+        );
+        for relation in [KernelHolderRelation::Unheld, KernelHolderRelation::Other] {
+            assert_ne!(
+                evaluate_claim_decision(
+                    KernelTaskStatus::InProgress,
+                    relation,
+                    KernelClaimState::EndedByHolderSession,
+                    false,
+                    false,
+                    false
+                ),
+                KernelClaimDecision::ReviveOwnEnded
+            );
+        }
+    }
+
+    #[test]
+    fn handover_outside_grace_refused() {
+        use KernelClaimState as S;
+        for secs in [None, Some(0), Some(61)] {
+            assert!(!handover_allowed(S::Live, secs, 60), "live {secs:?}");
+        }
+        assert!(handover_allowed(S::EndedByHolderSession, Some(0), 60));
+        assert!(handover_allowed(S::EndedByHolderSession, Some(60), 60));
+        assert!(!handover_allowed(S::EndedByHolderSession, Some(61), 60));
+        assert!(
+            !handover_allowed(S::EndedByHolderSession, Some(-1), 60),
+            "a future-dated end never hands over (P3-5)"
+        );
+        assert!(!handover_allowed(S::EndedByHolderSession, None, 60));
+        for state in [S::EndedOther, S::Stale] {
+            for secs in [None, Some(0), Some(61)] {
+                assert!(!handover_allowed(state, secs, 60), "{state:?} {secs:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn an_ended_claim_of_another_session_is_free() {
+        for state in [
+            KernelClaimState::EndedByHolderSession,
+            KernelClaimState::EndedOther,
+            KernelClaimState::Stale,
+        ] {
+            for relation in [KernelHolderRelation::Unheld, KernelHolderRelation::Other] {
+                assert_eq!(
+                    evaluate_claim_decision(
+                        KernelTaskStatus::InProgress,
+                        relation,
+                        state,
+                        false,
+                        false,
+                        false
+                    ),
+                    KernelClaimDecision::TakeoverStaleHolder,
+                    "{relation:?} {state:?}"
+                );
+            }
+        }
+        assert_eq!(
+            evaluate_claim_decision(
+                KernelTaskStatus::InProgress,
+                KernelHolderRelation::Caller,
+                KernelClaimState::EndedOther,
+                false,
+                false,
+                false
+            ),
+            KernelClaimDecision::TakeoverStaleHolder
+        );
+    }
+
+    #[test]
+    fn takeover_needs_a_reason() {
+        use KernelTaskStatus::InProgress;
+        let other_live = |takeover, has_reason| {
+            evaluate_claim_decision(
+                InProgress,
+                KernelHolderRelation::Other,
+                KernelClaimState::Live,
+                takeover,
+                has_reason,
+                true,
+            )
+        };
+        assert_eq!(
+            other_live(true, true),
+            KernelClaimDecision::ExplicitTakeover
+        );
+        assert_eq!(
+            other_live(true, false),
+            KernelClaimDecision::RefuseTakeoverWithoutReason
+        );
+        // A takeover is never granted without a reason or without naming the
+        // session that holds the claim now, whatever the inputs.
+        for status in [
+            KernelTaskStatus::Open,
+            InProgress,
+            KernelTaskStatus::Blocked,
+            KernelTaskStatus::Done,
+        ] {
+            for relation in [
+                KernelHolderRelation::Unheld,
+                KernelHolderRelation::Caller,
+                KernelHolderRelation::Other,
+            ] {
+                for state in [
+                    KernelClaimState::Live,
+                    KernelClaimState::EndedByHolderSession,
+                    KernelClaimState::EndedOther,
+                    KernelClaimState::Stale,
+                ] {
+                    for takeover in [false, true] {
+                        for (has_reason, names_holder) in
+                            [(false, false), (false, true), (true, false)]
+                        {
+                            assert_ne!(
+                                evaluate_claim_decision(
+                                    status,
+                                    relation,
+                                    state,
+                                    takeover,
+                                    has_reason,
+                                    names_holder
+                                ),
+                                KernelClaimDecision::ExplicitTakeover,
+                                "{status:?} {relation:?} {state:?} {takeover} {has_reason} {names_holder}"
+                            );
+                        }
+                    }
+                    // Only another session's live claim is taken explicitly;
+                    // every other row decides as without a takeover.
+                    if !(status == InProgress
+                        && relation == KernelHolderRelation::Other
+                        && state == KernelClaimState::Live)
+                    {
+                        for (has_reason, names_holder) in
+                            [(false, false), (false, true), (true, false), (true, true)]
+                        {
+                            assert_eq!(
+                                evaluate_claim_decision(
+                                    status,
+                                    relation,
+                                    state,
+                                    true,
+                                    has_reason,
+                                    names_holder
+                                ),
+                                evaluate_claim_decision(
+                                    status, relation, state, false, false, false
+                                ),
+                                "{status:?} {relation:?} {state:?}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_takeover_must_name_the_current_holder() {
+        let other_live = |has_reason, names_holder| {
+            evaluate_claim_decision(
+                KernelTaskStatus::InProgress,
+                KernelHolderRelation::Other,
+                KernelClaimState::Live,
+                true,
+                has_reason,
+                names_holder,
+            )
+        };
+        assert_eq!(
+            other_live(true, false),
+            KernelClaimDecision::RefuseTakeoverHolderChanged
+        );
+        assert_eq!(
+            other_live(true, true),
+            KernelClaimDecision::ExplicitTakeover
+        );
+        // The missing reason is reported first, whichever session is named.
+        assert_eq!(
+            other_live(false, false),
+            KernelClaimDecision::RefuseTakeoverWithoutReason
+        );
+        assert_eq!(
+            claim_decision_tag(other_live(true, false)),
+            "refuse_takeover_holder_changed"
+        );
+    }
+
+    #[test]
+    fn a_live_claim_of_another_session_is_refused_without_takeover() {
+        for has_reason in [false, true] {
+            assert_eq!(
+                evaluate_claim_decision(
+                    KernelTaskStatus::InProgress,
+                    KernelHolderRelation::Other,
+                    KernelClaimState::Live,
+                    false,
+                    has_reason,
+                    false
+                ),
+                KernelClaimDecision::RefuseLiveHolder
+            );
+        }
+        // Another session's live claim blocks a status change too.
+        assert!(!may_change_status(
+            true,
+            true,
+            KernelHolderRelation::Other,
+            KernelClaimState::Live
+        ));
+        assert!(may_change_status(
+            true,
+            true,
+            KernelHolderRelation::Caller,
+            KernelClaimState::Live
+        ));
+        for state in [
+            KernelClaimState::EndedByHolderSession,
+            KernelClaimState::EndedOther,
+            KernelClaimState::Stale,
+        ] {
+            assert!(may_change_status(
+                true,
+                true,
+                KernelHolderRelation::Other,
+                state
+            ));
+        }
+    }
+
+    #[test]
+    fn sessionless_cannot_bypass_live_holder() {
+        // #672 F2: a sessionless caller must not bypass a live claim held by
+        // another session.
+        assert!(!may_change_status(
+            false,
+            true,
+            KernelHolderRelation::Other,
+            KernelClaimState::Live
+        ));
+        for has_claim_object in [false, true] {
+            for relation in [
+                KernelHolderRelation::Unheld,
+                KernelHolderRelation::Caller,
+                KernelHolderRelation::Other,
+            ] {
+                for state in [
+                    KernelClaimState::Live,
+                    KernelClaimState::EndedByHolderSession,
+                    KernelClaimState::EndedOther,
+                    KernelClaimState::Stale,
+                ] {
+                    let expected = !has_claim_object
+                        || !matches!(relation, KernelHolderRelation::Other)
+                        || !matches!(state, KernelClaimState::Live);
+                    assert_eq!(
+                        may_change_status(false, has_claim_object, relation, state),
+                        expected
+                    );
+                    // A legacy claim (no claim object) keeps main's behavior.
+                    assert!(may_change_status(true, false, relation, state));
+                }
+            }
+        }
+        assert!(may_change_status(
+            true,
+            true,
+            KernelHolderRelation::Unheld,
+            KernelClaimState::Live
+        ));
+    }
 }
 
 /// Kani proof harnesses for the formal kernel decision functions.
@@ -3500,6 +4495,129 @@ mod tests {
 #[cfg(kani)]
 mod kani_proofs {
     use super::*;
+
+    #[kani::proof]
+    fn proof_evaluate_working_set_eviction_total() {
+        let input = kani::any::<WorkingSetEvictionInput>();
+        let action = evaluate_working_set_eviction(input);
+        // Theorem 1: immortal_never_evicted
+        if matches!(input.tier, WorkingSetTier::Immortal) {
+            assert_eq!(action, GcAction::RetainFull);
+        }
+        // Theorem 2: page_fault_promotes_stub (bidirectional iff)
+        if matches!(input.tier, WorkingSetTier::EvictedStub) {
+            let expected =
+                if input.is_re_referenced && input.projected_frame_bytes <= input.max_frame_bytes {
+                    GcAction::PromoteToYoungGen
+                } else {
+                    GcAction::RetainStub
+                };
+            assert_eq!(action, expected);
+        }
+        // Theorem 3: idle_young_gen_demotes_to_stub
+        if matches!(input.tier, WorkingSetTier::YoungGen)
+            && !input.is_re_referenced
+            && input.turn_age > input.max_idle_turns
+        {
+            assert_eq!(action, GcAction::DemoteToStub);
+        }
+        // Theorem 4: budget_overflow_demotes_non_immortal + stub shrinkage guarantee
+        let budget_eligible = matches!(input.tier, WorkingSetTier::YoungGen)
+            || (matches!(input.tier, WorkingSetTier::PinnedRoot)
+                && !input.is_re_referenced
+                && input.turn_age > 0);
+        if budget_eligible && input.projected_frame_bytes > input.max_frame_bytes {
+            assert_eq!(action, GcAction::DemoteToStub);
+            let stub_bytes = kani::any::<u32>();
+            if input.node_bytes > WORKING_SET_STUB_MAX_BYTES
+                && stub_bytes <= WORKING_SET_STUB_MAX_BYTES
+                && stub_bytes < input.node_bytes
+            {
+                assert!(
+                    input.node_bytes - WORKING_SET_STUB_MAX_BYTES <= input.node_bytes - stub_bytes
+                );
+            }
+        }
+        // PinnedRoot retention when re-referenced on current turn or turn_age == 0
+        if matches!(input.tier, WorkingSetTier::PinnedRoot)
+            && (input.is_re_referenced || input.turn_age == 0)
+        {
+            assert_eq!(action, GcAction::RetainFull);
+        }
+    }
+
+    #[kani::proof]
+    fn proof_evaluate_working_set_eviction_deterministic() {
+        let a = kani::any::<WorkingSetEvictionInput>();
+        let b = a;
+        assert_eq!(
+            evaluate_working_set_eviction(a),
+            evaluate_working_set_eviction(b)
+        );
+    }
+
+    #[kani::proof]
+    fn proof_evaluate_working_set_cache_tier_contract() {
+        let tier = kani::any::<WorkingSetTier>();
+        let has_system_channel = kani::any::<bool>();
+        let cache_tier = evaluate_working_set_cache_tier(tier, has_system_channel);
+        // Theorem 6: Tier0 is reachable only for an immortal node with a
+        // system channel; the pure kernel never emits Tier1 itself.
+        assert!(cache_tier != WorkingSetCacheTier::Tier1QuantizedHistory);
+        if matches!(tier, WorkingSetTier::Immortal) && has_system_channel {
+            assert_eq!(cache_tier, WorkingSetCacheTier::Tier0SystemPrefix);
+        } else {
+            let expected = if matches!(tier, WorkingSetTier::Immortal)
+                || matches!(tier, WorkingSetTier::PinnedRoot)
+                || matches!(tier, WorkingSetTier::YoungGen)
+            {
+                WorkingSetCacheTier::Tier2TailDelta
+            } else {
+                WorkingSetCacheTier::EvictedHeapStub
+            };
+            assert_eq!(cache_tier, expected);
+        }
+    }
+
+    #[kani::proof]
+    fn proof_evaluate_working_set_stride_fold_contract() {
+        let input = kani::any::<WorkingSetStrideInput>();
+        // CBMC's symbolic u32 division/modulo encoding diverges on this
+        // contract. Bounding the window fields and stride keeps every branch
+        // and boundary shape (zero stride, full hot tail, index gaps) covered
+        // while letting the same assertions finish.
+        kani::assume(input.total_messages <= 4095);
+        kani::assume(input.hot_tail_count <= 4095);
+        kani::assume(input.message_index <= 4095);
+        kani::assume(input.stride <= 128);
+        let action = evaluate_working_set_stride_fold(input);
+        if input.message_index >= input.total_messages {
+            assert_eq!(action, WorkingSetStrideAction::InvalidMessageIndex);
+        } else if input.is_protected_system_or_pinned
+            || input.stride == 0
+            || input.total_messages <= input.hot_tail_count
+        {
+            assert_eq!(action, WorkingSetStrideAction::RetainRawMessage);
+        } else {
+            let frontier = compute_working_set_quantized_frontier(
+                input.total_messages,
+                input.hot_tail_count,
+                input.stride,
+            );
+            // Theorem 8: the frontier steps on stride boundaries and never
+            // crosses into the hot tail.
+            assert_eq!(frontier % input.stride, 0);
+            assert!(frontier <= input.total_messages - input.hot_tail_count);
+            // Theorem 7: the hot tail is never folded.
+            if input.total_messages - input.hot_tail_count <= input.message_index {
+                assert_eq!(action, WorkingSetStrideAction::RetainRawMessage);
+            } else if input.message_index < frontier {
+                assert_eq!(action, WorkingSetStrideAction::FoldIntoQuantizedStub);
+            } else {
+                assert_eq!(action, WorkingSetStrideAction::RetainRawMessage);
+            }
+        }
+    }
 
     #[kani::proof]
     fn proof_task_step_no_panic() {
@@ -3569,10 +4687,13 @@ mod kani_proofs {
     #[kani::proof]
     fn proof_evaluate_claim_decision_total() {
         let status = kani::any::<KernelTaskStatus>();
-        let same_session = kani::any::<bool>();
-        let age = kani::any::<Option<i64>>();
-        let stale_after = kani::any::<i64>();
-        let _ = evaluate_claim_decision(status, same_session, age, stale_after);
+        let relation = kani::any::<KernelHolderRelation>();
+        let state = kani::any::<KernelClaimState>();
+        let takeover = kani::any::<bool>();
+        let has_reason = kani::any::<bool>();
+        let names_holder = kani::any::<bool>();
+        let _ =
+            evaluate_claim_decision(status, relation, state, takeover, has_reason, names_holder);
     }
 
     #[kani::proof]
@@ -4009,7 +5130,7 @@ pub fn evaluate_shell_exemption(payload: &str) -> bool {
         return false;
     }
     let segments: Vec<String> = cmd
-        .split(|c| c == ';' || c == '\n' || c == '|' || c == '&')
+        .split([';', '\n', '|', '&'])
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string)
@@ -4472,9 +5593,12 @@ fn is_exempt_segment(segment: &str) -> bool {
                 }
                 "stash" => matches!(sub_args.first().map(|s| s.as_str()), Some("list" | "show")),
                 "branch" => {
-                    sub_args.len() >= 1 // allow empty? original requires all listed; empty args -> true? original: all() on empty true but len>=2 check
+                    !sub_args.is_empty()
                         && sub_args.iter().all(|t| {
-                            matches!(t.as_str(), "--show-current" | "-a" | "-r" | "--list" | "-v" | "-vv")
+                            matches!(
+                                t.as_str(),
+                                "--show-current" | "-a" | "-r" | "--list" | "-v" | "-vv"
+                            )
                         })
                         && rest.len() >= 2
                 }

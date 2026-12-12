@@ -677,8 +677,8 @@ fn shipped_has_source_exists_and_preserves_provenance_semantics() {
 /// counterpart in src/rdf/provenance.rs.
 #[test]
 fn provenance_stand_in_matches_shipped_epistemic_semantics() {
-    let shipped = std::fs::read_to_string("src/rdf/provenance.rs")
-        .expect("src/rdf/provenance.rs readable");
+    let shipped =
+        std::fs::read_to_string("src/rdf/provenance.rs").expect("src/rdf/provenance.rs readable");
     let test_src = std::fs::read_to_string("tests/shacl_validation_test.rs")
         .expect("tests/shacl_validation_test.rs readable");
 
@@ -714,4 +714,16 @@ fn test_shacl_violation_structure() {
         assert!(!violation.field.is_empty());
         assert!(!violation.why.is_empty());
     }
+}
+
+#[test]
+fn w3c_shacl_rule_source_violation_is_reported() {
+    let payload = create_rule_payload_no_source();
+    let violations = validate_memory(&payload);
+    assert!(
+        violations.iter().any(
+            |v| v.field == "metadata.source" && v.why.contains("source is required for a rule")
+        ),
+        "rule without source must be reported through the public validate_memory: {violations:?}"
+    );
 }

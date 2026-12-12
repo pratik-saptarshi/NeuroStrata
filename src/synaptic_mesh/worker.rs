@@ -25,7 +25,8 @@ use super::outbox::{
     is_shareable_memory_type, Outbox, OutboxEntry, OP_ARCHIVED, OP_CREATED, OP_SUPERSEDED,
 };
 use super::record::{
-    Lifecycle, LifecycleState, MeshRecord, RdfBlock, Relationship, MESH_RECORD_SCHEMA_VERSION,
+    AppliedOrigin, Lifecycle, LifecycleState, MeshRecord, RdfBlock, Relationship,
+    MESH_RECORD_SCHEMA_VERSION,
 };
 use super::storage::MeshStorage;
 use crate::rdf::build_mesh_canonical_nquads;
@@ -210,6 +211,42 @@ const SIGNABILITY_PROBE_PAYLOAD: &[u8] = b"neurostrata-mesh signing-key signabil
 /// On success returns the written record (only for `Applied` — a written
 /// file); the record is `None` for skip/already-applied/quarantine
 /// outcomes and is consumed by the caller's bundle tracking.
+/// The newest lifecycle timestamp on a stored record, in unix seconds. Events
+/// from independent outboxes are ordered by event time, because their sequence
+/// numbers are separate counters.
+fn newest_lifecycle_timestamp(record: &MeshRecord) -> i64 {
+    let mut newest = record.lifecycle.created_at.timestamp();
+    for at in [record.lifecycle.archived_at, record.lifecycle.tombstoned_at]
+        .into_iter()
+        .flatten()
+    {
+        newest = newest.max(at.timestamp());
+    }
+    newest
+}
+
+/// The newest event time this record has accepted, across every origin's
+/// applied watermark and its lifecycle timestamps.
+///
+/// A supersession leaves `created_at` untouched and carries no retirement
+/// timestamp of its own, so the lifecycle fields alone under-report how recent
+/// the stored state is. The watermark is written on every apply, so it holds
+/// the event time of that supersession even though the record does not. The
+/// latest revision's own identity is a candidate too: a legacy entry without a
+/// generation leaves no watermark to compare against.
+fn newest_applied_time(record: &MeshRecord) -> i64 {
+    let lifecycle = newest_lifecycle_timestamp(record);
+    record
+        .applied_origins
+        .values()
+        .flat_map(|watermark| {
+            std::iter::once(watermark.at).chain(watermark.origins.values().map(|o| o.at))
+        })
+        .chain(std::iter::once(lifecycle))
+        .max()
+        .unwrap_or(lifecycle)
+}
+
 fn apply_one(
     entry: &OutboxEntry,
     mesh: &MeshStorage,
@@ -337,6 +374,12 @@ fn apply_one(
 
     let path = record_path(mesh, &record);
 
+    // The existing record's RDF block, when there is one, is the source of
+    // truth for every field the rebuild does not recompute. Captured out of
+    // the block below so the rebuild can run after the ordering watermark is
+    // stamped.
+    let mut existing_rdf: Option<RdfBlock> = None;
+
     if let Some(existing) = load_existing(&path)? {
         if existing.update_id == record.update_id {
             // Byte-identical apply already landed (crash between rename and
@@ -353,8 +396,104 @@ fn apply_one(
         //   and leave the first author's file untouched.
         let is_taxonomy = matches!(entry.memory_type.as_str(), "thesis" | "concept");
         let foreign_author = existing.lifecycle.created_by != node_id;
+        // Sequences are per-outbox counters, not a global clock: two nodes'
+        // outboxes, and a recreated outbox on one node, each number their own
+        // events from 1. Compare sequences only when both sides name the same
+        // origin; a record written before the origin was recorded keeps the
+        // previous global comparison. A generation number alone is NOT origin
+        // identity (J7): two nodes can draw the same generation, and the
+        // per-origin watermark says who actually delivered what.
+        let same_origin = match (existing.bus_generation, record.bus_generation) {
+            (Some(committed), Some(incoming)) if committed == incoming => existing
+                .applied_origins
+                .get(&incoming)
+                .map_or(false, |watermark| watermark.for_origin(node_id).is_some()),
+            (Some(_), Some(_)) => false,
+            // A record written before the origin was recorded cannot be told
+            // apart from another outbox by its number alone, so fall back to
+            // the author: a foreign writer's sequence is not comparable, and
+            // treating it as comparable is what dropped its lifecycle update.
+            _ => !foreign_author,
+        };
         let independent_collision = (foreign_author && (entry.op == OP_CREATED || is_taxonomy))
-            || (is_taxonomy && entry.op == OP_CREATED && existing.content != record.content);
+            // A definition is content AND its structured metadata: a taxonomy
+            // record can repeat its summary text while changing e.g.
+            // `metadata.concept.broader`, which is excluded from `content`.
+            // Comparing content alone would overwrite the accepted definition.
+            || (is_taxonomy
+                && entry.op == OP_CREATED
+                && (existing.content != record.content || existing.metadata != record.metadata))
+            // A different origin re-defining the same deterministic id is a
+            // concurrent definition when either half of the definition differs:
+            // a recreated outbox re-emitting the same record is a duplicate, not
+            // a conflict for an operator to resolve.
+            || (!same_origin
+                && entry.op == OP_CREATED
+                && (existing.content != record.content || existing.metadata != record.metadata));
+
+        // Durable revision ids are UUIDv5 derived from a bus key: they carry
+        // NO chronological ordering. Order by the durable event's sequence;
+        // fall back to UUIDv7 ordering only for local/legacy revisions that
+        // have no bus sequence. An older replay must be consumed as a no-op
+        // instead of rolling a newer lifecycle back. Do not let an unrelated
+        // outbox history suppress an independent collision before conflict
+        // handling can preserve it.
+        //
+        // A replay from an origin this record has already accepted is stale
+        // even when the record's latest revision came from a DIFFERENT origin:
+        // that is the crash window between the record commit and the outbox
+        // mark-committed, retried after an intervened event from another
+        // generation landed. The per-origin watermark, not the latest
+        // revision's sequence, is what remembers it.
+        //
+        // The watermark is keyed by generation alone, and a recreated outbox
+        // can reuse a generation number while restarting its counter. A
+        // sequence is therefore only a replay signal while the event is also
+        // no newer than what that origin already delivered: a later event
+        // time means a new incarnation of the counter, not an old replay.
+        // The watermark is attributed per origin: a generation reused by a
+        // different outbox must not be read as this origin's history. A
+        // recreated outbox on the SAME node still shares the key, so the event
+        // time guard stays: a sequence is only a replay signal while the event
+        // is also no newer than what that origin already delivered.
+        let newest_time = newest_applied_time(&existing);
+        let origin_watermark = record.bus_generation.and_then(|generation| {
+            existing
+                .applied_origins
+                .get(&generation)
+                .and_then(|watermark| watermark.for_origin(node_id))
+        });
+        let replayed = match (record.bus_generation, record.bus_seq) {
+            (Some(_), Some(seq)) => origin_watermark
+                .is_some_and(|watermark| seq <= watermark.seq && entry.ts <= watermark.at),
+            _ => false,
+        };
+        let stale = replayed
+            || if !same_origin {
+                // Two independent counters, so the sequence carries no order
+                // across origins: comparing them would rank a generation-2
+                // event against a generation-1 one by an arbitrary origin
+                // label (J4/J6). Event time is the only shared clock; equal
+                // seconds are broken by the durable revision id, symmetrically
+                // on both sides, never by arrival order or counter values.
+                (entry.ts, entry.stable_op_id) < (newest_time, existing.update_id)
+            } else {
+                match (existing.bus_seq, record.bus_seq) {
+                    // Same origin: sequences are causal. The event-time
+                    // guard above only relaxes the comparison when a reused
+                    // generation restarted the counter.
+                    (Some(committed), Some(incoming)) => {
+                        incoming <= committed && entry.ts <= newest_time
+                    }
+                    (None, None) => existing.update_id > record.update_id,
+                    // One side has no durable identity: the durable/live operation
+                    // is the later mutation, never a stale replay of a durable one.
+                    (Some(_), None) | (None, Some(_)) => false,
+                }
+            };
+        if stale && !independent_collision {
+            return Ok((ApplyOutcome::AlreadyApplied, None));
+        }
         if independent_collision {
             if let Some((pkey, did, pubkey)) = &signing_keypair {
                 if let Err(e) = sign_record_with_keypair(&mut record, pkey, did, pubkey) {
@@ -380,18 +519,46 @@ fn apply_one(
 
         // A lifecycle transition (superseded/archived) re-exports the SAME
         // record: preserve the origin fields that must not drift with each
-        // revision.
+        // revision. The applied watermarks are history, not a field of the
+        // latest revision, so every origin the record has heard from survives
+        // an origin change.
         record.lifecycle.created_at = existing.lifecycle.created_at;
         record.lifecycle.created_by = existing.lifecycle.created_by.clone();
         record.origin_mesh_epoch = existing.origin_mesh_epoch;
+        record.applied_origins = existing.applied_origins.clone();
 
-        // Rebuild the canonical RDF block from the post-mutation record so
-        // the exported quads reflect the new lifecycle state (spec §5.2c).
-        // The existing block is the source of truth for every other field.
-        if let Some(ref existing_rdf) = existing.rdf {
-            if let Some(new_rdf) = rebuild_rdf_block(&record, existing_rdf) {
-                record.rdf = Some(new_rdf);
-            }
+        // The canonical RDF block is rebuilt AFTER the applied watermark is
+        // stamped below: the ordering quads are part of the signed projection,
+        // so a rebuild that ran before the stamp would export watermarks that
+        // disagree with the record.
+        existing_rdf = existing.rdf.clone();
+    }
+
+    // Remember what this origin has delivered. Sequences are per-origin
+    // counters, and the lifecycle fields do not record a supersession (it
+    // keeps the original `created_at` and stamps no retirement time), so the
+    // watermark is this record's memory of its own mutation history: the next
+    // event from a different origin is ordered against it by time, and a
+    // replay from this origin is recognised by its sequence.
+    if let (Some(generation), Some(seq)) = (record.bus_generation, record.bus_seq) {
+        let at = newest_lifecycle_timestamp(&record).max(entry.ts);
+        record
+            .applied_origins
+            .entry(generation)
+            .or_insert_with(|| AppliedOrigin::new(seq, at))
+            .record(node_id, seq, at);
+    }
+
+    // Rebuild the canonical RDF block from the post-mutation record so the
+    // exported quads reflect the new lifecycle state (spec §5.2c) AND the
+    // ordering watermark stamped above. The existing block is the source of
+    // truth for every other field. For a first-apply record the initial RDF
+    // was built before the watermark stamp (J7), so rebuild from the record's
+    // own RDF block when there was no prior on-disk record.
+    let rdf_template = existing_rdf.as_ref().or(record.rdf.as_ref());
+    if let Some(template) = rdf_template {
+        if let Some(new_rdf) = rebuild_rdf_block(&record, template) {
+            record.rdf = Some(new_rdf);
         }
     }
 
@@ -573,6 +740,9 @@ fn build_record(
         initial_fires,
         valid_to.as_deref(),
         rehearsal_script.as_deref(),
+        entry.bus_generation(),
+        entry.bus_seq,
+        &Default::default(),
     );
 
     let patch_op = if matches!(state, LifecycleState::Archived | LifecycleState::Tombstoned) {
@@ -614,8 +784,12 @@ fn build_record(
         // The record's revision id IS the outbox entry's idempotency key, so
         // re-applying an entry produces byte-identical output.
         update_id: entry.stable_op_id,
+        bus_seq: entry.bus_seq,
+        bus_generation: entry.bus_generation(),
+        applied_origins: Default::default(),
         origin_mesh_epoch: epoch,
         trust: trust_from(&entry.metadata),
+        signature_scheme: None,
         signature: None,
         signer_did: None,
         public_key: None,
@@ -654,11 +828,56 @@ fn sign_record_with_keypair(
     record.signer_did = Some(did.to_string());
     record.public_key = Some(hex::encode(pubkey));
     record.signature = None;
-    let val = serde_json::to_value(&*record).map_err(|e| e.to_string())?;
+    // Stamp the scheme BEFORE computing the payload: the field is part of the
+    // signed bytes, so a v2 record cannot be downgraded by stripping it (or
+    // the ordering metadata it protects) without breaking verification.
+    record.signature_scheme = Some(super::record::SIGNATURE_SCHEME_WHOLE_RECORD_V2);
+    let val = signing_value(record)?;
     let payload = crate::did::canonical_signing_bytes(&val)?;
     let sig = crate::did::sign(&payload, &pkey)?;
     record.signature = Some(crate::did::encode_base64(&sig));
     Ok(())
+}
+
+/// The canonical-JSON value a mesh signature covers: the whole record,
+/// ordering metadata (`bus_generation`, `applied_origins`) included.
+///
+/// Those two fields were excluded from the v1 scheme so a peer running the
+/// previous implementation could still verify a record: it drops unknown
+/// fields on deserialize and reconstructs the payload without them. The cost
+/// was that neither field was authenticated, so a tampered generation or
+/// watermark rode along under a valid signature. They are covered now;
+/// [`legacy_signing_value`] survives only to verify old signatures.
+pub(crate) fn signing_value(record: &MeshRecord) -> Result<serde_json::Value, String> {
+    serde_json::to_value(record).map_err(|e| e.to_string())
+}
+
+/// The pre-hardening v1 signing value: `bus_generation`,
+/// `applied_origins`, and `signature_scheme` removed.
+///
+/// Verification may fall back to it only for records that are not stamped
+/// `signature_scheme: 2`, and the outcome is labelled
+/// [`crate::synaptic_mesh::import::SignatureDisposition::VerifiedLegacyV1`]:
+/// the stripped fields are unauthenticated legacy hints. Never sign with it.
+pub(crate) fn legacy_signing_value(record: &MeshRecord) -> Result<serde_json::Value, String> {
+    // J4: an unknown scheme must never be offered the legacy payload.
+    if let Some(scheme) = record.signature_scheme {
+        if scheme != crate::synaptic_mesh::record::SIGNATURE_SCHEME_WHOLE_RECORD_V2
+            && scheme != crate::synaptic_mesh::record::SIGNATURE_SCHEME_LEGACY_V1
+        {
+            return Err(format!("unknown signature_scheme {scheme}"));
+        }
+    }
+    let mut val = serde_json::to_value(record).map_err(|e| e.to_string())?;
+    if let Some(object) = val.as_object_mut() {
+        object.remove("bus_generation");
+        object.remove("applied_origins");
+        // A record explicitly stamped v1 serialises the stamp; the original v1
+        // signer had no such field, so it must be stripped to reproduce its
+        // payload.
+        object.remove("signature_scheme");
+    }
+    Ok(val)
 }
 
 /// Compress a batch of mesh records with zstd for bundle transport.
@@ -688,7 +907,7 @@ pub fn write_compressed_bundle(
 /// Rebuild the canonical RDF block from a MeshRecord after lifecycle mutation.
 /// Uses the existing block only to preserve content/relationships (all come
 /// from the record itself); the lifecycle fields are taken from the record.
-fn rebuild_rdf_block(record: &MeshRecord, existing: &RdfBlock) -> Option<RdfBlock> {
+pub(super) fn rebuild_rdf_block(record: &MeshRecord, existing: &RdfBlock) -> Option<RdfBlock> {
     let id_str = record.id.to_string();
     let namespace = &record.namespace;
     let memory_type = &record.memory_type;
@@ -791,6 +1010,9 @@ fn rebuild_rdf_block(record: &MeshRecord, existing: &RdfBlock) -> Option<RdfBloc
         initial_fires,
         valid_to.as_deref(),
         rehearsal_script.as_deref(),
+        record.bus_generation,
+        record.bus_seq,
+        &record.applied_origins,
     );
     Some(RdfBlock {
         // The rebuilt block retains the existing block's schema/format
@@ -980,7 +1202,12 @@ mod tests {
     use std::process::Command;
 
     fn scratch(tag: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
+        // Canonicalise the base first: the outbox refuses a symlinked ancestor
+        // by design, and macOS resolves the default temp root (/var) through a
+        // symlink to /private/var, which would panic every fixture here.
+        let base =
+            std::fs::canonicalize(std::env::temp_dir()).unwrap_or_else(|_| std::env::temp_dir());
+        let dir = base.join(format!(
             "neurostrata-mesh-worker-{}-{}-{}",
             std::process::id(),
             tag,
@@ -1141,6 +1368,8 @@ mod tests {
             superseded_by: None,
             ts: 1_700_000_000,
             epoch: 1,
+            bus_seq: None,
+            bus_key: None,
         }
     }
 
@@ -1196,6 +1425,45 @@ mod tests {
         assert_eq!(record.update_id, entry.stable_op_id);
         assert_eq!(record.origin_mesh_epoch, 1);
         assert_eq!(record.trust, Trust::Trusted);
+    }
+
+    #[test]
+    fn a_stale_durable_sequence_cannot_overwrite_a_newer_record() {
+        let (mesh, outbox) = fixture("stale-durable-seq", None);
+        let id = Uuid::now_v7();
+        // The newer operation first: `OP_ARCHIVED` at bus sequence 20, with a
+        // deterministic UUIDv5 revision id (as a durable emit produces).
+        let mut newer = created(&id.to_string(), shareable_metadata());
+        newer.op = OP_ARCHIVED.to_string();
+        newer.bus_seq = Some(20);
+        newer.stable_op_id = Uuid::new_v5(&Uuid::NAMESPACE_OID, b"20:retire");
+        outbox.append(&newer).unwrap();
+        drain_once(&outbox, &mesh, "node-author").unwrap();
+
+        // A replay of an older sequence arrives with a UUIDv7 id that sorts
+        // ABOVE the v5 id. Revision-id ordering would roll the record back.
+        let mut stale = created(&id.to_string(), shareable_metadata());
+        stale.bus_seq = Some(3);
+        stale.stable_op_id = Uuid::from_bytes([
+            0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x7F, 0xFF, 0xBF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+            0xFF, 0xFF,
+        ]);
+        outbox.append(&stale).unwrap();
+        let report = drain_once(&outbox, &mesh, "node-author").unwrap();
+
+        let path = mesh
+            .root()
+            .join("ns")
+            .join("memories")
+            .join(format!("{id}.json"));
+        let record: MeshRecord =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(
+            record.lifecycle.state,
+            LifecycleState::Archived,
+            "the older replay must not overwrite the newer archive"
+        );
+        assert_eq!(report.applied, 0, "the stale entry is consumed as a no-op");
     }
 
     #[test]
@@ -1335,6 +1603,8 @@ mod tests {
             superseded_by: None,
             ts: 1_700_000_000,
             epoch: 1,
+            bus_seq: None,
+            bus_key: None,
         };
         outbox.append(&entry).unwrap();
 
@@ -1516,6 +1786,8 @@ mod tests {
             superseded_by: Some(new_id.to_string()),
             ts: 1_700_000_000,
             epoch: 1,
+            bus_seq: None,
+            bus_key: None,
         };
         outbox.append(&entry).unwrap();
 
@@ -1546,6 +1818,8 @@ mod tests {
             superseded_by: None,
             ts: 1_700_000_000,
             epoch: 1,
+            bus_seq: None,
+            bus_key: None,
         };
         outbox.append(&entry).unwrap();
 
@@ -1583,7 +1857,7 @@ mod tests {
             // The fixture tag "rename-fault" lives in the path, so a loose
             // `contains("rename")` would also pass a READ-stage failure;
             // only the tmp->rename step's message says "record rename".
-            "the failure must be the tmp->rename step, not an earlier stage: {err}"
+            "the failure must be the tmp->rename step, not an earlier stage"
         );
 
         // Ordering — the WAL compaction must NOT have run: the entry stays
@@ -1646,6 +1920,8 @@ mod tests {
             superseded_by: None,
             ts: 1_700_000_100,
             epoch: 1,
+            bus_seq: None,
+            bus_key: None,
         };
         outbox.append(&archive).unwrap();
         drain_once(&outbox, &mesh, "node-author").unwrap();
@@ -1977,6 +2253,8 @@ mod tests {
             superseded_by: None,
             ts: 1_700_000_100,
             epoch: 1,
+            bus_seq: None,
+            bus_key: None,
         };
         outbox.append(&archive).unwrap();
         drain_once(&outbox, &mesh, "node-other").unwrap();
@@ -2036,6 +2314,8 @@ mod tests {
             superseded_by: Some(successor.to_string()),
             ts: 1_700_000_100,
             epoch: 2,
+            bus_seq: None,
+            bus_key: None,
         };
         outbox.append(&supersede).unwrap();
         drain_once(&outbox, &mesh, "node-author").unwrap();
@@ -2154,6 +2434,8 @@ mod tests {
             superseded_by: None,
             ts: 1_700_000_100,
             epoch: 2,
+            bus_seq: None,
+            bus_key: None,
         };
         outbox.append(&archive).unwrap();
         drain_once(&outbox, &mesh, "node-other").unwrap();
@@ -2200,7 +2482,7 @@ mod tests {
         let err = drain_once(&outbox, &mesh, "node-author").unwrap_err();
         assert!(
             err.contains("signing failed"),
-            "a corrupt key must fail the drain as a signing failure: {err}"
+            "a corrupt key must fail the drain as a signing failure"
         );
         assert_eq!(
             outbox.pending().unwrap().len(),
@@ -2231,7 +2513,7 @@ mod tests {
         let err = drain_once(&outbox, &mesh, "node-author").unwrap_err();
         assert!(
             err.contains("signing failed"),
-            "a corrupt key must fail even an already-applied drain: {err}"
+            "a corrupt key must fail even an already-applied drain"
         );
         assert_eq!(
             outbox.pending().unwrap().len(),
@@ -2283,7 +2565,7 @@ mod tests {
         let err = drain_once(&outbox, &mesh, "node-author").unwrap_err();
         assert!(
             err.contains("signing failed"),
-            "an unsignable key must fail the drain as a signing failure: {err}"
+            "an unsignable key must fail the drain as a signing failure"
         );
         assert_eq!(
             outbox.pending().unwrap().len(),
@@ -2315,7 +2597,7 @@ mod tests {
         let err = drain_once(&outbox, &mesh, "node-author").unwrap_err();
         assert!(
             err.contains("signing failed"),
-            "an unsignable key must fail even an already-applied drain: {err}"
+            "an unsignable key must fail even an already-applied drain"
         );
         assert_eq!(
             outbox.pending().unwrap().len(),
@@ -2404,11 +2686,15 @@ mod tests {
             }),
             relationships: vec![],
             update_id: Uuid::now_v7(),
+            bus_seq: None,
+            bus_generation: None,
+            applied_origins: Default::default(),
             origin_mesh_epoch: 1,
             trust: Trust::Untrusted,
             signature: None,
             signer_did: None,
             public_key: None,
+            signature_scheme: None,
             patch: None,
         };
         sign_record(&mut record, &key_path).expect("record signs");
@@ -2624,7 +2910,7 @@ mod tests {
         let err = drain_once(&outbox, &mesh, "node-author").unwrap_err();
         assert!(
             err.contains("mesh commit failed"),
-            "the drain must fail at the commit step: {err}"
+            "the drain must fail at the commit step"
         );
         assert!(
             bundle_files_under(mesh.root()).is_empty(),
@@ -2664,6 +2950,8 @@ mod tests {
             superseded_by: None,
             ts: 1_700_000_000,
             epoch: 1,
+            bus_seq: None,
+            bus_key: None,
         };
         outbox.append(&entry_a).unwrap();
         let rep_a = drain_once(&outbox, &mesh, "node-a").unwrap();
@@ -2684,6 +2972,8 @@ mod tests {
             superseded_by: None,
             ts: 1_700_000_100,
             epoch: 1,
+            bus_seq: None,
+            bus_key: None,
         };
         outbox.append(&entry_b).unwrap();
         let rep_b = drain_once(&outbox, &mesh, "node-b").unwrap();
@@ -2717,6 +3007,762 @@ mod tests {
         assert_eq!(
             variant.content,
             json!("Node B competing concept definition")
+        );
+    }
+
+    /// Two outboxes are independent counters. A lower sequence from a different
+    /// origin is not a stale replay: before origin scoping, a foreign archive
+    /// numbered 1 against a record numbered 100 was consumed as AlreadyApplied
+    /// and the record stayed Active.
+    #[test]
+    fn a_lower_sequence_from_another_outbox_applies_instead_of_being_dropped() {
+        let (mesh, outbox) = fixture("cross-origin-lifecycle", None);
+        let id = Uuid::now_v7();
+
+        let mut create = created(&id.to_string(), shareable_metadata());
+        create.bus_seq = Some(100);
+        create.bus_key = Some("1:100:create".to_string());
+        outbox.append(&create).unwrap();
+        let first = drain_once(&outbox, &mesh, "node-a").unwrap();
+        assert_eq!(first.applied, 1, "{first:?}");
+        // The archive below only exercises cross-origin ordering if the record
+        // actually exists first; assert the precondition rather than assuming
+        // the drain materialised it.
+        let created_record = stored_record(&mesh, &id);
+        assert_eq!(created_record.lifecycle.state, LifecycleState::Active);
+        assert_eq!(created_record.content, json!("the memory text"));
+
+        // Node B's own outbox restarts at 1; its archive is still the later
+        // mutation even though the number is smaller.
+        let mut archive = created(&id.to_string(), shareable_metadata());
+        archive.op = OP_ARCHIVED.to_string();
+        archive.bus_seq = Some(1);
+        archive.bus_key = Some("2:1:retire".to_string());
+        archive.stable_op_id = Uuid::new_v5(&Uuid::NAMESPACE_OID, b"2:1:retire");
+        outbox.append(&archive).unwrap();
+        let second = drain_once(&outbox, &mesh, "node-b").unwrap();
+
+        assert_eq!(
+            second.applied, 1,
+            "a foreign archive must apply, not be read as stale: {second:?}"
+        );
+        assert_eq!(second.conflicted, 0, "{second:?}");
+        let record = stored_record(&mesh, &id);
+        assert_eq!(record.lifecycle.state, LifecycleState::Archived);
+    }
+
+    /// A recreated outbox keeps the node id but restarts its sequence, so the
+    /// same author can present a different generation. A new definition must
+    /// reach collision handling instead of being dropped as stale.
+    #[test]
+    fn a_recreated_outbox_cannot_overwrite_an_existing_definition() {
+        let (mesh, outbox) = fixture("recreated-outbox-definition", None);
+        let id = Uuid::now_v7();
+
+        let mut first = created(&id.to_string(), shareable_metadata());
+        first.bus_seq = Some(100);
+        first.bus_key = Some("1:100:create".to_string());
+        outbox.append(&first).unwrap();
+        drain_once(&outbox, &mesh, "node-a").unwrap();
+
+        let mut second = created(&id.to_string(), shareable_metadata());
+        second.content = "a different definition from a recreated outbox".to_string();
+        second.bus_seq = Some(1);
+        second.bus_key = Some("2:1:create".to_string());
+        second.stable_op_id = Uuid::new_v5(&Uuid::NAMESPACE_OID, b"2:1:create");
+        outbox.append(&second).unwrap();
+        let report = drain_once(&outbox, &mesh, "node-a").unwrap();
+
+        assert_eq!(report.applied, 0, "must not overwrite: {report:?}");
+        assert_eq!(
+            report.conflicted, 1,
+            "must preserve the second definition: {report:?}"
+        );
+        let record = stored_record(&mesh, &id);
+        assert_eq!(record.content, json!("the memory text"));
+    }
+
+    /// A delayed event from another outbox must not roll back newer state.
+    /// Numbers are incomparable across origins, so event time decides which
+    /// mutation is later.
+    #[test]
+    fn a_delayed_older_event_cannot_roll_back_newer_state() {
+        let (mesh, outbox) = fixture("cross-origin-delayed", None);
+        let id = Uuid::now_v7();
+
+        let mut create = created(&id.to_string(), shareable_metadata());
+        create.ts = 1_700_000_000;
+        create.bus_seq = Some(100);
+        create.bus_key = Some("1:100:create".to_string());
+        outbox.append(&create).unwrap();
+        drain_once(&outbox, &mesh, "node-a").unwrap();
+
+        let mut archive = created(&id.to_string(), shareable_metadata());
+        archive.op = OP_ARCHIVED.to_string();
+        archive.ts = 1_700_000_500;
+        archive.bus_seq = Some(1);
+        archive.bus_key = Some("2:1:retire".to_string());
+        archive.stable_op_id = Uuid::new_v5(&Uuid::NAMESPACE_OID, b"2:1:retire");
+        outbox.append(&archive).unwrap();
+        let applied = drain_once(&outbox, &mesh, "node-b").unwrap();
+        assert_eq!(applied.applied, 1, "{applied:?}");
+
+        // Node A's original create arrives late, still carrying its older
+        // event time. The origin differs, so its number says nothing; the time
+        // says it is behind the archive.
+        let mut late = created(&id.to_string(), shareable_metadata());
+        late.ts = 1_700_000_000;
+        late.bus_seq = Some(100);
+        late.bus_key = Some("1:100:create-late".to_string());
+        late.stable_op_id = Uuid::new_v5(&Uuid::NAMESPACE_OID, b"1:100:create-late");
+        outbox.append(&late).unwrap();
+        let late_report = drain_once(&outbox, &mesh, "node-a").unwrap();
+
+        assert_eq!(
+            late_report.applied, 0,
+            "the delayed event is stale: {late_report:?}"
+        );
+        assert_eq!(
+            stored_record(&mesh, &id).lifecycle.state,
+            LifecycleState::Archived
+        );
+    }
+
+    /// J7: a generation number is not origin identity. Two nodes can draw the
+    /// same generation, and the per-origin watermark must keep their counters
+    /// apart: a second origin's HIGHER sequence must not outrank the first
+    /// origin's newer event.
+    #[test]
+    fn a_reused_generation_does_not_let_another_outbox_roll_back_newer_state() {
+        let (mesh, outbox) = fixture("generation-reuse", None);
+        let id = Uuid::now_v7();
+
+        let mut create = created(&id.to_string(), shareable_metadata());
+        create.ts = 1_700_000_500;
+        create.bus_seq = Some(1);
+        create.bus_key = Some("5:1:create".to_string());
+        create.stable_op_id = Uuid::new_v5(&Uuid::NAMESPACE_OID, b"5:1:create");
+        outbox.append(&create).unwrap();
+        drain_once(&outbox, &mesh, "node-a").unwrap();
+
+        // Same generation, different outbox, higher sequence, older event:
+        // compared as one counter this would win and roll the lifecycle back.
+        let mut archive = created(&id.to_string(), shareable_metadata());
+        archive.op = OP_ARCHIVED.to_string();
+        archive.ts = 1_700_000_000;
+        archive.bus_seq = Some(100);
+        archive.bus_key = Some("5:100:retire".to_string());
+        archive.stable_op_id = Uuid::new_v5(&Uuid::NAMESPACE_OID, b"5:100:retire");
+        outbox.append(&archive).unwrap();
+        let report = drain_once(&outbox, &mesh, "node-b").unwrap();
+        assert_eq!(
+            report.applied, 0,
+            "the older event must not win: {report:?}"
+        );
+        assert_eq!(
+            stored_record(&mesh, &id).lifecycle.state,
+            LifecycleState::Active
+        );
+
+        // Once each origin has delivered, both keep their own watermark slot
+        // instead of overwriting one another.
+        let mut later = created(&id.to_string(), shareable_metadata());
+        later.op = OP_ARCHIVED.to_string();
+        later.ts = 1_700_000_900;
+        later.bus_seq = Some(101);
+        later.bus_key = Some("5:101:retire".to_string());
+        later.stable_op_id = Uuid::new_v5(&Uuid::NAMESPACE_OID, b"5:101:retire");
+        outbox.append(&later).unwrap();
+        let report = drain_once(&outbox, &mesh, "node-b").unwrap();
+        assert_eq!(report.applied, 1, "{report:?}");
+        let stored = stored_record(&mesh, &id);
+        let watermark = stored
+            .applied_origins
+            .get(&5)
+            .expect("generation 5 is recorded");
+        assert_eq!(
+            watermark.origins.keys().collect::<Vec<_>>(),
+            vec!["node-a", "node-b"],
+            "each origin keeps its own slot: {watermark:?}"
+        );
+    }
+
+    /// The signature must cover the ordering metadata. `bus_generation` and
+    /// `applied_origins` were excluded from the v1 payload, so a tampered
+    /// generation or watermark rode along under a signature that still
+    /// verified.
+    #[test]
+    fn the_signing_payload_covers_the_origin_metadata() {
+        let (mesh, outbox) = fixture("signing-payload-origin", None);
+        let _key_path = signing_key(&mesh);
+        let id = Uuid::now_v7();
+        let mut create = created(&id.to_string(), shareable_metadata());
+        create.bus_seq = Some(7);
+        create.bus_key = Some("3:7:create".to_string());
+        outbox.append(&create).unwrap();
+        drain_once(&outbox, &mesh, "node-a").unwrap();
+
+        let mut record = stored_record(&mesh, &id);
+        assert_eq!(record.bus_generation, Some(3), "origin is recorded");
+        assert!(
+            !record.applied_origins.is_empty(),
+            "the applied watermark is recorded"
+        );
+        let value = super::signing_value(&record).unwrap();
+        assert_eq!(
+            value.get("bus_generation"),
+            Some(&json!(3)),
+            "the signed payload must carry the origin: {value}"
+        );
+        assert!(
+            value.get("applied_origins").is_some(),
+            "the signed payload must carry the watermarks: {value}"
+        );
+
+        assert_eq!(
+            record.signature_scheme,
+            Some(crate::synaptic_mesh::record::SIGNATURE_SCHEME_WHOLE_RECORD_V2),
+            "current signatures are stamped with the v2 scheme"
+        );
+        let authentic = record.clone();
+        // A field the old payload excluded now fails verification when
+        // tampered, instead of riding along under the valid signature.
+        record.bus_generation = Some(4);
+        assert!(matches!(
+            verify_record_signature(&record, &mesh.manifest().signers),
+            SignatureDisposition::Invalid(_)
+        ));
+
+        // Applied-origin watermark tampering alone is equally fatal: the
+        // generation is unchanged, only the (gen_key, seq) entry moves.
+        record = authentic.clone();
+        let (generation, watermark) = record
+            .applied_origins
+            .iter()
+            .next()
+            .map(|(generation, watermark)| (*generation, watermark.clone()))
+            .expect("the watermark is recorded");
+        let mut tampered = watermark;
+        tampered.seq += 1;
+        record.applied_origins.insert(generation, tampered);
+        assert!(matches!(
+            verify_record_signature(&record, &mesh.manifest().signers),
+            SignatureDisposition::Invalid(_)
+        ));
+
+        // J2 complete-strip downgrade: removing both ordering fields from a
+        // v2 record leaves the scheme stamp, so the v1 fallback is closed...
+        record = authentic.clone();
+        record.bus_generation = None;
+        record.applied_origins.clear();
+        assert!(matches!(
+            verify_record_signature(&record, &mesh.manifest().signers),
+            SignatureDisposition::Invalid(_)
+        ));
+        // ...and stripping the stamp too does not resurrect it: the v2
+        // payload covered the stamp and the ordering fields, so the v1
+        // payload of the stripped record is different bytes.
+        record.signature_scheme = None;
+        assert!(matches!(
+            verify_record_signature(&record, &mesh.manifest().signers),
+            SignatureDisposition::Invalid(_)
+        ));
+    }
+
+    /// A v1 signature over the stripped payload is accepted for a record that
+    /// is not stamped v2, even when it carries ordering metadata: the outcome
+    /// is labelled `VerifiedLegacyV1`, and the metadata stays unauthenticated
+    /// (import disregards it before apply). A v2-stamped record never falls
+    /// back to that payload.
+    #[test]
+    fn a_legacy_stripped_signature_verifies_as_legacy_v1() {
+        /// The v1 payload exactly as an older peer reconstructed it: the
+        /// record minus the two ordering fields (and the scheme stamp, which
+        /// did not exist then). Deliberately local, so the test pins the
+        /// legacy definition instead of trusting the helper that implements it.
+        fn stripped(record: &MeshRecord) -> serde_json::Value {
+            let mut value = serde_json::to_value(record).unwrap();
+            let object = value.as_object_mut().unwrap();
+            object.remove("bus_generation");
+            object.remove("applied_origins");
+            object.remove("signature_scheme");
+            value
+        }
+
+        let dir = scratch("legacy-signature-origin");
+        let key_path = dir.join("signing.key");
+        let (pkey, did, pubkey) = crate::did::load_or_generate_keypair(&key_path).unwrap();
+        let id = Uuid::now_v7();
+        let mut record = super::build_record(
+            &created(&id.to_string(), shareable_metadata()),
+            id,
+            None,
+            "node-a",
+            1,
+        );
+        record.bus_generation = None;
+        record.applied_origins = Default::default();
+        record.signer_did = Some(did);
+        record.public_key = Some(hex::encode(pubkey));
+        let legacy_payload = crate::did::canonical_signing_bytes(&stripped(&record)).unwrap();
+        let signature = crate::did::sign(&legacy_payload, &pkey).unwrap();
+        record.signature = Some(crate::did::encode_base64(&signature));
+
+        assert_eq!(
+            verify_record_signature(&record, &[]),
+            SignatureDisposition::Verified,
+            "a v1 signature with no ordering metadata still verifies as whole-record"
+        );
+
+        record.bus_generation = Some(1);
+        record
+            .applied_origins
+            .insert(1, AppliedOrigin::new(3, 1_700_000_000));
+        assert_eq!(
+            verify_record_signature(&record, &[]),
+            SignatureDisposition::VerifiedLegacyV1,
+            "the v1 transition scheme accepts the stripped payload and labels it"
+        );
+
+        // The same bytes stamped v2 must NOT downgrade to the v1 payload.
+        record.signature_scheme =
+            Some(crate::synaptic_mesh::record::SIGNATURE_SCHEME_WHOLE_RECORD_V2);
+        assert!(
+            matches!(
+                verify_record_signature(&record, &[]),
+                SignatureDisposition::Invalid(_)
+            ),
+            "a v2-stamped record cannot be verified under the v1 scheme"
+        );
+    }
+
+    /// #621: an RDF-only signature covers the stored quads and nothing else.
+    /// Ordering metadata is therefore trustworthy only when those quads carry
+    /// the ordering triples derived from the record; a payload without them
+    /// must never apply a tampered generation or watermark.
+    #[test]
+    fn rdf_only_verified_record_rejects_tampered_bus_generation_and_applied_origins() {
+        let dir = scratch("rdf-only-ordering");
+        let key_path = dir.join("signing.key");
+        let (pkey, did, pubkey) = crate::did::load_or_generate_keypair(&key_path).unwrap();
+        let id = Uuid::now_v7();
+        let mut record = super::build_record(
+            &created(&id.to_string(), shareable_metadata()),
+            id,
+            None,
+            "node-a",
+            1,
+        );
+        // Sign the RDF-only payload of the ordering-free projection, exactly
+        // as the legacy RDF signer did.
+        let rdf = record.rdf.as_ref().unwrap().clone();
+        record.signer_did = Some(did);
+        record.public_key = Some(hex::encode(pubkey));
+        let rdf_payload = crate::did::signing_payload(
+            &rdf.quads,
+            &record.update_id.to_string(),
+            record.origin_mesh_epoch,
+        );
+        let signature = crate::did::sign(&rdf_payload, &pkey).unwrap();
+        record.signature = Some(crate::did::encode_base64(&signature));
+
+        // Untampered projection: RDF-only, accepted.
+        assert_eq!(
+            verify_record_signature(&record, &[]),
+            SignatureDisposition::VerifiedRdfOnly
+        );
+
+        // Tampered bus_generation: the signed quads never covered it.
+        record.bus_generation = Some(9);
+        assert!(
+            matches!(
+                verify_record_signature(&record, &[]),
+                SignatureDisposition::Invalid(_)
+            ),
+            "tampered bus_generation must not ride along under an RDF-only signature"
+        );
+
+        // Tampered applied_origins alone.
+        record.bus_generation = None;
+        record
+            .applied_origins
+            .insert(9, AppliedOrigin::new(42, 1_700_000_000));
+        assert!(
+            matches!(
+                verify_record_signature(&record, &[]),
+                SignatureDisposition::Invalid(_)
+            ),
+            "tampered applied_origins must not ride along under an RDF-only signature"
+        );
+
+        // Tampered watermark.at only (seq unchanged): must be rejected (J8).
+        record.applied_origins.clear();
+        record.bus_generation = Some(2);
+        record
+            .applied_origins
+            .insert(2, AppliedOrigin::new(5, 1_700_000_000));
+        let rebuilt_at = super::rebuild_rdf_block(&record, &rdf).unwrap();
+        let rebuilt_at_payload = crate::did::signing_payload(
+            &rebuilt_at.quads,
+            &record.update_id.to_string(),
+            record.origin_mesh_epoch,
+        );
+        let rebuilt_at_sig = crate::did::sign(&rebuilt_at_payload, &pkey).unwrap();
+        record.rdf = Some(rebuilt_at);
+        record.signature = Some(crate::did::encode_base64(&rebuilt_at_sig));
+        record
+            .applied_origins
+            .insert(2, AppliedOrigin::new(5, 1_900_000_000));
+        assert!(
+            matches!(
+                verify_record_signature(&record, &[]),
+                SignatureDisposition::Invalid(_)
+            ),
+            "tampered watermark.at alone must not ride along under an RDF-only signature"
+        );
+
+        // Positive control: quads that DO carry the ordering triples and a
+        // signature over them keep RDF-only verification working.
+        record.applied_origins.clear();
+        record.bus_generation = Some(2);
+        record
+            .applied_origins
+            .insert(2, AppliedOrigin::new(5, 1_700_000_000));
+        let rebuilt = super::rebuild_rdf_block(&record, &rdf).unwrap();
+        let rebuilt_payload = crate::did::signing_payload(
+            &rebuilt.quads,
+            &record.update_id.to_string(),
+            record.origin_mesh_epoch,
+        );
+        let rebuilt_sig = crate::did::sign(&rebuilt_payload, &pkey).unwrap();
+        record.rdf = Some(rebuilt);
+        record.signature = Some(crate::did::encode_base64(&rebuilt_sig));
+        assert_eq!(
+            verify_record_signature(&record, &[]),
+            SignatureDisposition::VerifiedRdfOnly,
+            "ordering quads covered by the RDF signature are accepted"
+        );
+
+        // J6/J2 cutover pin: an old-format RDF block signed WITHOUT the
+        // busSeq quad must not authenticate a record carrying bus_seq.
+        let good_quads = record.rdf.as_ref().unwrap().quads.clone();
+        record.bus_seq = Some(77);
+        let old_payload = crate::did::signing_payload(
+            &good_quads,
+            &record.update_id.to_string(),
+            record.origin_mesh_epoch,
+        );
+        let old_sig = crate::did::sign(&old_payload, &pkey).unwrap();
+        record.signature = Some(crate::did::encode_base64(&old_sig));
+        assert!(
+            matches!(
+                verify_record_signature(&record, &[]),
+                SignatureDisposition::Invalid(_)
+            ),
+            "old 2-field RDF block must not authenticate bus_seq (J2/J6 cutover)"
+        );
+
+        // J1/K14: a payload carrying BOTH the expected busGeneration quad
+        // and a conflicting second one (re-signed consistently) must fail
+        // the exact-consistency check, not pass on subset presence.
+        record.bus_seq = None;
+        let conflict_quads = format!(
+            "{}\n<urn:neurostrata:memory:{}> <urn:neurostrata:ns#busGeneration> \"9\"^^<http://www.w3.org/2001/XMLSchema#integer> <urn:neurostrata:graph:{}:domain:gen:0> .\n",
+            good_quads, record.id, record.namespace
+        );
+        let conflict_payload = crate::did::signing_payload(
+            &conflict_quads,
+            &record.update_id.to_string(),
+            record.origin_mesh_epoch,
+        );
+        let conflict_sig = crate::did::sign(&conflict_payload, &pkey).unwrap();
+        record.rdf.as_mut().unwrap().quads = conflict_quads;
+        record.signature = Some(crate::did::encode_base64(&conflict_sig));
+        assert!(
+            matches!(
+                verify_record_signature(&record, &[]),
+                SignatureDisposition::Invalid(_)
+            ),
+            "conflicting duplicate busGeneration quad must fail exact consistency (J1/K14)"
+        );
+
+        // J4: an unknown signature scheme is Invalid, never legacy.
+        record.rdf.as_mut().unwrap().quads = good_quads.clone();
+        record.signature_scheme = Some(99);
+        assert!(
+            matches!(
+                verify_record_signature(&record, &[]),
+                SignatureDisposition::Invalid(_)
+            ),
+            "unknown signature_scheme must be rejected, not offered the legacy payload (J4)"
+        );
+
+        // Explicit legacy scheme 1 is KNOWN: it must still verify, not be
+        // rejected as unknown (Codex P2 on #729).
+        let legacy1_payload = crate::did::signing_payload(
+            &good_quads,
+            &record.update_id.to_string(),
+            record.origin_mesh_epoch,
+        );
+        let legacy1_sig = crate::did::sign(&legacy1_payload, &pkey).unwrap();
+        record.signature = Some(crate::did::encode_base64(&legacy1_sig));
+        record.signature_scheme = Some(crate::synaptic_mesh::record::SIGNATURE_SCHEME_LEGACY_V1);
+        assert_eq!(
+            verify_record_signature(&record, &[]),
+            SignatureDisposition::VerifiedRdfOnly,
+            "explicit signature_scheme 1 must keep verifying via legacy/RDF paths"
+        );
+        record.signature_scheme = None;
+    }
+
+    /// A supersession keeps the original `created_at` and stamps no retirement
+    /// time, so the lifecycle fields alone under-report how recent the stored
+    /// state is. A first-delivered older supersession from another generation
+    /// must not replace the newer one on the strength of a lower event time the
+    /// record never recorded.
+    #[test]
+    fn a_supersession_keeps_its_applied_time_across_origin_changes() {
+        let (mesh, outbox) = fixture("cross-origin-supersession-time", None);
+        let id = Uuid::now_v7();
+        let newer_target = Uuid::now_v7();
+        let delayed_target = Uuid::now_v7();
+
+        let mut create = created(&id.to_string(), shareable_metadata());
+        create.ts = 1_700_000_100;
+        create.bus_seq = Some(100);
+        create.bus_key = Some("1:100:create".to_string());
+        outbox.append(&create).unwrap();
+        drain_once(&outbox, &mesh, "node-a").unwrap();
+
+        let mut supersede = created(&id.to_string(), shareable_metadata());
+        supersede.op = OP_SUPERSEDED.to_string();
+        supersede.superseded_by = Some(newer_target.to_string());
+        supersede.ts = 1_700_000_300;
+        supersede.bus_seq = Some(101);
+        supersede.bus_key = Some("1:101:retire".to_string());
+        supersede.stable_op_id = Uuid::new_v5(&Uuid::NAMESPACE_OID, b"1:101:retire");
+        outbox.append(&supersede).unwrap();
+        let applied = drain_once(&outbox, &mesh, "node-a").unwrap();
+        assert_eq!(applied.applied, 1, "{applied:?}");
+        assert_eq!(
+            stored_record(&mesh, &id).lifecycle.superseded_by,
+            Some(newer_target)
+        );
+
+        // First delivery from another generation, at an older event time. Its
+        // sequence is unrelated, so only the recorded applied time can place it.
+        let mut delayed = created(&id.to_string(), shareable_metadata());
+        delayed.op = OP_SUPERSEDED.to_string();
+        delayed.superseded_by = Some(delayed_target.to_string());
+        delayed.ts = 1_700_000_200;
+        delayed.bus_seq = Some(50);
+        delayed.bus_key = Some("2:50:retire".to_string());
+        delayed.stable_op_id = Uuid::new_v5(&Uuid::NAMESPACE_OID, b"2:50:retire");
+        outbox.append(&delayed).unwrap();
+        let report = drain_once(&outbox, &mesh, "node-b").unwrap();
+
+        assert_eq!(report.applied, 0, "the t=200 event is older: {report:?}");
+        assert_eq!(report.already_applied, 1, "{report:?}");
+        assert_eq!(
+            stored_record(&mesh, &id).lifecycle.superseded_by,
+            Some(newer_target),
+            "the t=300 supersession must not be replaced by the delayed t=200 one"
+        );
+    }
+
+    /// The crash window between the record commit and the outbox
+    /// mark-committed: a generation-1 supersession stays pending, a
+    /// generation-2 archive lands, then the supersession is retried. Both
+    /// events share one second, so event time cannot separate them; the
+    /// per-origin watermark must.
+    #[test]
+    fn a_crash_replayed_supersession_cannot_overwrite_an_intervening_archive() {
+        let (mesh, _outbox) = fixture("intervened-replay", None);
+        let id = Uuid::now_v7();
+        let policy = mesh.manifest().policy.clone();
+        let epoch = mesh.manifest().epoch;
+        let at = 1_700_000_000;
+
+        let mut create = created(&id.to_string(), shareable_metadata());
+        create.ts = at;
+        create.bus_seq = Some(19);
+        create.bus_key = Some("1:19:create".to_string());
+        let (outcome, _) = apply_one(&create, &mesh, "node-a", &policy, epoch).unwrap();
+        assert!(matches!(outcome, ApplyOutcome::Applied), "create");
+
+        let mut supersede = created(&id.to_string(), shareable_metadata());
+        supersede.op = OP_SUPERSEDED.to_string();
+        supersede.superseded_by = Some(Uuid::now_v7().to_string());
+        supersede.ts = at;
+        supersede.bus_seq = Some(20);
+        supersede.bus_key = Some("1:20:retire".to_string());
+        // Explicit durable ids: with equal event times the revision id is the
+        // tie-break, so the archive must carry the higher one to be the later
+        // revision. (Sequences are per-origin and never compared across them.)
+        supersede.stable_op_id = Uuid::from_u128(20);
+        let (outcome, _) = apply_one(&supersede, &mesh, "node-a", &policy, epoch).unwrap();
+        assert!(matches!(outcome, ApplyOutcome::Applied), "supersede");
+
+        // A different generation archives the record in the SAME second.
+        let mut archive = created(&id.to_string(), shareable_metadata());
+        archive.op = OP_ARCHIVED.to_string();
+        archive.ts = at;
+        archive.bus_seq = Some(100);
+        archive.bus_key = Some("2:100:retire".to_string());
+        archive.stable_op_id = Uuid::from_u128(100);
+        let (outcome, _) = apply_one(&archive, &mesh, "node-a", &policy, epoch).unwrap();
+        assert!(matches!(outcome, ApplyOutcome::Applied), "archive");
+        assert_eq!(
+            stored_record(&mesh, &id).lifecycle.state,
+            LifecycleState::Archived
+        );
+
+        // Retry of the pending generation-1 supersession.
+        let (outcome, _) = apply_one(&supersede, &mesh, "node-a", &policy, epoch).unwrap();
+        assert!(
+            matches!(outcome, ApplyOutcome::AlreadyApplied),
+            "the replayed supersession must be consumed, not re-applied"
+        );
+        assert_eq!(
+            stored_record(&mesh, &id).lifecycle.state,
+            LifecycleState::Archived,
+            "the intervening archive must survive the replay"
+        );
+    }
+
+    /// Two independent origins can stamp the same epoch second. With equal
+    /// event times neither event causally knows the other, and "whichever
+    /// outbox drained last wins" would make the stored state depend on
+    /// delivery order. The durable revision id (`update_id`) breaks the tie,
+    /// so both delivery orders converge on the same winner. Per-origin
+    /// sequence numbers are never part of the comparison.
+    #[test]
+    fn equal_second_independent_events_converge_on_one_winner() {
+        fn run(high_first: bool) -> (Option<Uuid>, ApplyOutcome) {
+            let (mesh, _outbox) = fixture("equal-second-order", None);
+            let id = Uuid::now_v7();
+            let policy = mesh.manifest().policy.clone();
+            let epoch = mesh.manifest().epoch;
+            let at = 1_700_000_000;
+            let target_high = Uuid::new_v5(&Uuid::NAMESPACE_OID, b"equal-second-high");
+            let target_low = Uuid::new_v5(&Uuid::NAMESPACE_OID, b"equal-second-low");
+
+            let mut create = created(&id.to_string(), shareable_metadata());
+            create.ts = at - 100;
+            create.bus_seq = Some(10);
+            create.bus_key = Some("0:10:create".to_string());
+            let (outcome, _) = apply_one(&create, &mesh, "node-a", &policy, epoch).unwrap();
+            assert!(matches!(outcome, ApplyOutcome::Applied));
+
+            // Same second, independent origins: the durable revision id
+            // decides, not arrival order. The low counter carries the HIGH id
+            // on purpose: if sequence numbers leaked back into the comparison
+            // the wrong event would win.
+            let mut high = created(&id.to_string(), shareable_metadata());
+            high.op = OP_SUPERSEDED.to_string();
+            high.superseded_by = Some(target_high.to_string());
+            high.ts = at;
+            high.bus_seq = Some(1);
+            high.bus_key = Some("2:1:retire".to_string());
+            high.stable_op_id = Uuid::from_u128(2);
+
+            let mut low = created(&id.to_string(), shareable_metadata());
+            low.op = OP_SUPERSEDED.to_string();
+            low.superseded_by = Some(target_low.to_string());
+            low.ts = at;
+            low.bus_seq = Some(100);
+            low.bus_key = Some("1:100:retire".to_string());
+            low.stable_op_id = Uuid::from_u128(1);
+
+            let (first, second) = if high_first { (high, low) } else { (low, high) };
+            let (first_outcome, _) = apply_one(&first, &mesh, "node-a", &policy, epoch).unwrap();
+            assert!(matches!(first_outcome, ApplyOutcome::Applied));
+            let (second_outcome, _) = apply_one(&second, &mesh, "node-a", &policy, epoch).unwrap();
+            (
+                stored_record(&mesh, &id).lifecycle.superseded_by,
+                second_outcome,
+            )
+        }
+
+        let (forward_target, forward_second) = run(true);
+        let (reverse_target, reverse_second) = run(false);
+        let high = Uuid::new_v5(&Uuid::NAMESPACE_OID, b"equal-second-high");
+        assert_eq!(forward_target, Some(high), "the higher identity wins");
+        assert_eq!(
+            reverse_target,
+            Some(high),
+            "the same winner in either delivery order"
+        );
+        assert!(
+            matches!(forward_second, ApplyOutcome::AlreadyApplied),
+            "the lower identity is stale once the higher one landed"
+        );
+        assert!(
+            matches!(reverse_second, ApplyOutcome::Applied),
+            "the higher identity applies over the lower one"
+        );
+    }
+
+    /// A definition is its content AND its structured metadata. `taxonomy.rs`
+    /// keeps `metadata.concept.broader` out of `content`, so a recreated
+    /// outbox can present the same summary text with a different definition;
+    /// content-only collision detection would silently overwrite the accepted
+    /// one instead of preserving both.
+    #[test]
+    fn a_recreated_outbox_cannot_overwrite_structured_metadata() {
+        let (mesh, outbox) = fixture("recreated-outbox-metadata", None);
+        let raw_id = "concept-agent-memory-v1";
+        let derived = super::parse_or_derive_mesh_uuid("ns", "concept", raw_id).unwrap();
+
+        let mut first = created(
+            raw_id,
+            json!({
+                "eligibility": "shareable",
+                "concept": {
+                    "pref_label": "Agent memory",
+                    "broader": ["concept-agents-v1"],
+                },
+            }),
+        );
+        first.memory_type = "concept".to_string();
+        first.bus_seq = Some(100);
+        first.bus_key = Some("1:100:create".to_string());
+        outbox.append(&first).unwrap();
+        drain_once(&outbox, &mesh, "node-a").unwrap();
+
+        // Recreated outbox on the same node, same summary text, different
+        // structured definition.
+        let mut second = created(
+            raw_id,
+            json!({
+                "eligibility": "shareable",
+                "concept": {
+                    "pref_label": "Agent memory",
+                    "broader": ["concept-memory-v1"],
+                },
+            }),
+        );
+        second.memory_type = "concept".to_string();
+        second.ts += 10;
+        second.bus_seq = Some(1);
+        second.bus_key = Some("2:1:create".to_string());
+        second.stable_op_id = Uuid::new_v5(&Uuid::NAMESPACE_OID, b"2:1:create");
+        outbox.append(&second).unwrap();
+        let report = drain_once(&outbox, &mesh, "node-a").unwrap();
+
+        assert_eq!(
+            report.applied, 0,
+            "must not overwrite the accepted definition: {report:?}"
+        );
+        assert_eq!(
+            report.conflicted, 1,
+            "the competing definition must be preserved: {report:?}"
+        );
+        let stored = stored_record(&mesh, &derived);
+        assert_eq!(
+            stored.metadata["concept"]["broader"],
+            json!(["concept-agents-v1"]),
+            "the accepted definition is untouched"
         );
     }
 }

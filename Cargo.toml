@@ -4,7 +4,7 @@ exclude = ["src-tauri"]
 
 [package]
 name = "neurostrata-mcp"
-version = "1.19.0"
+version = "1.19.1"
 edition = "2021"
 
 [[bin]]
@@ -84,6 +84,7 @@ fastembed = { version = "7", default-features = false, features = [
     "hf-hub-rustls-tls",
 ] }
 tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
 futures = "0.3.34"
 dirs = "7.0.0"
@@ -101,7 +102,7 @@ tree-sitter-java = "0.23.5"
 regex = "1.13"
 tempfile = "3.14"
 cxx = "=1.0.205"
-lbug = "0.22.3"
+lbug = "0.23.1"
 arc-swap = "1"
 axum = "0.8"
 reqwest = { version = "0.13", features = ["json", "blocking"] }
@@ -122,7 +123,7 @@ spareval = { version = "0.2", features = ["sparql-12"] }
 sparesults = { version = "0.3", features = ["sparql-12"] }
 oxiri = "0.2"
 graphql-parser = "0.4"
-notify = "8.2"
+notify = "9.0"
 
 # native-tls (pulled in by reqwest, ureq and hf-hub) only needs OpenSSL on
 # platforms without a system TLS stack: Windows uses SChannel and Apple targets
@@ -130,7 +131,7 @@ notify = "8.2"
 # source for nothing -- and on Windows that build additionally needs Perl and
 # NASM. This condition mirrors native-tls's own target gate.
 #
-# Except: lbug 0.22.3's build script unconditionally emits link directives for
+# Except: lbug 0.23.1's build script unconditionally emits link directives for
 # libssl/libcrypto on every target (its C++ core hard-requires OpenSSL), so
 # Windows now needs a vendored build to satisfy the linker. Apple targets keep
 # the system-path resolution that already works.
@@ -178,6 +179,10 @@ name = "shacl_validation_test"
 path = "tests/shacl_validation_test.rs"
 
 [[test]]
+name = "shex_fixtures_test"
+path = "tests/shex_fixtures_test.rs"
+
+[[test]]
 name = "recall_exact_identifier"
 path = "tests/recall_exact_identifier.rs"
 
@@ -222,4 +227,16 @@ debug = "line-tables-only"
 
 [profile.dev.package."*"]
 debug = false
+
+# Dependency-advisory eval contract: offline lockfile assertions for the
+# pinned desktop and web-ui dependency graphs (#426–#429).
+[[test]]
+name = "dependency_integrity"
+path = "tests/dependency_integrity.rs"
+
+# Tracked-upgrade eval contract: offline drift gate for the four deferred or
+# already-landed upgrade decisions recorded under #339.
+[[test]]
+name = "dependency_tracked_upgrades"
+path = "tests/dependency_tracked_upgrades.rs"
 

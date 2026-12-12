@@ -24,6 +24,33 @@
         "ignored": 0
       }
     },
+    "secret-task-surfaces": {
+      "commands": [
+        "cargo test --locked --bin neurostrata-mcp task::tests::secret_ -- --test-threads=1",
+        "cargo test --locked --bin neurostrata-mcp task::tests::clean_content_passes_all_surfaces -- --test-threads=1",
+        "cargo test --locked --bin neurostrata-mcp task::tests::a_secret_in_the_inline_extraction_is_refused_before_any_write -- --test-threads=1",
+        "cargo test --locked --bin neurostrata-mcp task::tests::task_complete_rolls_back_partial_follow_ups -- --test-threads=1"
+      ],
+      "tests": [
+        "task::tests::secret_in_task_create_description_is_redacted",
+        "task::tests::secret_in_task_update_note_is_redacted",
+        "task::tests::secret_in_follow_up_task_is_redacted",
+        "task::tests::secret_in_bootstrap_description_is_redacted",
+        "task::tests::secret_in_blocked_by_is_refused",
+        "task::tests::secret_in_task_completion_reason_is_redacted",
+        "task::tests::secret_in_task_claim_assignee_is_refused",
+        "task::tests::secret_in_task_create_identity_is_refused",
+        "task::tests::secret_in_task_claim_scope_is_refused",
+        "task::tests::secret_in_task_update_scope_is_refused",
+        "task::tests::secret_in_task_complete_identity_is_refused",
+        "task::tests::clean_content_passes_all_surfaces",
+        "task::tests::a_secret_in_the_inline_extraction_is_refused_before_any_write",
+        "task::tests::task_complete_rolls_back_partial_follow_ups"
+      ],
+      "thresholds": {
+        "ignored": 0
+      }
+    },
     "ingest-skip": {
       "commands": [
         "cargo test --locked --bin neurostrata-mcp parser::ingest::tests -- --test-threads=1 --skip ingest_memory_probe"
@@ -34,6 +61,33 @@
       "thresholds": {
         "unchanged_ingests": 5,
         "generation_count": 1,
+        "ignored": 0
+      }
+    },
+    "ingest-hardening": {
+      "commands": [
+        "cargo test --locked --bin neurostrata-mcp parser::ingest::tests::reserved_ingest_destinations_are_rejected_before_staging_or_embedding -- --exact --test-threads=1",
+        "cargo test --locked --bin neurostrata-mcp ingest_jobs::tests::reserved_destination_is_rejected_before_directory_or_job_registry_work -- --exact --test-threads=1",
+        "cargo test --locked --bin neurostrata-mcp parser::ingest::tests::a_failed_relink_rolls_back_to_the_previous_generation -- --exact --test-threads=1",
+        "cargo test --locked --bin neurostrata-mcp parser::ingest::tests::a_failed_relink_on_the_first_ingest_leaves_no_generation_active -- --exact --test-threads=1",
+        "cargo test --locked --bin neurostrata-mcp parser::ingest::tests::a_failed_relink_on_an_unchanged_ingest_leaves_it_active_and_no_staging -- --exact --test-threads=1",
+        "cargo test --locked --bin neurostrata-mcp parser::ingest::tests::a_failed_relink_reports_the_rollback_failures_too -- --exact --test-threads=1",
+        "cargo test --locked --bin neurostrata-mcp traits::tests::reserved_ingest_destination_normalizes_whitespace_and_case -- --exact --test-threads=1",
+        "cargo test --locked --bin neurostrata-mcp tests::cli_ingest_dry_run_refuses_reserved_destination_before_reading_the_tree -- --exact --test-threads=1",
+        "cargo test --locked --bin neurostrata-mcp store::ladybug::tests::process_crash_during_publication_recovers_old_or_committed_generation -- --exact --test-threads=1"
+      ],
+      "tests": [
+        "parser::ingest::tests::reserved_ingest_destinations_are_rejected_before_staging_or_embedding",
+        "ingest_jobs::tests::reserved_destination_is_rejected_before_directory_or_job_registry_work",
+        "parser::ingest::tests::a_failed_relink_rolls_back_to_the_previous_generation",
+        "parser::ingest::tests::a_failed_relink_on_the_first_ingest_leaves_no_generation_active",
+        "parser::ingest::tests::a_failed_relink_on_an_unchanged_ingest_leaves_it_active_and_no_staging",
+        "parser::ingest::tests::a_failed_relink_reports_the_rollback_failures_too",
+        "traits::tests::reserved_ingest_destination_normalizes_whitespace_and_case",
+        "tests::cli_ingest_dry_run_refuses_reserved_destination_before_reading_the_tree",
+        "store::ladybug::tests::process_crash_during_publication_recovers_old_or_committed_generation"
+      ],
+      "thresholds": {
         "ignored": 0
       }
     },
@@ -62,6 +116,25 @@
         "deleted_rows": 0,
         "secret_skipped_rows": 0,
         "route_id_sets_equal": 1,
+        "ignored": 0
+      }
+    },
+    "lexical-visibility": {
+      "commands": [
+        "cargo test --locked --bin neurostrata-mcp lexical::tests::archived_bool_and_int_both_excluded_from_upsert_index -- --exact --test-threads=1",
+        "cargo test --locked --bin neurostrata-mcp lexical::tests::archived_bool_and_int_both_excluded_from_rebuild -- --exact --test-threads=1",
+        "cargo test --locked --bin neurostrata-mcp store::ladybug::tests::inhouse_lexical_excludes_int_archived_rows -- --exact --test-threads=1",
+        "cargo test --locked --bin neurostrata-mcp store::ladybug::tests::tantivy_hydration_backfills_past_dropped_hits -- --exact --test-threads=1",
+        "cargo test --locked --bin neurostrata-mcp store::ladybug::tests::tantivy_hydration_rechecks_acl_object_form -- --exact --test-threads=1"
+      ],
+      "tests": [
+        "lexical::tests::archived_bool_and_int_both_excluded_from_upsert_index",
+        "lexical::tests::archived_bool_and_int_both_excluded_from_rebuild",
+        "store::ladybug::tests::inhouse_lexical_excludes_int_archived_rows",
+        "store::ladybug::tests::tantivy_hydration_backfills_past_dropped_hits",
+        "store::ladybug::tests::tantivy_hydration_rechecks_acl_object_form"
+      ],
+      "thresholds": {
         "ignored": 0
       }
     },
@@ -199,6 +272,37 @@
       ],
       "tests": [
         "store::ladybug::tests::linked_files_census_stays_exact_across_the_id_batch_boundary"
+      ],
+      "thresholds": {
+        "ignored": 0
+      }
+    },
+    "store-open-migration": {
+      "commands": [
+        "cargo test --locked --bin neurostrata-mcp store::ladybug::store_migration -- --test-threads=1"
+      ],
+      "tests": [
+        "store::ladybug::store_migration::a_legacy_row_without_namespace_is_recovered_from_its_metadata",
+        "store::ladybug::store_migration::a_row_with_no_recoverable_namespace_is_quarantined",
+        "store::ladybug::store_migration::neither_null_namespace_recovery_nor_quarantine_blocks_the_open",
+        "store::ladybug::store_migration::a_primary_key_backfill_fails_loud_instead_of_half_migrating",
+        "store::ladybug::store_migration::a_legacy_bare_id_is_found_by_identity_after_migration_not_duplicated",
+        "store::ladybug::store_migration::migration_is_skipped_on_an_unverified_recovery_open",
+        "store::ladybug::store_migration::migration_is_idempotent_across_two_opens",
+        "store::ladybug::store_migration::a_staged_generation_upsert_leaves_the_legacy_bare_row_untouched",
+        "store::ladybug::store_migration::a_transient_alias_load_failure_is_retried_on_the_next_upsert",
+        "store::ladybug::store_migration::a_scoped_counterpart_suppresses_the_legacy_alias",
+        "store::ladybug::store_migration::a_bare_id_matching_two_namespaces_is_quarantined",
+        "store::ladybug::store_migration::a_superseded_legacy_id_repoints_to_each_new_generation",
+        "store::ladybug::store_migration::a_modern_publication_records_no_alias_of_its_own",
+        "store::ladybug::store_migration::a_protected_null_namespace_row_with_corroborated_owner_is_recovered",
+        "store::ladybug::store_migration::a_protected_null_namespace_row_with_conflicting_owner_is_untouched",
+        "store::ladybug::store_migration::a_protected_bare_legacy_row_is_aliased_for_reads_but_not_writes",
+        "store::ladybug::store_migration::a_protected_bare_legacy_row_cannot_be_deleted_through_its_alias",
+        "store::ladybug::store_migration::a_protected_legacy_row_can_be_stewarded_by_its_exact_id",
+        "store::ladybug::store_migration::row_is_protected_distinguishes_external_origin_from_local_annotations",
+        "store::ladybug::store_migration::a_legacy_primary_key_rebuild_preserves_non_memory_relationships",
+        "store::ladybug::store_migration::a_legacy_primary_key_rebuild_preserves_mixed_memory_relationships"
       ],
       "thresholds": {
         "ignored": 0
@@ -368,7 +472,7 @@
         "store::ladybug::checkpoint_latch_tests::a_successful_checkpoint_after_the_latch_reenables_the_engine",
         "store::ladybug::checkpoint_latch_tests::a_repeated_out_of_pool_failure_keeps_the_latch",
         "store::ladybug::checkpoint_latch_tests::a_clean_close_after_the_re_enable_leaves_no_write_ahead_log",
-        "store::ladybug::buffer_pool_tests::a_checkpoint_out_of_pool_is_not_retried"
+        "store::ladybug::checkpoint_latch_tests::a_checkpoint_out_of_pool_is_not_retried"
       ],
       "thresholds": {
         "ignored": 0,
@@ -584,6 +688,369 @@
         "store::ladybug::tests::memories_for_file_forms_matches_per_form_failures_and_empty_input",
         "store::ladybug::tests::memories_for_file_forms_matches_per_form_retirement_boundary",
         "paths::tests::prefix_equal_to_configured_or_checkout_root_resolves_to_root_forms"
+      ],
+      "thresholds": {
+        "ignored": 0
+      }
+    },
+    "store-size-cap": {
+      "commands": [
+        "cargo test --locked --bin neurostrata-mcp store::ladybug::store_limits_tests -- --test-threads=1",
+        "cargo test --locked --bin neurostrata-mcp config::tests::store_limits_parse_from_json -- --test-threads=1",
+        "cargo test --locked --bin neurostrata-mcp store::ladybug::tests::a_write_exactly_at_the_cap_is_allowed_and_one_byte_over_is_not -- --test-threads=1",
+        "cargo test --locked --bin neurostrata-mcp store::ladybug::tests::the_engine_config_carries_the_size_cap_backstop -- --test-threads=1",
+        "cargo test --locked --bin neurostrata-mcp store::ladybug::tests::a_write_that_would_pass_the_cap_is_refused_and_lands_nothing -- --test-threads=1",
+        "cargo test --locked --bin neurostrata-mcp store::ladybug::tests::an_oversized_single_payload_is_refused_before_the_engine_write -- --test-threads=1",
+        "cargo test --locked --bin neurostrata-mcp store::ladybug::tests::an_action_batch_that_would_pass_the_cap_lands_nothing -- --test-threads=1",
+        "cargo test --locked --bin neurostrata-mcp store::ladybug::tests::an_over_cap_store_still_opens_and_reads -- --test-threads=1",
+        "cargo test --locked --bin neurostrata-mcp store::ladybug::tests::an_over_cap_store_recovers_its_wal_and_verified_reopens -- --test-threads=1",
+        "cargo test --locked --bin neurostrata-mcp store::ladybug::tests::concurrent_writers_cannot_both_pass_the_cap -- --test-threads=1",
+        "cargo test --locked --bin neurostrata-mcp store::ladybug::tests::a_write_within_the_cap_succeeds_and_persists -- --test-threads=1",
+        "cargo test --locked --bin neurostrata-mcp store::ladybug::tests::estimates_count_every_persisted_field_and_edge -- --test-threads=1",
+        "cargo test --locked --bin neurostrata-mcp config::tests::a_legacy_megabyte_pool_key_is_rejected_with_a_byte_migration_error -- --test-threads=1",
+        "cargo test --locked --bin neurostrata-mcp store::ladybug::tests::estimates_include_generated_stubs_edges_and_provenance -- --test-threads=1",
+        "cargo test --locked --bin neurostrata-mcp store::ladybug::tests::a_failed_size_measurement_is_an_error_not_zero -- --test-threads=1",
+        "cargo test --locked --bin neurostrata-mcp store::ladybug::tests::an_ordinary_counter_write_is_refused_when_the_store_is_full -- --test-threads=1",
+        "cargo test --locked --bin neurostrata-mcp store::ladybug::tests::the_cap_error_permits_only_individual_hallucination_deletes -- --test-threads=1",
+        "cargo test --locked --bin neurostrata-mcp store::ladybug::tests::the_cap_guard_outlives_a_timed_out_write -- --test-threads=1",
+        "cargo test --locked --bin neurostrata-mcp store::ladybug::tests::publishing_a_generation_is_refused_when_the_store_is_full -- --test-threads=1",
+        "cargo test --locked --bin neurostrata-mcp store::ladybug::tests::an_edge_batch_estimate_counts_every_target_and_the_metadata_rewrite -- --test-threads=1"
+      ],
+      "tests": [
+        "config::tests::store_limits_parse_from_json",
+        "config::tests::a_legacy_megabyte_pool_key_is_rejected_with_a_byte_migration_error",
+        "store::ladybug::store_limits_tests::the_environment_wins_over_the_config",
+        "store::ladybug::store_limits_tests::an_unparseable_environment_value_falls_back_to_the_config",
+        "store::ladybug::store_limits_tests::zero_means_no_cap_and_the_default_pool_is_bytes",
+        "store::ladybug::store_limits_tests::a_pool_below_the_floor_is_raised_and_said_so",
+        "store::ladybug::store_limits_tests::with_limits_on_installs_the_backstop_and_pool_in_the_engine_config",
+        "store::ladybug::store_limits_tests::a_legacy_megabyte_env_value_is_rejected_and_never_sets_the_pool",
+        "store::ladybug::store_limits_tests::the_legacy_env_lookup_itself_rejects_a_set_megabyte_value",
+        "store::ladybug::tests::a_write_exactly_at_the_cap_is_allowed_and_one_byte_over_is_not",
+        "store::ladybug::tests::the_engine_config_carries_the_size_cap_backstop",
+        "store::ladybug::tests::a_write_that_would_pass_the_cap_is_refused_and_lands_nothing",
+        "store::ladybug::tests::an_oversized_single_payload_is_refused_before_the_engine_write",
+        "store::ladybug::tests::an_action_batch_that_would_pass_the_cap_lands_nothing",
+        "store::ladybug::tests::an_over_cap_store_still_opens_and_reads",
+        "store::ladybug::tests::an_over_cap_store_recovers_its_wal_and_verified_reopens",
+        "store::ladybug::tests::concurrent_writers_cannot_both_pass_the_cap",
+        "store::ladybug::tests::a_write_within_the_cap_succeeds_and_persists",
+        "store::ladybug::tests::estimates_count_every_persisted_field_and_edge",
+        "store::ladybug::tests::estimates_include_generated_stubs_edges_and_provenance",
+        "store::ladybug::tests::a_failed_size_measurement_is_an_error_not_zero",
+        "store::ladybug::tests::an_ordinary_counter_write_is_refused_when_the_store_is_full",
+        "store::ladybug::tests::the_cap_error_permits_only_individual_hallucination_deletes",
+        "store::ladybug::tests::the_cap_guard_outlives_a_timed_out_write",
+        "store::ladybug::tests::publishing_a_generation_is_refused_when_the_store_is_full",
+        "store::ladybug::tests::an_edge_batch_estimate_counts_every_target_and_the_metadata_rewrite"
+      ]
+    },
+    "mesh-git-timeout": {
+      "commands": [
+        "cargo test --locked --bin neurostrata-mcp synaptic_mesh::storage::tests -- --test-threads=1",
+        "cargo test --locked --bin neurostrata-mcp synaptic_mesh::import::tests::current_head_is_bounded_by_the_shared_git_timeout -- --test-threads=1",
+        "cargo test --locked --bin neurostrata-mcp synaptic_mesh::mesh_service::tests::head_exists_is_bounded_by_the_shared_git_timeout -- --test-threads=1"
+      ],
+      "tests": [
+        "synaptic_mesh::storage::tests::git_hang_times_out_and_kills",
+        "synaptic_mesh::storage::tests::git_large_output_does_not_deadlock",
+        "synaptic_mesh::storage::tests::git_normal_exit_with_grandchild_holding_pipes_returns_bounded",
+        "synaptic_mesh::storage::tests::git_failure_surfaces_stderr",
+        "synaptic_mesh::storage::tests::git_success_path_unchanged",
+        "synaptic_mesh::storage::tests::git_timeout_defaults_for_unset_zero_and_unparsable_values",
+        "synaptic_mesh::storage::tests::git_timeout_reads_configured_value",
+        "synaptic_mesh::import::tests::current_head_is_bounded_by_the_shared_git_timeout",
+        "synaptic_mesh::mesh_service::tests::head_exists_is_bounded_by_the_shared_git_timeout"
+      ],
+      "thresholds": {
+        "ignored": 0
+      }
+    },
+    "lock-poison-policy": {
+      "commands": [
+        "cargo test --locked --bin neurostrata-mcp util::tests -- --test-threads=1",
+        "cargo test --locked --bin neurostrata-mcp learning::blob_store::tests -- --test-threads=1",
+        "cargo test --locked --bin neurostrata-mcp recall_metrics::tests -- --test-threads=1",
+        "cargo test --locked --bin neurostrata-mcp ingest_jobs::tests -- --test-threads=1",
+        "cargo test --locked --bin neurostrata-mcp events::bus::tests -- --test-threads=1"
+      ],
+      "tests": [
+        "util::tests::helper_locks_a_healthy_mutex",
+        "util::tests::helper_maps_poison_to_error",
+        "learning::blob_store::tests::poisoned_lock_returns_error_not_panic",
+        "recall_metrics::tests::poisoned_lock_returns_error_not_panic",
+        "ingest_jobs::tests::poisoned_lock_returns_error_not_panic",
+        "events::bus::tests::poisoned_queue_degrades_not_panics",
+        "events::bus::tests::poisoned_registry_degrades_not_panics",
+        "events::bus::tests::poisoned_registry_snapshot_skips_one_pulse_not_the_dispatcher"
+      ],
+      "thresholds": {
+        "ignored": 0
+      }
+    },
+    "daemon-logging": {
+      "commands": [
+        "cargo test --locked --bin neurostrata-mcp tests::tracing_output_reaches_stderr -- --exact --test-threads=1",
+        "cargo test --locked --bin neurostrata-mcp tests::stdout_carries_no_log_output -- --exact --test-threads=1",
+        "cargo test --locked --bin neurostrata-mcp tests::rust_log_filter_is_honored -- --exact --test-threads=1",
+        "cargo test --locked --bin neurostrata-mcp tests::unparsable_rust_log_falls_back_to_info -- --exact --test-threads=1",
+        "cargo test --locked --bin neurostrata-mcp tests::final_checkpoint_report_is_the_exit_report_whole_content -- --exact --test-threads=1",
+        "cargo test --locked --bin neurostrata-mcp tests::restore_holds_target_open_lock_until_database_and_provenance_are_installed -- --exact --test-threads=1"
+      ],
+      "tests": [
+        "tests::tracing_output_reaches_stderr",
+        "tests::stdout_carries_no_log_output",
+        "tests::rust_log_filter_is_honored",
+        "tests::unparsable_rust_log_falls_back_to_info",
+        "tests::final_checkpoint_report_is_the_exit_report_whole_content",
+        "tests::restore_holds_target_open_lock_until_database_and_provenance_are_installed"
+      ],
+      "thresholds": {
+        "ignored": 0
+      }
+    },
+    "dependency-advisory": {
+      "commands": [
+        "cargo test --locked --test dependency_integrity -- --test-threads=1"
+      ],
+      "tests": [
+        "srctauri_cookie_is_patched",
+        "srctauri_url_is_patched",
+        "srctauri_glib_decision_recorded",
+        "webui_has_no_vulnerable_minimatch",
+        "webui_has_no_vulnerable_zod"
+      ],
+      "thresholds": {
+        "ignored": 0
+      }
+    },
+    "event-outbox": {
+      "commands": [
+        "cargo test --locked --bin neurostrata-mcp events::outbox::tests -- --test-threads=1",
+        "cargo test --locked --bin neurostrata-mcp events::bus::tests -- --test-threads=1",
+        "cargo test --locked --bin neurostrata-mcp events::event::tests -- --test-threads=1",
+        "cargo test --locked --bin neurostrata-mcp events::subscribers::mesh_outbox::tests -- --test-threads=1",
+        "cargo test --locked --bin neurostrata-mcp daemon::tests::the_daemon_bus_attaches_a_durable_outbox_and_replays_it -- --test-threads=1"
+      ],
+      "tests": [
+        "events::outbox::tests::a_torn_tail_is_repaired_at_open",
+        "events::outbox::tests::an_invalid_utf8_line_is_skipped_at_open",
+        "events::outbox::tests::a_failed_append_rolls_back_the_partial_write",
+        "events::outbox::tests::a_failed_rollback_poisons_the_outbox",
+        "events::outbox::tests::compaction_runs_when_the_file_exceeds_the_configured_cap",
+        "events::outbox::tests::compaction_runs_when_over_half_the_entries_are_past_both_offsets",
+        "events::outbox::tests::compaction_runs_at_runtime_after_acknowledgment",
+        "events::outbox::tests::the_sequence_base_never_restarts_at_one",
+        "events::outbox::tests::appends_fast_fail_once_a_class_reaches_its_pending_ceiling",
+        "events::bus::tests::audit_and_mesh_events_survive_overflow_and_crash",
+        "events::bus::tests::a_class_offset_advances_only_after_the_subscriber_returns",
+        "events::bus::tests::a_crash_between_the_effect_and_the_offset_redelivers",
+        "events::bus::tests::a_failed_entry_is_never_buried_by_a_later_success",
+        "events::bus::tests::unreplayed_entries_are_replayed_at_startup",
+        "events::bus::tests::non_qualified_classes_stay_lossy_drop_oldest",
+        "events::bus::tests::a_mesh_append_failure_fails_the_operation",
+        "events::bus::tests::an_audit_append_failure_alerts_and_falls_back_to_the_queue",
+        "events::bus::tests::a_durable_pulse_carries_its_delivery_identity_to_the_subscriber",
+        "events::bus::tests::a_durable_emit_survives_a_full_queue",
+        "events::bus::tests::a_multi_eviction_counts_every_dropped_pulse",
+        "events::bus::tests::a_timeout_retry_preserves_the_durable_delivery_identity",
+        "events::bus::tests::a_required_mesh_without_its_subscriber_fails_checked_emits",
+        "events::bus::tests::a_checked_emit_fast_fails_once_the_pending_ceiling_is_crossed",
+        "events::event::tests::every_variant_round_trips_through_its_tagged_wire_form",
+        "events::subscribers::mesh_outbox::tests::a_replayed_durable_delivery_does_not_append_a_duplicate_entry",
+        "events::subscribers::mesh_outbox::tests::a_replayed_delivery_is_deduped_after_its_entry_was_committed",
+        "events::subscribers::mesh_outbox::tests::a_replayed_supersession_whose_replacement_was_superseded_keeps_its_successor",
+        "daemon::tests::the_daemon_bus_attaches_a_durable_outbox_and_replays_it"
+      ],
+      "thresholds": {
+        "ignored": 0
+      }
+    },
+    "guard-sandbox-hardening": {
+      "commands": [
+        "cargo test --locked --bin neurostrata-mcp guard::sandbox::tests -- --test-threads=1"
+      ],
+      "tests": [
+        "guard::sandbox::tests::sandbox_image_is_digest_pinned_and_never_latest",
+        "guard::sandbox::tests::sandbox_args_pin_the_hardening_set",
+        "guard::sandbox::tests::forbidden_working_directories_are_refused",
+        "guard::sandbox::tests::exact_home_directory_is_refused_but_descendants_are_allowed",
+        "guard::sandbox::tests::a_project_working_directory_is_allowed",
+        "guard::sandbox::tests::a_timed_out_run_kills_and_reaps_its_child",
+        "guard::sandbox::tests::a_large_payload_to_a_child_that_never_reads_stdin_times_out_and_reaps",
+        "guard::sandbox::tests::unknown_home_fails_closed",
+        "guard::sandbox::tests::a_descendant_holding_a_pipe_does_not_hang_the_verdict",
+        "guard::sandbox::tests::stalled_cleanup_child_is_killed_and_reaped",
+        "guard::sandbox::tests::mount_cwd_revalidation_detects_a_swapped_symlink",
+        "guard::sandbox::tests::sandbox_concurrency_is_bounded",
+        "guard::sandbox::tests::post_kill_reap_is_bounded",
+        "guard::sandbox::tests::sync_removal_failure_is_a_cleanup_failure",
+        "guard::sandbox::tests::permit_is_held_until_container_cleanup_finishes",
+        "guard::sandbox::tests::bounded_sync_removal_kills_a_stalled_cleanup_child",
+        "guard::sandbox::tests::workspace_scope_refuses_paths_outside_the_project_root",
+        "guard::sandbox::tests::effective_concurrency_bounds_aggregate_memory",
+        "guard::sandbox::tests::unsupported_action_types_are_approved_fail_open",
+        "guard::sandbox::tests::pipe_read_errors_are_reported_with_partial_output",
+        "guard::sandbox::tests::registry_suite_membership_is_checked_not_global_contains",
+        "guard::sandbox::tests::available_permits_are_not_counted_as_queue_waiters",
+        "guard::sandbox::tests::sandbox_args_make_root_read_only_and_bound_scratch"
+      ],
+      "thresholds": {
+        "ignored": 0
+      }
+    },
+    "namespace-id-validation": {
+      "commands": [
+        "cargo test --locked --bin neurostrata-mcp domain::tests::valid_ -- --test-threads=1",
+        "cargo test --locked --bin neurostrata-mcp domain::tests::invalid_ -- --test-threads=1",
+        "cargo test --locked --bin neurostrata-mcp domain::tests::qualified_ids_validate_compositively -- --test-threads=1",
+        "cargo test --locked --bin neurostrata-mcp site_refuses_illegal_namespace -- --test-threads=1",
+        "cargo test --locked --bin neurostrata-mcp store::ladybug::tests::upsert_refuses_an_illegal -- --test-threads=1",
+        "cargo test --locked --bin neurostrata-mcp store::ladybug::tests::relocate_refuses_an_illegal_destination -- --test-threads=1",
+        "cargo test --locked --bin neurostrata-mcp store::ladybug::tests::action_batch_refuses_an_illegal_row -- --test-threads=1",
+        "cargo test --locked --bin neurostrata-mcp root_marker::tests::namespace_charset -- --test-threads=1",
+        "cargo test --locked --bin neurostrata-mcp task::harness_plugins::tests::colon_namespace_is_usable -- --test-threads=1",
+        "cargo test --locked --bin neurostrata-mcp handle_get_memory_refuses_illegal_namespace_before_any_store_access -- --test-threads=1",
+        "cargo test --locked --bin neurostrata-mcp handle_add_memory_refuses_illegal_namespace_before_any_store_access -- --test-threads=1",
+        "cargo test --locked --bin neurostrata-mcp handle_task_create_refuses_illegal_namespace_before_any_store_access -- --test-threads=1"
+      ],
+      "tests": [
+        "domain::tests::valid_namespaces_accepted",
+        "domain::tests::valid_ids_accepted",
+        "domain::tests::invalid_namespaces_rejected",
+        "domain::tests::invalid_ids_rejected",
+        "domain::tests::qualified_ids_validate_compositively",
+        "task::tests::site_refuses_illegal_namespace",
+        "task::tests::handle_task_create_refuses_illegal_namespace_before_any_store_access",
+        "server::tests::site_refuses_illegal_namespace_guard",
+        "server::tests::site_refuses_illegal_namespace_get_memory",
+        "server::tests::handle_get_memory_refuses_illegal_namespace_before_any_store_access",
+        "server::tests::handle_add_memory_refuses_illegal_namespace_before_any_store_access",
+        "synaptic_mesh::import::tests::site_refuses_illegal_namespace",
+        "store::ladybug::tests::upsert_refuses_an_illegal_namespace_before_any_write",
+        "store::ladybug::tests::upsert_refuses_an_illegal_id_before_any_write",
+        "store::ladybug::tests::relocate_refuses_an_illegal_destination",
+        "store::ladybug::tests::action_batch_refuses_an_illegal_row",
+        "root_marker::tests::namespace_charset",
+        "task::harness_plugins::tests::colon_namespace_is_usable"
+      ],
+      "thresholds": {
+        "ignored": 0
+      }
+    },
+    "tauri-config-shape": {
+      "commands": [
+        "cargo test --locked --test tauri_config_shape -- --test-threads=1"
+      ],
+      "tests": [
+        "csp_is_set_and_strict",
+        "capability_has_no_file_or_root_open_patterns",
+        "daemon_connect_src_is_loopback_only",
+        "dev_csp_permits_vite_hmr_without_loosening_production_csp",
+        "vite_enables_react_refresh",
+        "open_external_delegates_to_shared_policy",
+        "ui_emits_native_editor_links",
+        "navigation_policy_guards_webview_without_widening_csp",
+        "native_editor_launch_works_without_registered_handler",
+        "port_override_doc_distinguishes_backend_requests"
+      ],
+      "thresholds": {
+        "ignored": 0
+      }
+    },
+    "tauri-url-policy": {
+      "commands": [
+        "cargo test --locked --test tauri_url_policy -- --test-threads=1"
+      ],
+      "tests": [
+        "allows_web_and_native_editor_targets",
+        "rejects_non_web_and_non_native_schemes",
+        "rejects_web_url_evasions",
+        "rejects_native_editor_path_evasions",
+        "native_editor_path_is_validated_before_use",
+        "opener_hands_allowed_web_urls_to_the_os",
+        "opener_never_hands_rejected_urls_to_the_os",
+        "native_editor_paths_are_confined_to_the_active_project",
+        "reserved_characters_in_file_paths_survive_url_encoding",
+        "navigation_policy_blocks_offsite_form_targets"
+      ],
+      "thresholds": {
+        "ignored": 0
+      }
+    },
+    "store-write-turn": {
+      "commands": [
+        "cargo test --locked --bin neurostrata-mcp store::ladybug::tests::store_busy -- --test-threads=1"
+      ],
+      "tests": [
+        "store::ladybug::tests::store_busy::a_turn_wait_past_its_budget_returns_typed_store_busy",
+        "store::ladybug::tests::store_busy::store_busy_is_recoverable_in_under_five_seconds",
+        "store::ladybug::tests::store_busy::a_read_behind_a_held_turn_reports_busy_not_empty",
+        "store::ladybug::tests::store_busy::active_generations_behind_a_held_turn_report_busy",
+        "store::ladybug::tests::store_busy::mention_symbol_ids_behind_a_held_turn_report_busy",
+        "store::ladybug::tests::store_busy::shape_warnings_behind_a_held_turn_report_busy",
+        "store::ladybug::tests::store_busy::busy_detection_rejects_an_ordinary_error",
+        "store::ladybug::tests::store_busy::busy_detection_finds_a_wrapped_busy",
+        "store::ladybug::tests::store_busy::mention_symbol_ids_keep_their_cache_when_a_refresh_is_busy",
+        "store::ladybug::tests::store_busy::get_behind_a_held_turn_reports_busy_not_a_missing_row",
+        "store::ladybug::tests::store_busy::write_with_deadline_behind_a_held_turn_reports_busy",
+        "store::ladybug::tests::store_busy::reads_recover_once_the_turn_is_released",
+        "store::ladybug::tests::store_busy::a_dispatched_write_marks_dirty_when_its_caller_is_cancelled",
+        "store::ladybug::tests::store_busy::a_write_error_after_mutation_keeps_the_dirty_flag",
+        "store::ladybug::tests::store_busy::a_write_cancelled_before_dispatch_neither_dispatches_nor_marks_dirty",
+        "store::ladybug::tests::store_busy::a_cancelled_write_leaves_the_turn_free_once_the_statement_ends"
+      ],
+      "thresholds": {
+        "ignored": 0
+      }
+    },
+    "graphql-semantics": {
+      "commands": [
+        "cargo test --locked --bin neurostrata-mcp graphql::tests -- --test-threads=1"
+      ],
+      "tests": [
+        "graphql::tests::multi_field_query_returns_every_root_field",
+        "graphql::tests::aliased_root_fields_use_alias_as_response_key",
+        "graphql::tests::t3_o2_unreferenced_variable_first_does_not_paginate",
+        "graphql::tests::t3_o4_definition_default_is_not_honoured",
+        "graphql::tests::t3_o5_string_first_variable_yields_default",
+        "graphql::tests::t3_o7_int_variable_id_returns_row_42",
+        "graphql::tests::t4_o6_cursor_provenance_edge_resumes_root_restarts",
+        "graphql::tests::f2_domain_registry_row_absent_from_memories_search_and_memory_by_id",
+        "graphql::tests::f2_domain_registry_row_consumes_no_page_slot_and_no_null_edge"
+      ],
+      "thresholds": {
+        "ignored": 0
+      }
+    },
+    "model-bundle-honesty": {
+      "commands": [
+        "cargo test --locked --bin neurostrata-mcp learning::model_bundle::tests -- --test-threads=1",
+        "cargo test --locked --bin neurostrata-mcp learning::trainer::tests::default_evaluation_report_names_its_placeholder -- --test-threads=1"
+      ],
+      "tests": [
+        "learning::model_bundle::tests::bundle_load_fails_without_a_manifest",
+        "learning::model_bundle::tests::bundle_load_fails_when_manifest_declares_no_version",
+        "learning::model_bundle::tests::bundle_load_rejects_empty_or_whitespace_version",
+        "learning::model_bundle::tests::bundle_version_falls_back_to_model_version",
+        "learning::model_bundle::tests::bundle_version_is_not_fabricated",
+        "learning::trainer::tests::default_evaluation_report_names_its_placeholder"
+      ],
+      "thresholds": {
+        "ignored": 0
+      }
+    },
+    "tracked-upgrades": {
+      "commands": [
+        "cargo test --locked --test dependency_tracked_upgrades -- --test-threads=1"
+      ],
+      "tests": [
+        "tracked_upgrades_decision_record_names_all_four",
+        "oxiri_pin_matches_the_spareval_dependency_edge",
+        "dockerfile_base_stays_on_ubuntu_24_04_lts",
+        "dockerfile_base_has_no_ci_consumer",
+        "typescript_pins_are_6_0_3_across_plugins_and_web_ui",
+        "artifact_actions_are_upload_v7_download_v8_and_checkout_sha_pinned"
       ],
       "thresholds": {
         "ignored": 0

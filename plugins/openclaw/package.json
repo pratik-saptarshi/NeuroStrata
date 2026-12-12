@@ -5,7 +5,7 @@
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
   "scripts": {
-    "build": "tsc",
+    "build": "tsc --project ../core/tsconfig.json && tsc --project tsconfig.json --outDir dist/.compiled && node ../core/bundle-adapter.mjs --compiled-adapter",
     "typecheck": "tsc --noEmit",
     "test": "node --test test.mjs"
   },
@@ -23,7 +23,7 @@
     "typescript": "~6.0.3"
   },
   "engines": {
-    "node": ">=18.0.0"
+    "node": ">=22.13.0"
   },
   "type": "module",
   "exports": {

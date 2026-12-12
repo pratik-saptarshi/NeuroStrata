@@ -11,9 +11,7 @@
 
 use crate::judgment::laya_onnx::LayaOnnxProvider;
 use crate::judgment::{DeduplicationChecker, JudgmentProvider};
-use crate::learning::reflection::{
-    apply_negative_outcome, apply_positive_outcome, ContradictionCheckRequest, NegativeKind,
-};
+use crate::learning::reflection::{apply_negative_outcome, apply_positive_outcome, NegativeKind};
 use crate::learning::trajectory::{
     candidate_to_action_type, candidate_to_memory, is_receipt_reverted, mine_procedures,
     TaskEvidence, TrajectoryStep,
@@ -62,7 +60,6 @@ pub struct ActionApplyHookReport {
 pub struct ActionRevertHookReport {
     pub revert_receipt_id: String,
     pub negative_reflections: usize,
-    pub contradictions_queued: usize,
     pub errors: Vec<String>,
 }
 
@@ -894,22 +891,6 @@ pub async fn on_action_reverted(
     namespace: &str,
     outcome: &ActionRevertOutcome,
 ) -> ActionRevertHookReport {
-    on_action_reverted_with_root(
-        store,
-        namespace,
-        outcome,
-        &crate::daemon::resolve_project_root(),
-    )
-    .await
-}
-
-/// Testable variant with an explicit contradiction-queue root.
-pub async fn on_action_reverted_with_root(
-    store: &LadybugStore,
-    namespace: &str,
-    outcome: &ActionRevertOutcome,
-    project_root: &Path,
-) -> ActionRevertHookReport {
     let mut report = ActionRevertHookReport {
         revert_receipt_id: outcome.revert_receipt_id.clone(),
         ..Default::default()
@@ -934,9 +915,7 @@ pub async fn on_action_reverted_with_root(
         .map(|r| &r.payload)
         .collect();
     let targets = collect_reflection_targets(&rows, None, &reverted_payloads, "", None);
-    let queue = crate::judgment::laya_onnx::ContradictionQueue::new(project_root);
     let now = chrono::Utc::now();
-    let mut reflected = BTreeSet::new();
     for target in &targets {
         match cas_update_memory(store, namespace, target, |payload| {
             apply_negative_outcome(
@@ -951,31 +930,9 @@ pub async fn on_action_reverted_with_root(
         })
         .await
         {
-            Ok(true) => {
-                report.negative_reflections += 1;
-                reflected.insert(target.clone());
-            }
+            Ok(true) => report.negative_reflections += 1,
             Ok(false) => {}
             Err(e) => err(&mut report.errors, "negative reflection", e),
-        }
-    }
-    // Only targets whose negative CAS update actually succeeded get a durable
-    // contradiction request. A no-op/failed CAS must not enqueue one.
-    for target in &reflected {
-        let cc = ContradictionCheckRequest {
-            target_memory_id: target.clone(),
-            action_receipt_id: Some(outcome.revert_receipt_id.clone()),
-            reason: format!("kinetic revert of receipt {}", outcome.reverted_receipt_id),
-        };
-        match queue.enqueue(
-            &cc.target_memory_id,
-            cc.action_receipt_id.as_deref(),
-            &cc.reason,
-            now.timestamp(),
-        ) {
-            Ok(true) => report.contradictions_queued += 1,
-            Ok(false) => {}
-            Err(e) => err(&mut report.errors, "enqueue contradiction", e),
         }
     }
     report
@@ -1360,7 +1317,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn revert_hook_negative_sets_stale_after_and_queues_contradiction() {
+    async fn revert_hook_negative_sets_stale_after() {
         let dir = tmp_dir("revert-hook");
         let store = LadybugStore::for_testing(&dir, 4).expect("store");
         store.init("ns-e").await.unwrap();
@@ -1407,23 +1364,125 @@ mod tests {
             revert_receipt,
             forced: false,
         };
-        let root = tmp_dir("revert-root");
-        let rep = on_action_reverted_with_root(ls, "ns-e", &outcome, &root).await;
+        let rep = on_action_reverted(ls, "ns-e", &outcome).await;
         assert!(
             rep.errors.is_empty(),
             "revert hook errors: {:?}",
             rep.errors
         );
         assert_eq!(rep.negative_reflections, 1);
-        assert_eq!(rep.contradictions_queued, 1);
 
         let (_, gov) = ls.get("ns-e", "rule-gov").await.unwrap().unwrap();
         assert_eq!(gov.metadata["outcome_stats"]["reverts"], 1);
         assert!(gov.metadata.get("stale_after").is_some());
         // Idempotent under duplicate delivery of the same revert commit.
-        let rep2 = on_action_reverted_with_root(ls, "ns-e", &outcome, &root).await;
+        let rep2 = on_action_reverted(ls, "ns-e", &outcome).await;
         assert_eq!(rep2.negative_reflections, 0);
-        assert_eq!(rep2.contradictions_queued, 0);
+    }
+
+    /// The revert hook writes no contradiction queue: nothing in production
+    /// consumes it, so a request there would be an orphaned write. Both the
+    /// project root and the learning dir are watched to prove neither grows
+    /// one.
+    #[test]
+    fn revert_hook_writes_no_contradiction_queue() {
+        /// Restores both variables on drop, so a panic inside the hook run
+        /// cannot leave them pointing at temp dirs for later tests.
+        struct RootEnvGuard {
+            _lock: std::sync::MutexGuard<'static, ()>,
+            previous: [(&'static str, Option<std::ffi::OsString>); 2],
+        }
+        impl Drop for RootEnvGuard {
+            fn drop(&mut self) {
+                for (name, value) in &self.previous {
+                    match value {
+                        Some(v) => std::env::set_var(name, v),
+                        None => std::env::remove_var(name),
+                    }
+                }
+            }
+        }
+
+        let project_root = tmp_dir("revert-project-root");
+        let learning_dir = tmp_dir("revert-learning-dir");
+        std::fs::create_dir_all(&project_root).unwrap();
+        let _env = RootEnvGuard {
+            _lock: crate::daemon::project_root_env_test_lock(),
+            previous: [
+                (
+                    "NEUROSTRATA_PROJECT_ROOT",
+                    std::env::var_os("NEUROSTRATA_PROJECT_ROOT"),
+                ),
+                (
+                    "NEUROSTRATA_LEARNING_DIR",
+                    std::env::var_os("NEUROSTRATA_LEARNING_DIR"),
+                ),
+            ],
+        };
+        std::env::set_var("NEUROSTRATA_PROJECT_ROOT", &project_root);
+        std::env::set_var("NEUROSTRATA_LEARNING_DIR", &learning_dir);
+
+        let rep = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let dir = tmp_dir("revert-hook-prod");
+                let store = LadybugStore::for_testing(&dir, 4).expect("store");
+                store.init("ns-e").await.unwrap();
+                let mut reverted = receipt_row("apply-1", "t1", "do-thing", true);
+                if let Some(ar) = reverted.payload.metadata.get_mut("action_receipt") {
+                    ar["governs"] = j!(["rule-gov"]);
+                }
+                seed(
+                    &store,
+                    "ns-e",
+                    vec![reverted, memory("rule-gov", "rule", j!({}))],
+                )
+                .await;
+                let outcome = ActionRevertOutcome {
+                    reverted_receipt_id: "apply-1".to_string(),
+                    active_receipt_version_id: "apply-1-v2".to_string(),
+                    revert_receipt_id: "revert-1".to_string(),
+                    revert_receipt: ActionReceiptPayload {
+                        receipt_id: "revert-1".to_string(),
+                        action_slug: "revert-do-thing".to_string(),
+                        principal: "agent".to_string(),
+                        executed_at: 1_700_000_010,
+                        params: Default::default(),
+                        target_pointer_id: None,
+                        target_pool_id: None,
+                        superseded_pairs: vec![],
+                        created_ids: vec![],
+                        twin_deltas: vec![],
+                        edge_deltas: vec![],
+                        row_deltas: vec![],
+                        task_deltas: vec![],
+                        reverted_at: None,
+                        reverted_by_receipt_id: None,
+                        reverts_receipt_id: Some("apply-1".to_string()),
+                        forced_by: None,
+                        forced_at: None,
+                    },
+                    forced: false,
+                };
+                on_action_reverted(&store, "ns-e", &outcome).await
+            });
+
+        assert!(
+            rep.errors.is_empty(),
+            "revert hook errors: {:?}",
+            rep.errors
+        );
+        assert_eq!(rep.negative_reflections, 1);
+        for root in [&project_root, &learning_dir] {
+            assert!(
+                !root.join("contradiction_queue.jsonl").exists()
+                    && !root.join("contradiction_queue.lock").exists(),
+                "the revert hook must write no contradiction queue under {}",
+                root.display()
+            );
+        }
     }
 
     // ── Review-fix regressions (F1–F6) ──────────────────────────────────────
@@ -1705,9 +1764,9 @@ mod tests {
         );
     }
 
-    // F5 — a no-op / failed CAS must not enqueue a contradiction request.
+    // F5 — a no-op / failed CAS must not count a negative reflection.
     #[tokio::test]
-    async fn revert_queues_only_targets_with_successful_negative_cas() {
+    async fn revert_reflects_only_targets_with_successful_negative_cas() {
         let dir = tmp_dir("f5-cas-gated-queue");
         let store = LadybugStore::for_testing(&dir, 4).expect("store");
         store.init("ns-e").await.unwrap();
@@ -1759,21 +1818,11 @@ mod tests {
             },
             forced: false,
         };
-        let root = tmp_dir("f5-root");
-        let rep = on_action_reverted_with_root(&store, "ns-e", &outcome, &root).await;
+        let rep = on_action_reverted(&store, "ns-e", &outcome).await;
         assert!(rep.errors.is_empty(), "hook errors: {:?}", rep.errors);
         assert_eq!(
             rep.negative_reflections, 0,
             "receipt already processed => CAS no-op"
-        );
-        assert_eq!(
-            rep.contradictions_queued, 0,
-            "no successful CAS => no queue entry"
-        );
-        let queue = crate::judgment::laya_onnx::ContradictionQueue::new(&root);
-        assert!(
-            queue.pending().unwrap().is_empty(),
-            "no request may be appended"
         );
     }
 

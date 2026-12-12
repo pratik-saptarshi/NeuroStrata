@@ -1,13 +1,30 @@
 //! AC4 task_complete pre-check — dirty-target normalization (Task 4).
 //! Before gating task to Done (Lock 2), verify 0 resolvable targets remain.
 
+/// What the whole-namespace AC4 precheck found, returned to the caller as
+/// the consumer-readable surface for declared targets (J-10). Raw spellings
+/// stay in this return value for internal diagnostics; logs carry counts
+/// only, never the target strings themselves.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PrecheckSummary {
+    pub declared_targets: Vec<String>,
+    pub raw_declared_targets: Vec<String>,
+}
+
 /// Full AC4 pass over one namespace before completion: normalize declared
 /// targets in place, then re-classify and enforce the gate (orphaned targets
 /// warn and pass; resolvable declared targets block).
+///
+/// Scope note (P3-5): this pass is namespace-wide and runs before the
+/// completion batch exists. The commit-time recheck in
+/// `task_complete` (`src/task/mod.rs`) is deliberately narrower - only the
+/// batch's own targets - and additionally retirement/existence-checks them
+/// under CAS guards in the committing batch. The two passes are
+/// complementary legs of one gate, not two definitions of it.
 pub async fn normalize_and_precheck_namespace(
     store: &dyn crate::traits::VectorStore,
     namespace: &str,
-) -> Result<(), String> {
+) -> Result<PrecheckSummary, String> {
     crate::events::subscribers::post_ingest_normalize::normalize_namespace_targets(
         store, namespace,
     )
@@ -15,11 +32,47 @@ pub async fn normalize_and_precheck_namespace(
     .inspect_err(|e| {
         tracing::warn!("precheck normalize_namespace_targets failed for '{namespace}': {e}");
     })?;
-    let memories = store
-        .list(namespace, None, None)
-        .await
-        .map_err(|e| e.to_string())?;
-    let summary = crate::diagnostic::classify::classify_namespace_targets(&memories);
+    // The AC4 gate must not guess: classifying without the live generation set
+    // would let a superseded declaration rebind onto another source's row, so a
+    // failed read blocks instead of falling back (#632). Read active_generations
+    // before and after list() and retry if a concurrent ingest publication
+    // flipped a pointer between the two reads.
+    const MAX_GENERATION_BRACKET_ATTEMPTS: usize = 8;
+    let mut memories = None;
+    let mut active_generations = None;
+    for _ in 0..MAX_GENERATION_BRACKET_ATTEMPTS {
+        let gen_before = store
+            .active_generations(namespace)
+            .await
+            .map_err(|e| e.to_string())?;
+        let rows = store
+            .list(namespace, None, None)
+            .await
+            .map_err(|e| e.to_string())?;
+        let gen_after = store
+            .active_generations(namespace)
+            .await
+            .map_err(|e| e.to_string())?;
+        if gen_before == gen_after {
+            memories = Some(rows);
+            active_generations = Some(gen_after);
+            break;
+        }
+    }
+    let (memories, active_generations) = match (memories, active_generations) {
+        (Some(rows), Some(gens)) => (rows, gens),
+        _ => {
+            return Err(format!(
+                "generation set unstable for namespace '{namespace}': \
+                 active_generations changed across list() after {MAX_GENERATION_BRACKET_ATTEMPTS} attempts"
+            ));
+        }
+    };
+    let summary = crate::diagnostic::classify::classify_namespace_targets(
+        namespace,
+        &memories,
+        &active_generations,
+    );
     match crate::diagnostic::classify::classify_unmatched(
         summary.materialized,
         summary.declared,
@@ -29,7 +82,20 @@ pub async fn normalize_and_precheck_namespace(
         Ok(None) => {}
         Err(e) => tracing::warn!("task_complete_precheck classify_unmatched blocked: {e}"),
     }
-    task_complete_precheck(&summary.declared_targets)
+    // J-10: surface raw declared targets to the caller via the returned
+    // summary (what was stored, not only resolved ids). Logs carry the
+    // count only - raw target strings stay out of log output.
+    if !summary.raw_declared_targets.is_empty() {
+        tracing::debug!(
+            "ac4 precheck raw declared targets: {} unique",
+            summary.raw_declared_targets.len()
+        );
+    }
+    task_complete_precheck(&summary.declared_targets)?;
+    Ok(PrecheckSummary {
+        declared_targets: summary.declared_targets,
+        raw_declared_targets: summary.raw_declared_targets,
+    })
 }
 
 pub fn task_complete_precheck(dirty_target_ids: &[String]) -> Result<(), String> {
@@ -49,5 +115,125 @@ mod tests {
     #[test]
     fn precheck_empty_ok() {
         assert!(task_complete_precheck(&[]).is_ok());
+    }
+
+    #[tokio::test]
+    async fn precheck_passes_a_rule_with_a_plain_own_namespace_target() {
+        let mock = crate::guard::testkit::MockStore::new();
+        let store: &dyn crate::traits::VectorStore = &mock;
+        let payload = |user_id: &str, metadata: serde_json::Value| crate::traits::MemoryPayload {
+            content: "test row".into(),
+            user_id: user_id.into(),
+            memory_type: "rule".into(),
+            agent_name: None,
+            location: String::new(),
+            location_lines: String::new(),
+            metadata,
+        };
+        store
+            .upsert(
+                "ns",
+                "ns::3::src/hello.rs",
+                vec![0.0; 4],
+                payload("auto-ingestor", serde_json::json!({})),
+            )
+            .await
+            .unwrap();
+        // Post-ingest normalize stores this plain form on purpose.
+        store
+            .upsert(
+                "ns",
+                "rule-1",
+                vec![0.0; 4],
+                payload(
+                    "agent",
+                    serde_json::json!({ "governs": ["ns::src/hello.rs"] }),
+                ),
+            )
+            .await
+            .unwrap();
+        assert!(normalize_and_precheck_namespace(store, "ns").await.is_ok());
+    }
+
+    /// A rule naming a moved or deleted file keeps its target: normalization
+    /// must not relink it to another file whose path ends the same way.
+    #[tokio::test]
+    async fn precheck_keeps_a_plain_target_whose_file_is_gone() {
+        let mock = crate::guard::testkit::MockStore::new();
+        let store: &dyn crate::traits::VectorStore = &mock;
+        let payload = |user_id: &str, metadata: serde_json::Value| crate::traits::MemoryPayload {
+            content: "test row".into(),
+            user_id: user_id.into(),
+            memory_type: "rule".into(),
+            agent_name: None,
+            location: String::new(),
+            location_lines: String::new(),
+            metadata,
+        };
+        store
+            .upsert(
+                "ns",
+                "ns::3::src/x.rs",
+                vec![0.0; 4],
+                payload("auto-ingestor", serde_json::json!({})),
+            )
+            .await
+            .unwrap();
+        store
+            .upsert(
+                "ns",
+                "rule-1",
+                vec![0.0; 4],
+                payload(
+                    "agent",
+                    serde_json::json!({ "governs": ["ns::missing/src/x.rs"] }),
+                ),
+            )
+            .await
+            .unwrap();
+        // An orphaned target warns and passes.
+        assert!(normalize_and_precheck_namespace(store, "ns").await.is_ok());
+        let (_, rule) = store.get("ns", "rule-1").await.unwrap().unwrap();
+        assert_eq!(
+            rule.metadata["governs"],
+            serde_json::json!(["ns::missing/src/x.rs"])
+        );
+    }
+
+    /// #700: a generation-pointer flip between the before/after reads retries;
+    /// when the set stabilizes, precheck succeeds with the stable set.
+    #[tokio::test]
+    async fn precheck_retries_when_generation_set_flips_then_stabilizes() {
+        let mock = crate::guard::testkit::MockStore::new();
+        mock.set_active_generations_seq(vec![
+            std::collections::HashSet::from([1_u64]),
+            std::collections::HashSet::from([2_u64]), // flip
+            std::collections::HashSet::from([2_u64]),
+            std::collections::HashSet::from([2_u64]), // stable
+        ]);
+        let store: &dyn crate::traits::VectorStore = &mock;
+        assert!(normalize_and_precheck_namespace(store, "ns").await.is_ok());
+    }
+
+    /// #700: a never-stable generation set must fail closed with a bounded,
+    /// distinct error (no infinite retry).
+    #[tokio::test]
+    async fn precheck_generation_set_unstable_returns_bounded_error() {
+        let mock = crate::guard::testkit::MockStore::new();
+        // Alternating sets: every before/after pair differs, forever.
+        let mut seq = Vec::new();
+        for _ in 0..20 {
+            seq.push(std::collections::HashSet::from([1_u64]));
+            seq.push(std::collections::HashSet::from([2_u64]));
+        }
+        mock.set_active_generations_seq(seq);
+        let store: &dyn crate::traits::VectorStore = &mock;
+        let err = normalize_and_precheck_namespace(store, "ns")
+            .await
+            .expect_err("unstable generation set must fail closed");
+        assert!(
+            err.contains("generation set unstable"),
+            "expected distinct unstable-generation error, got: {err}"
+        );
     }
 }

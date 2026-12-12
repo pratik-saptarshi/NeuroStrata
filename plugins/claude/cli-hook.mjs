@@ -1,54 +1,390 @@
 #!/usr/bin/env node
-import { readFileSync } from "node:fs";
-import plugin, { initialize, onTurnEnd } from "./dist/index.js";
+import { createHash } from 'node:crypto'
+import { readFileSync, realpathSync } from 'node:fs'
+import { dirname } from 'node:path'
+import { fileURLToPath } from 'node:url'
+import plugin, {
+  initialize,
+  readHarnessConfig,
+  resolveHookProjectDir,
+  usableNamespace
+} from './dist/index.js'
+
+const HARNESS = 'claude'
+const RUNNER_DIR = dirname(fileURLToPath(import.meta.url))
+// The bundle's optional handlers, checked before an event goes to the plugin.
+import * as mod from './dist/index.js'
+
+// Events whose reply carries no permission decision (the session events and
+// PostToolUse), by the lowercase name every harness spelling folds to.
+const NO_DECISION_EVENTS = {
+  sessionstart: 'SessionStart',
+  sessionend: 'SessionEnd',
+  precompact: 'PreCompact',
+  posttooluse: 'PostToolUse'
+}
+// The working-set bundle marks itself with this constant; a stand-in bundle
+// without it still gets the #425 route through the plugin's own handlers.
+const hasWorkingSet = typeof mod.WORKING_SET_FRAME_OPEN === 'string'
+// The event name for a failure reply, in the harness's own spelling.
+let failedEventName
+// The event being handled, so the catch can reply in the right hook shape.
+let currentEvent = null
+
+const writeStdout = (text) =>
+  new Promise((resolve) => {
+    process.stdout.write(text, () => resolve())
+  })
+
+function asString(value) {
+  return typeof value === 'string' && value.length > 0 ? value : undefined
+}
+
+// Subagent hooks share the parent's session id; core keeps them from taking
+// the only copy of a changed Golden Rule.
+function isSubagent(event) {
+  return !!(asString(event?.agent_id) ?? asString(event?.agentId))
+}
+
+function eventName(event) {
+  return (
+    asString(event?.hook_event_name) ??
+    asString(event?.eventName) ??
+    'PreToolUse'
+  )
+}
+
+function workingSetScope(projectDir, event) {
+  const sessionId = asString(event?.session_id ?? event?.sessionId)
+  if (!sessionId) return null
+  try {
+    const real = realpathSync.native(projectDir).replace(/\\/g, '/')
+    const projectRoot = real.length > 1 ? real.replace(/\/+$/u, '') : real
+    return {
+      projectRoot,
+      projectId: createHash('sha256').update(projectRoot, 'utf8').digest('hex'),
+      namespace: mod.adapterStatus().namespace,
+      sessionId,
+      epoch: mod.currentSessionEpoch(sessionId)
+    }
+  } catch {
+    return null
+  }
+}
+
+function canonicalEventId(name, nativeId) {
+  const id = asString(nativeId)
+  return id ? `claude:${name}:${id}` : undefined
+}
+
+function resultEventId(event) {
+  return canonicalEventId(
+    'PostToolUse',
+    event?.tool_use_id ??
+      event?.toolUseId ??
+      event?.tool_call_id ??
+      event?.toolCallId ??
+      event?.event_id ??
+      event?.eventId ??
+      event?.id
+  )
+}
+
+function stopEventId(event) {
+  return canonicalEventId(
+    'Stop',
+    event?.turn_id ??
+      event?.turnId ??
+      event?.event_id ??
+      event?.eventId ??
+      event?.id
+  )
+}
+
+function textResult(value) {
+  if (typeof value === 'string') {
+    return { rawText: value, outputIsText: true }
+  }
+  if (
+    value &&
+    typeof value === 'object' &&
+    Array.isArray(value.content) &&
+    value.content.every(
+      (part) => part && part.type === 'text' && typeof part.text === 'string'
+    )
+  ) {
+    return {
+      rawText: value.content.map((part) => part.text).join('\n'),
+      outputIsText: true
+    }
+  }
+  return { rawText: null, outputIsText: false }
+}
+
+// Claude Code accepts hookSpecificOutput only on some events and rejects the
+// reply on others (SessionEnd, PreCompact); an empty one carries nothing.
+function noOpReply(name) {
+  if (name === 'Stop' || name === 'SubagentStop') return { continue: true }
+  return {}
+}
+
+// Claude Code turns a Stop reply's context into a new model turn, so a Stop
+// reply must never carry a wake-up field. The shape is enforced here, not by
+// each handler: only the user-facing systemMessage and the documented block
+// decision (decision: 'block' with its reason) survive a handler reply.
+// Everything else, top-level or nested (hookSpecificOutput, stopReason,
+// suppressOutput), is dropped, in both the working-set and stand-in paths.
+const STOP_REPLY_KEPT_FIELDS = ['systemMessage']
+function stopReply(reply) {
+  const out = { continue: true }
+  if (reply && typeof reply === 'object') {
+    for (const field of STOP_REPLY_KEPT_FIELDS) {
+      if (reply[field] !== undefined) out[field] = reply[field]
+    }
+    // A block keeps Claude working: it is Stop decision control, not context
+    // that wakes the model with no user message.
+    if (reply.decision === 'block') {
+      out.decision = 'block'
+      if (reply.reason !== undefined) out.reason = reply.reason
+    }
+  }
+  return out
+}
+
+async function contextReply(scope, name, nativeId) {
+  const output = { hookSpecificOutput: { hookEventName: name } }
+  if (!scope) return output
+  const cycle = await mod.runWorkingSetContextCycle(
+    scope,
+    canonicalEventId(name, nativeId)
+  )
+  const text = await mod.workingSetInjection(scope, cycle, {
+    sessionStart: name === 'SessionStart',
+    subagent: isSubagent(currentEvent)
+  })
+  if (text) {
+    output.hookSpecificOutput.additionalContext = text
+  }
+  return output
+}
+
+async function postToolUseReply(projectDir, event) {
+  const name = 'PostToolUse'
+  const output = { hookSpecificOutput: { hookEventName: name } }
+  const scope = workingSetScope(projectDir, event)
+  if (!scope) return output
+  const before = await mod.loadWorkingSet(scope)
+  const result = textResult(event.tool_response)
+  const cycle = await mod.runWorkingSetToolCycle({
+    scope,
+    turnId: asString(event.turn_id ?? event.turnId),
+    eventId: resultEventId(event),
+    toolName: asString(event.tool_name ?? event.toolName) ?? '',
+    toolInput: event.tool_input ?? event.toolInput ?? {},
+    rawText: result.rawText,
+    outputIsText: result.outputIsText,
+    isError:
+      event.is_error === true ||
+      event.isError === true ||
+      event.tool_response?.is_error === true ||
+      event.tool_response?.isError === true,
+    advanceTurn: false
+  })
+  if (cycle.replacementText !== null) {
+    output.hookSpecificOutput.updatedToolOutput = cycle.replacementText
+  }
+  const text = await mod.workingSetInjection(scope, cycle, {
+    subagent: isSubagent(event)
+  })
+  if (text) {
+    output.hookSpecificOutput.additionalContext = text
+  }
+  return output
+}
 
 async function main() {
   // Redirect all diagnostic logging to stderr so stdout carries only the
   // JSON hook response (critical when this runner is invoked by a CLI hook
   // whose stdout is parsed as structured output).
-  console.log = console.error;
-  console.info = console.error;
-  console.warn = console.error;
+  console.log = console.error
+  console.info = console.error
+  console.warn = console.error
 
-  // Await the write callback so a large hook response (e.g. a big
-  // `updatedInput`) is fully flushed before the runner ends. The runner then
-  // returns instead of calling process.exit: on Windows, process.exit while a
-  // daemon HTTP socket is still open crashes node, and the host reports the
-  // hook as failed (Codex then runs the tool anyway).
-  const writeStdout = (text) =>
-    new Promise((resolve) => {
-      process.stdout.write(text, () => resolve());
-    });
+  // Await the write callback so a large hook response is fully flushed before
+  // the runner ends. Returning avoids process.exit with an open daemon socket.
+  let raw = ''
+  try {
+    raw = readFileSync(0, 'utf8')
+  } catch {
+    return
+  }
+  if (!raw.trim()) return
+  let event
+  try {
+    event = JSON.parse(raw)
+  } catch {
+    return
+  }
 
-  let raw = "";
-  try {
-    raw = readFileSync(0, "utf8");
-  } catch {
-    return;
+  failedEventName = [
+    event.hook_event_name,
+    event.hookEventName,
+    event.eventName,
+    process.env.NEUROSTRATA_HOOK_EVENT
+  ].find((name) => typeof name === 'string' && name)
+  const noDecisionEvent = failedEventName
+    ? NO_DECISION_EVENTS[failedEventName.toLowerCase()]
+    : undefined
+  const handled = {
+    SessionStart:
+      HARNESS === 'claude' ||
+      typeof mod.handleSessionStartEvent === 'function' ||
+      hasWorkingSet,
+    SessionEnd: typeof mod.writeSessionHandoff === 'function' || hasWorkingSet,
+    PreCompact: typeof mod.writeSessionHandoff === 'function' || hasWorkingSet,
+    PostToolUse:
+      typeof mod.handlePostToolUseEvent === 'function' || hasWorkingSet
+  }[noDecisionEvent]
+  if (noDecisionEvent && !handled) {
+    await writeStdout('{}')
+    return
   }
-  if (!raw.trim()) return;
-  let event;
-  try {
-    event = JSON.parse(raw);
-  } catch {
-    return;
-  }
+  currentEvent = event
+  // The namespace comes from the harness config the installer wrote; the
+  // plugin reads NEUROSTRATA_NAMESPACE itself, after the project marker and
+  // this config (the order of `neurostrata-mcp namespace resolve`).
+  const projectDir = resolveHookProjectDir(HARNESS, event)
   // Pass the namespace only when it is set: an explicit undefined would
   // override the one in .NeuroStrata/neurostrata-plugin.json.
-  const namespace = process.env.NEUROSTRATA_NAMESPACE;
-  await initialize({ config: namespace ? { namespace } : {} });
-  const handler = plugin.handleHookEvent ?? plugin.handleClaudeHookEvent ?? plugin;
-  if (typeof handler === "function") {
-    const out = await handler(event);
-    await writeStdout(JSON.stringify(out));
-    return;
+  const namespace = usableNamespace(process.env.NEUROSTRATA_NAMESPACE)
+  const envConfig = namespace ? { namespace } : {}
+  await initialize({
+    config: {
+      ...envConfig,
+      ...readHarnessConfig(HARNESS, projectDir, RUNNER_DIR)
+    },
+    projectDir
+  })
+  const handler =
+    plugin.handleHookEvent ?? plugin.handleClaudeHookEvent ?? plugin
+  const name = eventName(event)
+  // A bundle without working-set helpers keeps the plugin's own handling of
+  // the session events and PostToolUse, but Stop's reply shape is the runner's
+  // contract, not the bundle's.
+  if (!hasWorkingSet && typeof handler === 'function') {
+    const reply = await handler(event)
+    await writeStdout(
+      JSON.stringify(name === 'Stop' ? stopReply(reply) : reply)
+    )
+    return
   }
-  if (event.hook_event_name === "Stop" && typeof event.transcript === "string") {
-    await onTurnEnd({ role: "assistant", content: event.transcript });
+  let out
+  const lifecycleText =
+    typeof mod.lifecycleHookStep === 'function'
+      ? await mod.lifecycleHookStep(name, event, process.env).catch(() => '')
+      : ''
+  if (name === 'PreToolUse') {
+    out = await handler(event)
+  } else if (name === 'SessionStart') {
+    out = await contextReply(
+      workingSetScope(projectDir, event),
+      name,
+      event.event_id ?? event.eventId ?? event.id
+    )
+  } else if (name === 'UserPromptSubmit') {
+    const scope = workingSetScope(projectDir, event)
+    const output = { hookSpecificOutput: { hookEventName: name } }
+    if (scope) {
+      const prompt = asString(event.prompt) ?? ''
+      const cycle = await mod.runWorkingSetPromptCycle({
+        scope,
+        promptText: prompt,
+        turnId: asString(event.turn_id ?? event.turnId),
+        eventId: canonicalEventId(
+          name,
+          event.event_id ?? event.eventId ?? event.id
+        )
+      })
+      const text = await mod.workingSetInjection(scope, cycle, {
+        subagent: isSubagent(event)
+      })
+      if (text) {
+        output.hookSpecificOutput.additionalContext = text
+      }
+    }
+    out = output
+  } else if (name === 'PostToolUse') {
+    out = await postToolUseReply(projectDir, event)
+  } else if (name === 'Stop') {
+    const reply = await handler(event)
+    const scope = workingSetScope(projectDir, event)
+    if (scope) {
+      await mod.runWorkingSetTurnBoundary(
+        scope,
+        stopEventId(event),
+        asString(event.turn_id ?? event.turnId),
+        true
+      )
+    }
+    // The frame is not marked as sent, so the next tool call's reply carries
+    // it; stopReply keeps this reply from waking the agent meanwhile.
+    out = stopReply(reply)
+  } else if (name === 'SubagentStop') {
+    out = await handler(event)
+  } else {
+    out = noOpReply(name)
   }
-  await writeStdout(JSON.stringify({ continue: true }));
+  if (lifecycleText && name.toLowerCase() === 'sessionstart') {
+    const target = out.hookSpecificOutput ?? out
+    target.additionalContext = target.additionalContext
+      ? `${target.additionalContext}
+${lifecycleText}`
+      : lifecycleText
+  }
+  await writeStdout(JSON.stringify(out))
 }
-main().catch((err) => {
-  process.stderr.write(String(err) + "\n");
-  process.exit(2);
-});
+main().catch(async (err) => {
+  const reason = String(err)
+  process.stderr.write(reason + '\n')
+  // Reply in the shape of the event that failed; an event without a name is
+  // a PreToolUse, as for the plugin. A PreToolUse-only deny is meaningless at
+  // Stop: the host cannot apply it, so the turn could end without retry. At
+  // Stop, Claude Code treats exit code 2 as a block; stdout still has to be
+  // valid JSON. PowerShell can collapse nonzero exits, so the reason remains
+  // on stderr as well.
+  const failed = (failedEventName ?? 'PreToolUse').toLowerCase()
+  if (failed === 'stop') {
+    await writeStdout('{}')
+    process.exitCode = 2
+    return
+  }
+  // Only PreToolUse takes a permission decision. Every other event (the
+  // session events, PostToolUse, each Copilot event but preToolUse) answers
+  // `{}`, so the session and the tool result go on.
+  if (failed !== 'pretooluse') {
+    await writeStdout('{}')
+    return
+  }
+  // Copilot CLI (its hooks file sets NEUROSTRATA_HOOK_EVENT) reads a
+  // top-level decision on preToolUse and ignores hookSpecificOutput.
+  if (process.env.NEUROSTRATA_HOOK_EVENT) {
+    await writeStdout(
+      JSON.stringify({
+        permissionDecision: 'deny',
+        permissionDecisionReason: `NeuroStrata hook runner failed: ${reason}`
+      })
+    )
+    return
+  }
+  // PreToolUse: an explicit deny fails closed on every shell; no `continue`
+  // — Codex rejects it on PreToolUse.
+  await writeStdout(
+    JSON.stringify({
+      hookSpecificOutput: {
+        hookEventName: 'PreToolUse',
+        permissionDecision: 'deny',
+        permissionDecisionReason: `NeuroStrata hook runner failed: ${reason}`
+      }
+    })
+  )
+})

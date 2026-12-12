@@ -279,6 +279,13 @@ fn materialize(
     let certified = adapter
         .materialize_owl2_rl_with_proofs(base, CERT_NAMESPACE, limits.max_inferred_triples, profile)
         .map_err(|e| anyhow::anyhow!("certified materialization failed: {e}"))?;
+    if certified.truncated {
+        bail!(
+            "certified materialization incomplete: post-pass budget exhausted (inferred {} triples, profile {})",
+            certified.inferred_triples.len(),
+            profile.as_str()
+        );
+    }
     if certified.inferred_triples.len() > limits.max_dataset_quads {
         bail!(
             "materialized dataset exceeded max_dataset_quads budget ({})",
@@ -314,7 +321,11 @@ fn materialize(
         base_triple_count: certified.certificate.base_triple_count,
         inferred_triple_count: certified.certificate.inferred_triple_count,
         certificate_sha256: certified.certificate.certificate_sha256,
-        rule_selection: "full_owl2_rl".to_string(),
+        rule_selection: if profile == ReasoningProfile::Rdfs {
+            "rdfs_restricted".to_string()
+        } else {
+            "full_owl2_rl".to_string()
+        },
         inference_graph: certified.inference_graph,
         rdf_star_annotations: certified.rdf_star_annotations,
     })
@@ -1031,10 +1042,10 @@ mod tests {
         )])).await;
         let m = r
             .materialization
-            .expect("rdfs still materializes via full closure");
+            .expect("rdfs still materializes via the restricted closure");
         assert_eq!(m.requested_profile, "rdfs");
         assert_eq!(m.applied_profile, "rdfs");
-        assert_eq!(m.rule_selection, "full_owl2_rl");
+        assert_eq!(m.rule_selection, "rdfs_restricted");
         assert!(m.inferred_triple_count > 0);
     }
 

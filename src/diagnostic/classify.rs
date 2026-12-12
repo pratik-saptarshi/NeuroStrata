@@ -4,8 +4,14 @@
 //!   maps it to one (legacy suffix / qualified-id normalization). A resolvable
 //!   declared target is *fixable* and therefore blocking for AC4.
 //! - Orphaned: resolvable by nothing — warning only, non-blocking.
+//!
+//! Exact-row semantics are derived from verified vault/system provenance on the
+//! source row (`vault_source == true` via `has_exact_edge_targets`), never from a
+//! caller-supplied bool/flag. An exact (vault) row binds only the literal id or
+//! its own-namespace-stripped alias; it never suffix/legacy-resolves.
 
-use crate::store::ladybug::{edge_specs, KnownIds};
+use crate::store::ladybug::{edge_specs, has_exact_edge_targets, KnownIds};
+use crate::traits::{SearchResult, VectorStore};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TargetClass {
@@ -14,13 +20,50 @@ pub enum TargetClass {
     Orphaned,
 }
 
-pub fn classify_target(known: &KnownIds<'_>, target: &str) -> TargetClass {
+/// Classify one declared target against the known id set, deriving exact-row
+/// semantics from the source row's verified vault/system provenance metadata
+/// (never from a caller-supplied flag).
+pub fn classify_target(
+    known: &KnownIds<'_>,
+    namespace: &str,
+    row_metadata: &serde_json::Value,
+    target: &str,
+) -> TargetClass {
+    let exact_row = has_exact_edge_targets(row_metadata);
+    if exact_row {
+        // Exact (vault-provenance) row: bind only the literal id or its
+        // own-namespace-stripped alias (`exact_target_match`), never a
+        // generation node or suffix match. Anything else is orphaned (deferred
+        // until its exact peer is imported), not a fixable declared target.
+        return if crate::parser::ingest::exact_target_match(namespace, target, |candidate| {
+            known.contains(candidate)
+        })
+        .is_some()
+        {
+            TargetClass::Materialized
+        } else {
+            TargetClass::Orphaned
+        };
+    }
+
     if known.contains(target) {
-        TargetClass::Materialized
-    } else if let Some(resolved) = known.resolve(target) {
-        TargetClass::Declared(resolved)
-    } else {
-        TargetClass::Orphaned
+        return TargetClass::Materialized;
+    }
+
+    match known.resolve(target) {
+        // Post-ingest normalization stores own-namespace targets as plain
+        // `ns::path`. Such a target counts as stored only when it resolves to a
+        // node of that same path (generation aside) and the row is not
+        // exact-target; one reached through a different path still needs fixing.
+        Some(resolved)
+            if crate::parser::ingest::is_stored_plain_target(
+                namespace, exact_row, target, &resolved,
+            ) =>
+        {
+            TargetClass::Materialized
+        }
+        Some(resolved) => TargetClass::Declared(resolved),
+        None => TargetClass::Orphaned,
     }
 }
 
@@ -29,19 +72,33 @@ pub struct TargetClassificationSummary {
     pub materialized: usize,
     pub declared: usize,
     pub orphaned: usize,
+    /// Canonical resolved ids a normalization pass would write.
     pub declared_targets: Vec<String>,
+    /// Raw declared target ids as stored on the edge (for CLI display).
+    pub raw_declared_targets: Vec<String>,
     pub orphaned_targets: Vec<String>,
 }
 
 pub fn classify_namespace_targets(
+    namespace: &str,
     memories: &[crate::traits::SearchResult],
+    active_generations: &std::collections::HashSet<u64>,
 ) -> TargetClassificationSummary {
-    let known = KnownIds::new(memories.iter().map(|m| m.id.as_str()));
+    // Pinned to the namespace's live generations: a superseded generation's
+    // rows are history and must not count as targets, and a declaration whose
+    // generation is still active must not be rebound onto another source's
+    // newer row (#632).
+    let known = KnownIds::pinned(memories.iter().map(|m| m.id.as_str()), active_generations);
     let mut summary = TargetClassificationSummary::default();
+    // Counts stay per-edge; the reported lists are sets in first-seen order,
+    // so one target declared by many rows is named once, not once per row.
+    let mut seen_declared: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut seen_raw: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut seen_orphaned: std::collections::HashSet<String> = std::collections::HashSet::new();
 
     for m in memories {
         for edge in edge_specs(&m.payload.metadata) {
-            match classify_target(&known, &edge.target_id) {
+            match classify_target(&known, namespace, &m.payload.metadata, &edge.target_id) {
                 TargetClass::Materialized => summary.materialized += 1,
                 TargetClass::Declared(resolved_id) => {
                     summary.declared += 1;
@@ -57,15 +114,24 @@ pub fn classify_namespace_targets(
                     // write — the resolved one when resolution produced it,
                     // the raw target otherwise — so downstream consumers
                     // (the AC4 precheck) name the canonical fixable id.
-                    if !resolved_id.is_empty() {
-                        summary.declared_targets.push(resolved_id);
+                    let reported = if resolved_id.is_empty() {
+                        edge.target_id.clone()
                     } else {
-                        summary.declared_targets.push(edge.target_id);
+                        resolved_id
+                    };
+                    if seen_declared.insert(reported.clone()) {
+                        summary.declared_targets.push(reported);
+                    }
+                    // Keep the raw declared target for doctor/CLI reporting.
+                    if seen_raw.insert(edge.target_id.clone()) {
+                        summary.raw_declared_targets.push(edge.target_id.clone());
                     }
                 }
                 TargetClass::Orphaned => {
                     summary.orphaned += 1;
-                    summary.orphaned_targets.push(edge.target_id);
+                    if seen_orphaned.insert(edge.target_id.clone()) {
+                        summary.orphaned_targets.push(edge.target_id.clone());
+                    }
                 }
             }
         }
@@ -97,9 +163,53 @@ pub fn classify_unmatched(
     Ok(None)
 }
 
+/// How many times a pinned read retries when an ingest publication flips the
+/// active generation set between the row read and its bracket.
+pub const PIN_READ_ATTEMPTS: usize = 3;
+
+/// Read rows with the live generation set bracketed around them.
+///
+/// The pin is `None` when the set changed on every bounded attempt: callers may
+/// still use the rows, but must not present them as pinned (doctor skips the
+/// namespace, the daemon omits the field). Never loops unbounded (F1).
+pub async fn read_rows_with_optional_pin(
+    store: &dyn VectorStore,
+    namespace: &str,
+) -> anyhow::Result<(Vec<SearchResult>, Option<std::collections::HashSet<u64>>)> {
+    let mut rows = Vec::new();
+    for _ in 0..PIN_READ_ATTEMPTS {
+        let before = store.active_generations(namespace).await?;
+        rows = store.list(namespace, None, None).await?;
+        let after = store.active_generations(namespace).await?;
+        if before == after {
+            return Ok((rows, Some(after)));
+        }
+    }
+    Ok((rows, None))
+}
+
+/// Fail-closed variant: a namespace whose generation set cannot be pinned is
+/// an error, so classification never runs against a transient view.
+pub async fn read_pinned_snapshot(
+    store: &dyn VectorStore,
+    namespace: &str,
+) -> anyhow::Result<(Vec<SearchResult>, std::collections::HashSet<u64>)> {
+    let (rows, pin) = read_rows_with_optional_pin(store, namespace).await?;
+    match pin {
+        Some(active) => Ok((rows, active)),
+        None => anyhow::bail!(
+            "active generation set for '{namespace}' changed across {PIN_READ_ATTEMPTS} consecutive reads; refusing to classify a transient view"
+        ),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn active(generations: &[u64]) -> std::collections::HashSet<u64> {
+        generations.iter().copied().collect()
+    }
 
     #[test]
     fn unmatched_zero_targets_passes() {
@@ -124,11 +234,33 @@ mod tests {
         assert!(msg.contains("resolvable declared targets"), "got: {}", msg);
     }
 
+    fn row(id: &str, user_id: &str, metadata: serde_json::Value) -> crate::traits::SearchResult {
+        crate::traits::SearchResult {
+            id: id.to_string(),
+            score: 0.0,
+            payload: crate::traits::MemoryPayload {
+                content: String::new(),
+                user_id: user_id.to_string(),
+                memory_type: "rule".to_string(),
+                agent_name: None,
+                location: String::new(),
+                location_lines: String::new(),
+                metadata,
+            },
+            evidence: None,
+        }
+    }
+
     #[test]
     fn classify_target_materialized_when_exact() {
         let known = KnownIds::new(["NeuroStrata::src/lib.rs"]);
         assert_eq!(
-            classify_target(&known, "NeuroStrata::src/lib.rs"),
+            classify_target(
+                &known,
+                "NeuroStrata",
+                &serde_json::json!({}),
+                "NeuroStrata::src/lib.rs"
+            ),
             TargetClass::Materialized
         );
     }
@@ -137,7 +269,7 @@ mod tests {
     fn classify_target_declared_when_resolvable() {
         // Bare logical path resolves to the qualified id the store holds.
         let known = KnownIds::new(["NeuroStrata::src/lib.rs"]);
-        match classify_target(&known, "src/lib.rs") {
+        match classify_target(&known, "NeuroStrata", &serde_json::json!({}), "src/lib.rs") {
             TargetClass::Declared(resolved) => assert_eq!(resolved, "NeuroStrata::src/lib.rs"),
             other => panic!("expected Declared, got {:?}", other),
         }
@@ -147,8 +279,40 @@ mod tests {
     fn classify_target_orphaned_when_unresolvable() {
         let known = KnownIds::new(["NeuroStrata::src/lib.rs"]);
         assert_eq!(
-            classify_target(&known, "docs/absent.md"),
+            classify_target(
+                &known,
+                "NeuroStrata",
+                &serde_json::json!({}),
+                "docs/absent.md"
+            ),
             TargetClass::Orphaned
+        );
+    }
+
+    #[test]
+    fn classify_target_exact_row_plain_target_is_orphaned() {
+        let known = KnownIds::new(["ns::3::src/x.rs"]);
+        // Exact-row semantics require verified vault provenance alongside the
+        // marker: a vault row binds only the literal id or its stripped alias.
+        assert_eq!(
+            classify_target(
+                &known,
+                "ns",
+                &serde_json::json!({ "exact_edge_targets": true, "vault_source": true }),
+                "ns::src/x.rs"
+            ),
+            TargetClass::Orphaned
+        );
+        // The marker alone is not provenance: without `vault_source` the row is
+        // not exact, so the plain target resolves to the generation node.
+        assert_eq!(
+            classify_target(
+                &known,
+                "ns",
+                &serde_json::json!({ "exact_edge_targets": true }),
+                "ns::src/x.rs"
+            ),
+            TargetClass::Materialized
         );
     }
 
@@ -186,14 +350,244 @@ mod tests {
                 evidence: None,
             },
         ];
-        let s = classify_namespace_targets(&memories);
+        let s = classify_namespace_targets("NeuroStrata", &memories, &active(&[]));
         assert_eq!(s.materialized, 1);
         assert_eq!(s.declared, 1);
         assert_eq!(
             s.declared_targets,
             vec!["NeuroStrata::src/lib.rs".to_string()]
         );
+        assert_eq!(s.raw_declared_targets, vec!["src/lib.rs".to_string()]);
         assert_eq!(s.orphaned, 1);
         assert_eq!(s.orphaned_targets, vec!["docs/absent.md".to_string()]);
+    }
+
+    /// I-3: counts stay per-edge, but reported target lists name each
+    /// unique target once, however many rows declare it.
+    #[test]
+    fn classify_summary_lists_dedupe_targets() {
+        let memories = vec![
+            row(
+                "NeuroStrata::src/lib.rs",
+                "auto-ingestor",
+                serde_json::json!({}),
+            ),
+            row(
+                "rule-1",
+                "agent",
+                serde_json::json!({ "governs": ["src/lib.rs", "docs/absent.md"] }),
+            ),
+            row(
+                "rule-2",
+                "agent",
+                serde_json::json!({ "governs": ["src/lib.rs", "docs/absent.md"] }),
+            ),
+        ];
+        let s = classify_namespace_targets("NeuroStrata", &memories, &active(&[]));
+        assert_eq!(s.declared, 2, "counts remain per-edge");
+        assert_eq!(s.orphaned, 2, "counts remain per-edge");
+        assert_eq!(
+            s.declared_targets,
+            vec!["NeuroStrata::src/lib.rs".to_string()]
+        );
+        assert_eq!(s.raw_declared_targets, vec!["src/lib.rs".to_string()]);
+        assert_eq!(s.orphaned_targets, vec!["docs/absent.md".to_string()]);
+    }
+
+    #[test]
+    fn classify_namespace_targets_accepts_a_plain_own_namespace_target() {
+        let memories = [
+            row("ns::3::src/x.rs", "auto-ingestor", serde_json::json!({})),
+            row(
+                "rule-1",
+                "agent",
+                serde_json::json!({ "governs": ["ns::src/x.rs"] }),
+            ),
+        ];
+        let s = classify_namespace_targets("ns", &memories, &active(&[3]));
+        assert_eq!(s.declared, 0, "{:?}", s.declared_targets);
+        assert_eq!(s.materialized, 1);
+    }
+
+    #[test]
+    fn classify_namespace_targets_counts_an_exact_rows_plain_target_as_orphaned() {
+        // An exact-target row binds only the literal id or its stripped
+        // alias, never the generation node, and normalization skips exact-target
+        // rows, so a target that only matches a generation node is orphaned
+        // rather than a fixable declared target that blocks AC4.
+        let memories = [
+            row("ns::3::src/x.rs", "auto-ingestor", serde_json::json!({})),
+            row(
+                "note-1",
+                "agent",
+                serde_json::json!({
+                    "governs": ["ns::src/x.rs"],
+                    "exact_edge_targets": true,
+                    "vault_source": true,
+                }),
+            ),
+        ];
+        let s = classify_namespace_targets("ns", &memories, &active(&[3]));
+        assert_eq!(s.materialized, 0);
+        assert_eq!(s.declared, 0);
+        assert_eq!(s.orphaned, 1);
+
+        // Without verified vault provenance the marker does not make an exact
+        // row: the plain target resolves to the generation node.
+        let memories = [
+            row("ns::3::src/x.rs", "auto-ingestor", serde_json::json!({})),
+            row(
+                "note-1",
+                "agent",
+                serde_json::json!({
+                    "governs": ["ns::src/x.rs"],
+                    "exact_edge_targets": true,
+                }),
+            ),
+        ];
+        let s = classify_namespace_targets("ns", &memories, &active(&[3]));
+        assert_eq!(s.materialized, 1);
+        assert_eq!(s.declared, 0);
+        assert_eq!(s.orphaned, 0);
+    }
+
+    #[test]
+    fn classify_namespace_targets_still_counts_a_bare_path_as_declared() {
+        let memories = [
+            row("ns::3::src/x.rs", "auto-ingestor", serde_json::json!({})),
+            row(
+                "rule-1",
+                "agent",
+                serde_json::json!({ "governs": ["src/x.rs"] }),
+            ),
+        ];
+        let s = classify_namespace_targets("ns", &memories, &active(&[3]));
+        assert_eq!(s.declared, 1);
+        assert_eq!(s.declared_targets, vec!["ns::3::src/x.rs".to_string()]);
+        assert_eq!(s.raw_declared_targets, vec!["src/x.rs".to_string()]);
+    }
+
+    #[test]
+    fn classify_namespace_targets_still_counts_another_namespaces_plain_target() {
+        let memories = [
+            row("ns::3::src/x.rs", "auto-ingestor", serde_json::json!({})),
+            row(
+                "rule-1",
+                "agent",
+                serde_json::json!({ "governs": ["ns::src/x.rs"] }),
+            ),
+        ];
+        let s = classify_namespace_targets("other", &memories, &active(&[3]));
+        assert_eq!(s.declared, 1);
+    }
+
+    #[test]
+    fn classify_namespace_targets_counts_a_plain_target_to_a_missing_path_as_orphaned() {
+        // `src/x.rs` ends the declared path, but no node is stored as
+        // `ns::missing/src/x.rs`: the target is gone, not fixable.
+        let memories = [
+            row("ns::3::src/x.rs", "auto-ingestor", serde_json::json!({})),
+            row(
+                "rule-1",
+                "agent",
+                serde_json::json!({ "governs": ["ns::missing/src/x.rs"] }),
+            ),
+        ];
+        let s = classify_namespace_targets("ns", &memories, &active(&[3]));
+        assert_eq!(s.materialized, 0);
+        assert_eq!(s.declared, 0, "{:?}", s.declared_targets);
+        assert_eq!(s.orphaned_targets, vec!["ns::missing/src/x.rs".to_string()]);
+    }
+
+    #[test]
+    fn classify_namespace_targets_pins_a_still_active_generation() {
+        // Gen 2 is still active for its source; the gen 3 row belongs to a
+        // different source. The declaration names gen 2, so it is not
+        // superseded and must not rebind onto the newer row.
+        let memories = [
+            row("ns::3::src/x.rs", "auto-ingestor", serde_json::json!({})),
+            row(
+                "rule-1",
+                "agent",
+                serde_json::json!({ "governs": ["ns::2::src/x.rs"] }),
+            ),
+        ];
+        let s = classify_namespace_targets("ns", &memories, &active(&[2, 3]));
+        assert_eq!(s.declared, 0, "{:?}", s.declared_targets);
+        assert_eq!(s.orphaned_targets, vec!["ns::2::src/x.rs".to_string()]);
+    }
+
+    #[test]
+    fn classify_namespace_targets_still_remaps_a_superseded_generation() {
+        // Gen 2 is no longer active anywhere: the declaration is superseded
+        // and #556 remaps it onto the published row.
+        let memories = [
+            row("ns::3::src/x.rs", "auto-ingestor", serde_json::json!({})),
+            row(
+                "rule-1",
+                "agent",
+                serde_json::json!({ "governs": ["ns::2::src/x.rs"] }),
+            ),
+        ];
+        let s = classify_namespace_targets("ns", &memories, &active(&[3]));
+        assert_eq!(s.declared_targets, vec!["ns::3::src/x.rs".to_string()]);
+        assert_eq!(s.orphaned, 0);
+    }
+
+    #[test]
+    fn classify_namespace_targets_ignores_superseded_rows() {
+        // Two generations hold the same logical path; only gen 3 is active, so
+        // a plain declaration resolves to it instead of going ambiguous.
+        let memories = [
+            row("ns::2::src/x.rs", "auto-ingestor", serde_json::json!({})),
+            row("ns::3::src/x.rs", "auto-ingestor", serde_json::json!({})),
+            row(
+                "rule-1",
+                "agent",
+                serde_json::json!({ "governs": ["ns::src/x.rs"] }),
+            ),
+        ];
+        let s = classify_namespace_targets("ns", &memories, &active(&[3]));
+        // The plain target resolves unambiguously to the live gen-3 row and is
+        // recognized as already-stored form, so it materializes -- with gen 2
+        // still indexed the path would be ambiguous and orphan.
+        assert_eq!(s.materialized, 1);
+        assert_eq!(s.orphaned, 0);
+        assert!(s.declared_targets.is_empty());
+    }
+
+    /// F1: a generation flip between the row read and its bracket retries the
+    /// whole read; the settled set is the one returned.
+    #[tokio::test]
+    async fn pinned_read_retries_a_moved_generation_then_settles() {
+        let mock = crate::guard::testkit::MockStore::new();
+        mock.set_active_generations_sequence(vec![
+            active(&[1]),
+            active(&[2]),
+            active(&[2]),
+            active(&[2]),
+        ]);
+        let store: &dyn VectorStore = &mock;
+        let (_, pin) = read_pinned_snapshot(store, "ns").await.unwrap();
+        assert_eq!(pin, active(&[2]));
+    }
+
+    /// F1: an unsettled set is never guessed. The fail-closed read errors, and
+    /// the optional-pin read still returns rows but no pin.
+    #[tokio::test]
+    async fn pinned_read_fails_closed_when_the_set_never_settles() {
+        let mock = crate::guard::testkit::MockStore::new();
+        mock.set_active_generations_sequence((1..=6).map(|g| active(&[g])).collect());
+        let store: &dyn VectorStore = &mock;
+        let err = read_pinned_snapshot(store, "ns")
+            .await
+            .expect_err("an unstable pin must fail closed");
+        assert!(err.to_string().contains("changed across"), "{err}");
+
+        let mock = crate::guard::testkit::MockStore::new();
+        mock.set_active_generations_sequence((1..=6).map(|g| active(&[g])).collect());
+        let store: &dyn VectorStore = &mock;
+        let (_, pin) = read_rows_with_optional_pin(store, "ns").await.unwrap();
+        assert_eq!(pin, None, "an unsettled pin is omitted, never guessed");
     }
 }

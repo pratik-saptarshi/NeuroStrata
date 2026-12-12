@@ -2,9 +2,9 @@
  * @neurostrata/plugin-core — Shared ESM implementation for all NeuroStrata harness adapters.
  *
  * Zero `require()` calls and zero external npm runtime dependencies. Only Node built-ins
- * (node:fs, node:os, node:path) are imported. Every harness adapter (opencode, claude,
- * codex, github-cli) is a thin wrapper that re-exports this module and builds one plugin
- * via `createHarnessPlugin`.
+ * (node:crypto, node:fs, node:os, node:path) are imported. Every harness adapter
+ * (opencode, claude, codex, github-cli, openclaw, hermes) re-exports this module and
+ * builds one plugin via `createHarnessPlugin`.
  *
  * Implements:
  *  - Bug 2: findProjectRoot / discoverProjectNamespace / resolveConfig (never hardcodes "NeuroStrata")
@@ -37,19 +37,189 @@ export type ResolvedConfig = PluginConfig;
 /** Allowlist namespace/task tokens before code-span interpolation (#316). */
 export declare function sanitizeSubagentHeaderToken(value: string): string;
 /**
- * Resolve `namespace` in strict priority order:
- *  1. pluginConfig.namespace (non-empty trimmed string)
- *  2. process.env.NEUROSTRATA_NAMESPACE (non-empty trimmed string)
- *  3. discoverProjectNamespace(cwd)
+ * Resolve `namespace` in strict priority order, the same order as
+ * `neurostrata-mcp namespace resolve`:
+ *  1. the project root marker (`.NeuroStrata/config.json`, findRootMarker(cwd))
+ *  2. pluginConfig.namespace (the harness config; non-empty trimmed string)
+ *  3. process.env.NEUROSTRATA_NAMESPACE (trimmed, one quote pair stripped and
+ *     validated by `usableNamespace`, the CLI's `usable_env_namespace` rule)
+ *  4. discoverProjectNamespace(cwd)
  * Never falls back to a hardcoded "NeuroStrata".
  */
 export declare function resolveConfig(pluginConfig?: unknown, cwd?: string): PluginConfig;
+/** Which walk found a project root marker. */
+export type RootMarkerVia = 'own' | 'main' | 'nogit';
+export interface FoundRootMarker {
+    /** The project root, in the start path's own checkout. */
+    root: string;
+    namespace: string;
+    via: RootMarkerVia;
+}
 /**
- * Walk up from resolve(startDir) to the filesystem root looking for `.git`
- * (dir or file) or `.NeuroStrata`; return the directory containing it, or
- * resolve(startDir) if none found.
+ * A namespace value as written, or undefined when it is not one: empty, an
+ * unexpanded variable, or anything but `[A-Za-z0-9_.:-]` starting with a
+ * letter or digit. The Rust installer's `usable_namespace` rule.
  */
-export declare function findProjectRoot(startDir?: string): string;
+export declare function usableNamespace(raw: unknown): string | undefined;
+/**
+ * The marker that decides `startDir`'s project root, or null. `startDir`
+ * must be absolute on this host; for a file the walk starts at its folder.
+ *  1. Own checkout: from the start folder up to its checkout top, inclusive;
+ *     the deepest marker wins.
+ *  2. Linked worktree: the start folder mapped into the main checkout,
+ *     walked from its nearest existing folder up to the main checkout's top,
+ *     never entering a folder with its own `.git`. Steps 1 and 2 both run;
+ *     the deeper marker wins, at equal depth the own checkout's.
+ *  3. Outside git: the first marker above the start folder.
+ * When the winning marker cannot be read the answer is null, with one
+ * warning line naming the file: the caller falls back to the other namespace
+ * sources, never to a marker further up.
+ */
+export declare function findRootMarker(startDir: string): FoundRootMarker | null;
+/**
+ * Walk up from resolve(startDir) looking for `.git` (dir or file); return the
+ * directory containing it. With no `.git` above (pass 2), the nearest folder
+ * holding a valid project marker (`.NeuroStrata/config.json`), else the
+ * nearest folder holding `.NeuroStrata` other than the home folder, else
+ * resolve(startDir).
+ */
+export declare function findProjectRoot(startDir?: string, home?: string): string;
+/**
+ * The namespace `harness`'s plugin config names for the project at
+ * `projectDir`, read from its checkout's top, then (for a linked worktree,
+ * whose untracked configs usually live only in the main checkout) the main
+ * checkout's; outside git from `projectDir` itself. Empty when none names a
+ * usable namespace.
+ *
+ * `runnerDir` is the folder of the hook runner the installer wrote,
+ * `<root>/.NeuroStrata/plugins/<harness>/`. The session's checkout is read
+ * FIRST, then the installer's root: a shared runner must not answer for
+ * another project (#378 F5). A config that exists but cannot be read or
+ * parsed is reported and fails closed, never falling through to env/folder
+ * discovery (#378 F9).
+ */
+export declare function readHarnessConfig(harness: string, projectDir: string, runnerDir?: string): {
+    namespace?: string;
+};
+/** J-19: one normalized wait for every timer. Invalid overrides fall back;
+ *  valid ones are clamped to what setTimeout can represent (above 2^31-1 ms
+ *  Node fires almost immediately, which is the opposite of a long wait). */
+export declare function wsEffectiveTimeoutMs(requested: number | undefined, fallback: number): number;
+interface SessionLockTestHooks {
+    afterLockCreated?: (info: {
+        lockPath: string;
+        breakPath: string;
+        token: string;
+    }) => void;
+    afterBreakAcquired?: (info: {
+        lockPath: string;
+        breakPath: string;
+        token: string;
+    }) => void;
+    beforeBreakRecheck?: (info: {
+        breakPath: string;
+    }) => void;
+    beforeBreakRename?: (info: {
+        breakPath: string;
+    }) => void;
+    beforeLockOpen?: (info: {
+        path: string;
+    }) => void;
+}
+export interface SessionFileLockTestHandle {
+    lockPath: string;
+    breakPath: string;
+    token: string;
+}
+/**
+ * Internal seams for the deterministic race tests in `test.mjs`. Production
+ * callers never touch this.
+ */
+export declare const __sessionFileLockTest: {
+    acquire(sessionPath: string, timeoutMs?: number): SessionFileLockTestHandle | null;
+    release(handle: SessionFileLockTestHandle): void;
+    /** Recover a stale marker using its current snapshot, for gate tests. */
+    recoverStaleBreak(breakPath: string): boolean;
+    setHooks(hooks: SessionLockTestHooks | null): void;
+};
+type SessionFileState = Record<string, unknown> | null;
+/**
+ * Read-modify-write `active_session.json` under the shared create_new/wx
+ * lock. `mutator` receives the parsed object (`null` when the file is
+ * missing) and returns the object to write, or `undefined` to leave the file
+ * unchanged. An unparsable file is never overwritten. `maxBytes` bounds the
+ * read: a file over the limit is refused untouched, which keeps a large or
+ * corrupt payload from being buffered or replaced. Returns whether the
+ * mutation ran (the write may still have failed, which is logged).
+ */
+export declare function mutateSessionFileLocked(projectRoot: string, sessionPath: string, mutator: (current: SessionFileState) => SessionFileState | undefined, maxBytes?: number): boolean;
+/**
+ * The project folder a CLI hook runner resolves its namespace from. Claude
+ * Code starts a new hook process per event, and the event's `cwd` follows
+ * every `cd`, so for Claude this is the session's project folder:
+ * `CLAUDE_PROJECT_DIR`, which Claude Code exports to hook processes as the
+ * project root where the session started. Without it, the folder recorded
+ * for this session at SessionStart (`claude_session_dirs` in
+ * `.NeuroStrata/active_session.json`; never the home folder's), else the
+ * event's `cwd`. Other harnesses use the event's `cwd`, else the process's.
+ *
+ * SessionStart also fires on resume, clear and compact, when the event's
+ * `cwd` may have moved: a folder already recorded for the session is kept.
+ * The file is replaced whole (temp + rename), and never when it exists but
+ * cannot be parsed, so the other fields it holds are not lost.
+ */
+export declare function resolveHookProjectDir(harness: string, event?: Record<string, unknown>, env?: Record<string, string | undefined>, home?: string): string;
+/**
+ * The bare `neurostrata_<tool>` name of a NeuroStrata MCP tool, however a
+ * harness spells it (`mcp__<server>__neurostrata_task_claim` in Claude Code,
+ * `<server>_neurostrata_task_claim` in OpenCode, `<server>.neurostrata_task_claim`).
+ * Any other name comes back unchanged. Every check against a NeuroStrata
+ * tool name goes through this, or the prefixed names real harnesses send
+ * never match.
+ */
+export declare function canonicalToolName(toolName: string): string;
+/**
+ * Whether `toolName` is one of [SESSION_SCOPED_TOOLS], bare or as a harness
+ * spells an MCP tool (see [canonicalToolName]).
+ */
+export declare function isSessionScopedTool(toolName: string): boolean;
+/**
+ * Claim scope from a linked worktree (design 6.5): `neurostrata_task_claim`
+ * and `neurostrata_get_snapshot` without `worktree`, `project_root` or `cwd`
+ * are scoped by the daemon to the namespace's registry root, the main
+ * checkout when a marker applies. This passes the session's project folder
+ * as `worktree` instead. Changes `args` in place; true when it did.
+ */
+export declare function addSessionWorktree(toolName: string, args: Record<string, unknown>, projectDir: string | undefined): boolean;
+/**
+ * Stamp the harness's own session id on every task-scoped call and graph-first
+ * lookup (#433 point 2). A claim records the id, an update carries it even when
+ * the agent passed none (a holderless update becomes the caller's claim), a
+ * completion attributes its receipt, and a lookup credits the caller's task.
+ * A subagent's call also gets the harness's `agent_id` (the daemon's holder
+ * check counts it as its session's); without one the call is the session's
+ * own, so an agent_id the agent made up is dropped. An OpenCode subagent runs
+ * as a child session with an id of its own, so [callerSession] sends it as its
+ * top-level session with the child as `agent_id`. Changes `args` in place;
+ * true when it did.
+ */
+export declare function stampHarnessSessionId(toolName: string, args: Record<string, unknown>, hostSessionId: string | undefined, hostAgentId?: string): boolean;
+/** Records that `child` is a subagent session of `parent`. */
+export declare function recordSessionParent(child: string, parent: string): void;
+/** Reads the map an earlier load of the plugin kept for `folder`. */
+export declare function loadSessionParents(folder: string): void;
+/** The top-level session of `id`: itself unless it is a known subagent's. */
+export declare function rootSessionOf(id: string): string;
+/**
+ * The caller of a call in the shape the daemon reads: the top-level session
+ * and, for a subagent, its id. `agentId` is the harness's subagent id when it
+ * gives one (Claude Code, Codex); an OpenCode child session is its own agent
+ * id.
+ */
+export declare function callerSession(sessionId: string, agentId?: string): {
+    sessionId: string;
+    agentId?: string;
+};
 /**
  * 1. Walk up to findProjectRoot(startDir) checking <dir>/.NeuroStrata/session_queries.json;
  *    if it parses as JSON with a non-empty string .namespace, return it trimmed.
@@ -97,11 +267,73 @@ export declare function buildToolCallRequest(id: number, name: string, args: unk
 export declare function buildToolsListRequest(id: number): JsonRpcRequest;
 export declare function extractToolText(result: unknown): string;
 export declare function extractToolNames(result: unknown): string[];
+export type SessionEventKind = 'start' | 'end' | 'compact';
+/** One lifecycle report for the daemon's `POST /session/event`. */
+export interface SessionEventBody {
+    namespace: string;
+    session_id: string;
+    folder: string;
+    kind: SessionEventKind;
+    reason?: string;
+    replaces?: string;
+    replaced_ended?: boolean;
+    excerpt?: string;
+    /** When the event happened (ISO), stamped when the report is queued:
+     *  the daemon's handover grace runs from it, not from a late flush. */
+    occurred_at?: string;
+    /** Only the daemon's recall epoch starts over; nothing else is applied. */
+    recall_only?: boolean;
+}
+/** A hook must finish within the harness budget even when the daemon hangs. */
+export declare const SESSION_EVENT_TIMEOUT_MS = 1500;
+/** Reports kept for a retry, oldest dropped first. */
+export declare const SESSION_EVENT_PENDING_MAX = 10;
+/** A report older than this no longer describes the session; it is dropped. */
+export declare const SESSION_EVENT_PENDING_TTL_MS: number;
+/** How far a queued report's stamp may lie ahead of the reader's clock and
+ *  still be live (#672 PR #631 P3-18): two runners re-queueing out of
+ *  order, or a small clock step, must not drop a live report — but a
+ *  far-future stamp is not live, occupies no slot, and never pairs. */
+export declare const SESSION_EVENT_FUTURE_SKEW_MS: number;
+/** The lifecycle route beside the MCP endpoint: its trailing `/mcp` replaced. */
+export declare function sessionEventEndpoint(endpoint: string): string;
+/** A handoff note the daemon shows a starting session. */
+export interface SessionHandoff {
+    task_id?: string;
+    title?: string;
+    at?: string;
+    reason?: string;
+    note?: string;
+}
+export interface SessionEventResult {
+    ok: boolean;
+    status: number;
+    handoffs?: SessionHandoff[];
+}
+/**
+ * The handoffs a starting session should read first, one line each; empty
+ * when there are none.
+ */
+export declare function renderHandoffs(handoffs: SessionHandoff[] | undefined): string;
+/** The binding of a daemon client: a hash of its endpoint and token. A
+ *  planter who cannot read the token cannot forge an entry that matches. */
+export declare function sessionEventAuthBinding(endpoint: string, token: string | null): string;
+/**
+ * Keeps a report for a retry in `active_session.json` (#467's lock). Its
+ * excerpt is not written: `transcriptPath` is, and the excerpt is read from
+ * it again when the report goes out.
+ */
+export declare function queuePendingSessionEvent(projectRoot: string, body: SessionEventBody, now?: number, transcriptPath?: string, auth?: string): boolean;
 export declare class NeuroStrataMCPClient {
     private readonly endpoint;
     private readonly token;
     private readonly timeoutMs;
     private requestId;
+    /** Project folder whose pending lifecycle reports go out before the next
+     *  call; set once a report could not be delivered. */
+    private pendingRoot;
+    /** Lifecycle reports that empty the context, sent but not answered yet. */
+    private reportsInFlight;
     /** Daemon memory advisory captured on the last errored tool call, drained by
      *  the plugin's execute.after handler so the agent sees it as a suffix line
      *  rather than an opaque throw. Cleared on every callTool. */
@@ -114,7 +346,39 @@ export declare class NeuroStrataMCPClient {
     /** Drain the advisory captured by the last errored callTool, if any. */
     flushPendingAdvisory(): string | null;
     callTool(name: string, args: unknown): Promise<string>;
-    listToolNames(): Promise<string[]>;
+    /**
+     * POSTs one lifecycle report. Never throws: a daemon that is down or hung
+     * gives `{ok: false, status: 0}` within SESSION_EVENT_TIMEOUT_MS, and an
+     * older daemon without the route gives `{ok: false, status: 404}`.
+     */
+    postSessionEvent(body: SessionEventBody): Promise<SessionEventResult>;
+    /**
+     * Whether the daemon may not know yet that the context was emptied: a
+     * report is still queued after a retry, or one is in flight. A file
+     * touch is then sent stateless, so nothing is held back on the strength
+     * of the old epoch.
+     */
+    recallEpochUnsure(): Promise<boolean>;
+    private postSessionEventOnce;
+    /**
+     * Sends a lifecycle report after any earlier ones still pending for
+     * `projectRoot`, keeping order. A report the daemon did not answer is
+     * kept for a retry before this session's next NeuroStrata call. When an
+     * earlier report finds the daemon still away, this one is queued without
+     * a second request, so a hook waits for one timeout at most.
+     */
+    sendSessionEvent(rawBody: SessionEventBody, projectRoot: string, transcriptPath?: string): Promise<SessionEventResult>;
+    /**
+     * Sends the reports pending for `projectRoot`, oldest first, removing each
+     * from the file once the daemon answers it. Returns false when the daemon
+     * is away; that report and the later ones stay. Two runners may send the
+     * same report: the daemon applies a replay as a no-op (an end finds the
+     * claim already ended, a start finds it already moved).
+     */
+    flushSessionEvents(projectRoot: string): Promise<boolean>;
+    /** Bind the folder whose pending reports go out before the next call. */
+    watchPendingSessionEvents(projectRoot: string): void;
+    listToolNames(timeoutMs?: number): Promise<string[]>;
     private post;
 }
 export interface GuardValidateResult {
@@ -208,7 +472,189 @@ export declare function extractConceptualBridges(hits: unknown[]): ConceptualBri
  * the `conceptual_bridges` key, merging with any existing fields so the
  * `sessionContextHandler` can inject them as `[NeuroStrata Conceptual Bridges]`.
  */
-export declare function persistConceptualBridges(projectRoot: string, bridges: ConceptualBridge[]): void;
+export declare function persistConceptualBridges(projectRoot: string, bridges: ConceptualBridge[], home?: string): void;
+export declare const WORKING_SET_MAX_FRAME_BYTES = 4096;
+/** Startup capability negotiation is a probe, not a request: session start
+ *  must not wait out the full daemon request timeout on a cold daemon. */
+export declare const STARTUP_CAPABILITY_TIMEOUT_MS = 750;
+export declare const WORKING_SET_MAX_IDLE_TURNS = 3;
+export declare const WORKING_SET_STUB_MAX_BYTES = 192;
+export declare const WORKING_SET_MAX_ROOTS = 32;
+export declare const WORKING_SET_MAX_YOUNG_GEN = 64;
+export declare const WORKING_SET_MAX_STUBS = 128;
+export declare const WORKING_SET_MAX_TOOL_STUBS = 128;
+export declare const WORKING_SET_MAX_TOOL_DIGESTS = 128;
+export declare const WORKING_SET_MAX_EVENT_IDS = 128;
+export declare const WORKING_SET_MAX_INJECTION_KEYS = 128;
+export declare const WORKING_SET_MAX_ACTIVE_SESSION_BYTES = 1048576;
+export declare const TOOL_GC_INLINE_THRESHOLD_BYTES = 3072;
+export declare const TOOL_GC_HEAD_BYTES = 512;
+export declare const TOOL_GC_TAIL_BYTES = 512;
+export declare const TOOL_GC_STUB_MAX_BYTES = 512;
+export declare const WORKING_SET_SUMMARY_MAX_BYTES = 512;
+export declare const WORKING_SET_FRAME_OPEN = "[NeuroStrata Active Context]";
+export declare const WORKING_SET_FRAME_CLOSE = "[NeuroStrata End Active Context]";
+export declare const WORKING_SET_TIER0_MAX_BYTES = 2048;
+export declare const WORKING_SET_MAX_EDGES = 128;
+export declare const WORKING_SET_STRIDE_MESSAGES = 8;
+export declare const WORKING_SET_HOT_TAIL_MESSAGES = 12;
+export declare const WORKING_SET_TIER0_OPEN = "[NeuroStrata Golden Rules \u2014 IMMORTAL PREFIX]";
+export declare const WORKING_SET_TIER0_CLOSE = "[NeuroStrata End Immortal Prefix]";
+export declare const WORKING_SET_STRIDE_MARKER = "[NeuroStrata Quantized History Stride ";
+export type WorkingSetNodeKind = 'task_header' | 'golden_rule' | 'file' | 'symbol' | 'memory' | 'ast_summary' | 'conceptual_bridge' | 'recall_text';
+export type WorkingSetTier = 'Immortal' | 'PinnedRoot' | 'YoungGen' | 'EvictedStub';
+export type WorkingSetGcAction = 'retain_full' | 'promote_to_young_gen' | 'demote_to_stub' | 'retain_stub';
+export type WorkingSetCacheTier = 'Tier0SystemPrefix' | 'Tier1QuantizedHistory' | 'Tier2TailDelta' | 'EvictedHeapStub';
+export type WorkingSetCacheTierTag = 'tier0_system_prefix' | 'tier1_quantized_history' | 'tier2_tail_delta' | 'evicted_heap_stub';
+export type WorkingSetStrideAction = 'retain_raw_message' | 'fold_into_quantized_stub' | 'invalid_message_index';
+export type WorkingSetEdgeKind = 'GOVERNS' | 'DEPENDS_ON' | 'CALLS' | 'IMPORTS' | 'CONCEPTUAL_BRIDGE' | 'EXTRACTED_FROM';
+export interface WorkingSetEdge {
+    from: string;
+    to: string;
+    kind: WorkingSetEdgeKind;
+    weight_bps: number;
+    last_touched_turn: number;
+}
+export interface WorkingSetStrideInput {
+    total_messages: number;
+    message_index: number;
+    hot_tail_count: number;
+    stride: number;
+    is_protected_system_or_pinned: boolean;
+}
+export interface WorkingSetScope {
+    projectRoot: string;
+    projectId: string;
+    namespace: string;
+    sessionId: string;
+    epoch: number;
+}
+export interface WorkingSetTouch {
+    id: string;
+    kind: Exclude<WorkingSetNodeKind, 'recall_text'>;
+    path?: string;
+    symbol?: string;
+    memoryId?: string;
+}
+export interface WorkingSetExpansionRequest {
+    id: string;
+    expandTool: string;
+    input: Record<string, unknown>;
+}
+export interface WorkingSetNode {
+    id: string;
+    kind: WorkingSetNodeKind;
+    label: string;
+    summary: string;
+    governing_ids: string[];
+    byte_cost: number;
+    last_touched_turn: number;
+    expand_tool: string;
+    path?: string;
+    symbol?: string;
+    memory_type?: string;
+}
+export interface WorkingSetStub {
+    id: string;
+    kind: WorkingSetNodeKind;
+    pointer: string;
+    byte_cost: number;
+    last_touched_turn: number;
+    governing_ids: string[];
+    path?: string;
+    memory_type?: string;
+    sha256?: string;
+}
+export interface ToolOutputStub {
+    id: string;
+    tool_name: string;
+    rel_path: string;
+    sha256: string;
+    bytes: number;
+    epoch: number;
+    last_touched_turn: number;
+    governing_ids: string[];
+    pointer: string;
+    byte_cost: number;
+}
+export interface ToolOutputDigest {
+    id: string;
+    project_id: string;
+    path_key: string;
+    tool_name: string;
+    sha256: string;
+    bytes: number;
+    epoch: number;
+    last_touched_turn: number;
+    read_count: number;
+}
+export interface WorkingSetState {
+    version: 1;
+    project_id: string;
+    namespace: string;
+    session_id: string;
+    epoch: number;
+    turn_seq: number;
+    /** Rotation cursor for the deferred Golden Rule window. It is separate from
+     *  the turn clock so tool calls rotate rules without aging the working set. */
+    rule_window_seq: number;
+    active_turn_id: string | null;
+    recent_event_ids: string[];
+    max_frame_bytes: 4096;
+    max_idle_turns: number;
+    used_frame_bytes: number;
+    frame_fingerprint: string;
+    last_injected_fingerprint: string;
+    /** sha of the Golden Rule lines last sent to the agent (empty fingerprint
+     *  when never sent); lets later frames omit an unchanged rules block. */
+    golden_injected_fingerprint: string;
+    roots: WorkingSetNode[];
+    young_gen: WorkingSetNode[];
+    evicted_stubs: WorkingSetStub[];
+    edges: WorkingSetEdge[];
+    tool_output_stubs: ToolOutputStub[];
+    tool_output_digests: ToolOutputDigest[];
+}
+export interface ActiveSessionState {
+    namespace?: string;
+    session_id?: string;
+    task_id?: string;
+    status?: string;
+    golden_rules?: string[];
+    conceptual_bridges?: unknown[];
+    subagent_prompt_injection?: string;
+    claude_session_dirs?: Record<string, string>;
+    working_set?: WorkingSetState;
+    [key: string]: unknown;
+}
+export type WorkingSetExpansion = (request: WorkingSetExpansionRequest) => Promise<WorkingSetNode | WorkingSetStub | null>;
+/**
+ * The working set's project id: SHA-256 of the real root written with `/`,
+ * trailing slashes removed (a drive root `C:\` hashes as `C:`).
+ */
+export declare function wsProjectId(projectRoot: string): string | null;
+/** Mirrors the first-match Rust/Lean working-set decision table exactly. */
+export declare function evaluateWorkingSetEviction(input: {
+    tier: WorkingSetTier;
+    turn_age: number;
+    max_idle_turns: number;
+    node_bytes: number;
+    projected_frame_bytes: number;
+    max_frame_bytes: number;
+    is_re_referenced: boolean;
+}): WorkingSetGcAction;
+/** Rust `WorkingSetCacheTier::as_tag` mirror. */
+export declare function workingSetCacheTierAsTag(tier: WorkingSetCacheTier): WorkingSetCacheTierTag;
+/** Mirrors `evaluate_working_set_cache_tier` exactly. Tier 1 is state-only. */
+export declare function evaluateWorkingSetCacheTier(tier: WorkingSetTier, hasSystemChannel: boolean): WorkingSetCacheTier;
+/** Mirrors `compute_working_set_quantized_frontier` exactly. */
+export declare function computeWorkingSetQuantizedFrontier(totalMessages: number, hotTailCount: number, stride: number): number;
+/** Mirrors `evaluate_working_set_stride_fold` exactly (first match wins). */
+export declare function evaluateWorkingSetStrideFold(input: WorkingSetStrideInput): WorkingSetStrideAction;
+/** Load and strictly validate the reconstructible local L1 cache. */
+export declare function loadWorkingSet(scopeInput: WorkingSetScope): Promise<WorkingSetState>;
+/** Merge only working_set into a valid parent session file, best effort. */
+export declare function persistWorkingSet(scopeInput: WorkingSetScope, stateInput: WorkingSetState): Promise<void>;
 export declare const READ_FILE_TOOLS: Set<string>;
 export declare const MUTATING_FILE_TOOLS: Set<string>;
 export declare const SHELL_TOOLS: Set<string>;
@@ -225,6 +671,148 @@ export declare const TOOL_CLASSIFICATION: {
 };
 export declare function isFileTouchTool(name: string): boolean;
 export declare function isMutatingTool(name: string): boolean;
+/** Apply TTL and deterministic pressure demotion without changing immortal nodes. */
+export declare function sweepWorkingSet(stateInput: WorkingSetState): WorkingSetState;
+/** Record typed graph edges with deterministic dedup, ordering, and cap. */
+export declare function recordWorkingSetEdges(stateInput: WorkingSetState, edges: Array<Partial<WorkingSetEdge> & Pick<WorkingSetEdge, 'from' | 'to' | 'kind'>>): WorkingSetState;
+/** Advance one deterministic turn, mark touches, and retry fitting page faults. */
+export declare function advanceWorkingSetTurn(stateInput: WorkingSetState, namespace: string, sessionId: string, projectRoot: string, touched: WorkingSetTouch[], expand: WorkingSetExpansion): Promise<WorkingSetState>;
+/** Pure size-based dehydration; duplicate history belongs to the scoped helper. */
+export declare function dehydrateToolOutput(rawText: string, toolName: string, filePath: string | null, governingIds: string[]): {
+    text: string;
+    dehydrated: boolean;
+    digest?: ToolOutputDigest;
+};
+/** Scoped duplicate-aware read dehydration with digest/stub pair persistence. */
+export declare function dehydrateRepeatedReadOutput(scopeInput: WorkingSetScope, rawText: string, toolName: string, filePath: string | null, governingIds: string[]): Promise<{
+    text: string;
+    dehydrated: boolean;
+    digest?: ToolOutputDigest;
+}>;
+/** Render one bounded, marker-safe frame; state nodes are never demoted here. */
+export declare function renderWorkingSetFrame(state: WorkingSetState, activeSession: Record<string, unknown>, options?: {
+    omitGoldenRules?: boolean;
+}): {
+    text: string;
+    usedBytes: number;
+    fingerprint: string;
+    goldenFingerprint: string;
+};
+/** Tier 0: immortal Golden Rules only; zero volatile counters or task fields. */
+export declare function renderWorkingSetTier0Prefix(state: WorkingSetState, activeSession?: ActiveSessionState | null): {
+    text: string;
+    usedBytes: number;
+    fingerprint: string;
+};
+/** Tier 2: volatile task/roots/young/edges/stubs; never invalidates tier 0. */
+export declare function renderWorkingSetDeltaFrame(state: WorkingSetState, activeSession?: ActiveSessionState | null, options?: {
+    omitImmortalRules?: boolean;
+    maxBytes?: number;
+}): {
+    text: string;
+    usedBytes: number;
+    fingerprint: string;
+};
+/** Deterministic compaction checkpoint; replaces a lossy host LLM summary. */
+export declare function renderWorkingSetCompactionSummary(state: WorkingSetState, activeSession?: ActiveSessionState | null): string;
+/** Tier 1: fold pre-frontier history into stride-stable deterministic stubs. */
+export declare function projectWorkingSetMessages(messages: unknown[], state: WorkingSetState, options?: {
+    hotTailCount?: number;
+    stride?: number;
+}): {
+    messages: unknown[];
+    quantizedFrontier: number;
+    foldedCount: number;
+};
+/** Replace or append the immutable-prefix system part in place. */
+export declare function upsertWorkingSetSystemPrefix(system: unknown[], tier0Text: string, marker?: string): boolean;
+/** Attach or update the volatile delta on the tail without touching prefix. */
+export declare function upsertWorkingSetMessageTailDelta(messages: unknown[], deltaText: string): boolean;
+/** Upsert one mutable frame using context[], content, then additionalContext. */
+export declare function upsertWorkingSetFrame(sink: unknown, frame: string): boolean;
+/**
+ * active_session.json is one file per project folder, and its top-level task
+ * fields name the latest claim there, whichever session made it. The daemon
+ * also keeps each session's own claim under `sessions` (keyed by the claim's
+ * session id). A session with its own entry sees that task; a session without
+ * one fails closed when the file carries the per-session map, because the
+ * top-level task may belong to another session (#517). A file without the map
+ * (an older daemon) keeps the top-level task, as before the map existed.
+ */
+export declare function sessionOwnParent(parent: Record<string, unknown>, sessionId: string | undefined): Record<string, unknown>;
+export declare function wsSyncBridges(state: WorkingSetState, parent: Record<string, unknown>): void;
+/** Observe or advance one native turn, deduplicating native event/turn identity. */
+export declare function runWorkingSetTurnBoundary(scopeInput: WorkingSetScope, eventId?: string, turnId?: string, preserveFingerprints?: boolean): Promise<{
+    frame: string;
+    fingerprint: string;
+    goldenFingerprint?: string;
+    changed: boolean;
+    duplicateEvent?: boolean;
+}>;
+/** Render current state without advancing turns or marking touches. */
+export declare function runWorkingSetContextCycle(scopeInput: WorkingSetScope, eventId?: string): Promise<{
+    frame: string;
+    fingerprint: string;
+    goldenFingerprint?: string;
+    changed: boolean;
+}>;
+/** Pre-turn activation: mark anchors, spread edges, and persist L1 state. */
+export declare function runWorkingSetPromptCycle(input: {
+    scope: WorkingSetScope;
+    promptText: string;
+    turnId?: string;
+    eventId?: string;
+}): Promise<{
+    frame: string;
+    fingerprint: string;
+    goldenFingerprint?: string;
+    changed: boolean;
+    activatedIds: string[];
+}>;
+/** Mark deterministic file/symbol/memory touches without advancing the turn. */
+export declare function markWorkingSetTouches(scopeInput: WorkingSetScope, touched: WorkingSetTouch[], eventId?: string): Promise<void>;
+/** Shared tool cycle: observe touches, dehydrate text, and return one frame. */
+export declare function runWorkingSetToolCycle(input: {
+    scope: WorkingSetScope;
+    turnId?: string;
+    eventId?: string;
+    toolName: string;
+    toolInput: unknown;
+    rawText: string | null;
+    outputIsText: boolean;
+    isError: boolean;
+    advanceTurn: boolean;
+}): Promise<{
+    replacementText: string | null;
+    frame: string;
+    fingerprint: string;
+    goldenFingerprint?: string;
+    dehydrated: boolean;
+    changed: boolean;
+}>;
+/**
+ * Decide what a hook appends for the working-set frame. Golden Rule text is
+ * sent whole at session start and again only when the rule lines themselves
+ * change; every other changed frame omits the rules section.
+ *
+ * A subagent shares its parent's session id, so it must never take the only
+ * copy of a changed rule: with `subagent` it gets the full frame on a changed
+ * cycle or at its own session start, records nothing, and gets '' otherwise.
+ * Rules not yet marked sent go out on the main agent's next call, changed
+ * cycle or not.
+ *
+ * It never throws: a Stop hook that fails blocks the turn end, so any error
+ * falls back to the cycle's own frame, rules included.
+ */
+export declare function workingSetInjection(scope: WorkingSetScope, cycle: {
+    changed: boolean;
+    frame?: string;
+    fingerprint?: string;
+    goldenFingerprint?: string;
+}, options?: {
+    sessionStart?: boolean;
+    subagent?: boolean;
+}): Promise<string>;
 export declare function isReadOnlyInspectionTool(name: string): boolean;
 export declare function isSubagentTool(name: string): boolean;
 export declare function isCodeExecTool(name: string): boolean;
@@ -251,10 +839,14 @@ export interface CodeModeInspection {
  * each matched call's own argument slice.
  */
 export declare function inspectCodeModeExecution(code: string): CodeModeInspection;
-export declare const PREFETCH_LRU_CAP = 128;
-export declare const PREFETCH_MAX_CHARS = 2048;
-export declare const prefetchedPaths: Map<string, number>;
-export declare const injectedMemoryIds: Set<string>;
+/**
+ * The max_chars sent with a file-touch lookup: the daemon returns memories
+ * whole, and pointers for the rest, within this size; nothing is cut. Claude
+ * Code replaces a hook string over 10,000 characters with a 2,000-character
+ * preview. 6,500 leaves room for the heading and the AST line, which reached
+ * 2,770 characters in the recall baseline.
+ */
+export declare const PREFETCH_MAX_CHARS = 6500;
 export interface FileMemoryHit {
     id: string;
     valid_from: string;
@@ -262,27 +854,61 @@ export interface FileMemoryHit {
     content: string;
 }
 export declare function parseFileMemoryHits(text: string): FileMemoryHit[];
+/** The governing memories of one touched file, as a file touch shows them. */
+export interface FileRecall {
+    path: string;
+    /** The name the block is shown under: the daemon's resolved_path. */
+    label: string;
+    snippets: string[];
+    /** The file-touch call that recorded it as sent. */
+    request?: string;
+}
 /**
- * Recall governing memories for a touched file. LRU path dedup (no re-query within the
- * window) and injectedMemoryIds dedup (each memory injected once per session).
+ * Recall the governing memories of the files one tool call touches: one
+ * neurostrata_context_plan file_touch call. The daemon looks each file up as
+ * neurostrata_memories_for_file does (no AST line) and leaves out what this
+ * session, or `agentId`'s context, already got this epoch. On an error or a
+ * timeout nothing is shown and the request is given back (forget_request),
+ * because the daemon may still finish it and record memories never shown.
  */
-export declare function prefetchMemoriesForFile(namespace: string, filePath: string, opts?: {
+export declare function prefetchMemoriesForFiles(namespace: string, filePaths: string[], opts?: {
     recordLedgerDir?: string;
     projectRoot?: string;
+    sessionId?: string | null;
+    agentId?: string | null;
+    /** A harness that reports no context reset: every call is stateless. */
+    stateless?: boolean;
+    /** The guard may still deny the call (a mutating tool): what it sends
+     *  keeps no other touch from sending it until it is confirmed. */
+    pending?: boolean;
+}): Promise<FileRecall[]>;
+/**
+ * [`prefetchMemoriesForFiles`] for one file: its snippets, confirmed as
+ * delivered since they go to the caller.
+ * `opts.resolved.path` receives the daemon's `resolved_path`, the recall label.
+ */
+export declare function prefetchMemoriesForFile(namespace: string, filePath: string, opts?: Parameters<typeof prefetchMemoriesForFiles>[2] & {
+    resolved?: {
+        path?: string;
+    };
 }): Promise<string[]>;
+/** The recall block of a file touch: one section per file with snippets. */
+export declare function formatFileTouchRecallBlocks(recalls: FileRecall[]): string;
+type RecallRef = Pick<FileRecall, 'path' | 'request'>;
 /**
- * Mark a prefetch as delivered: its memories were handed to the caller, so the
- * dedup state stays and a later touch of the same file does not re-inject
- * them.
+ * Mark recalls as delivered: their memories were handed to the caller, so
+ * the dedup state stays and a later touch of the same file does not
+ * re-inject them. A pending touch the guard allowed is settled with the
+ * session's next touch.
  */
-export declare function confirmPrefetchDelivery(namespace: string, filePath: string): void;
+export declare function confirmPrefetchDelivery(namespace: string, recalls: RecallRef[]): void;
 /**
- * Roll back the dedup state of a prefetch whose recall was never delivered
- * (the guard denied the edit). The path is un-marked and the memory ids the
- * prefetch consumed are returned, so the allowed retry still sees the
- * governing rules.
+ * Give back what recalls recorded as sent when they were never delivered
+ * (the guard denied the edit), so the allowed retry still sees the
+ * governing rules. By request: another call's record of the same rule
+ * stays.
  */
-export declare function restorePrefetchDelivery(namespace: string, filePath: string): void;
+export declare function restorePrefetchDelivery(namespace: string, recalls: RecallRef[]): Promise<void>;
 export declare function formatFileTouchRecallBlock(filePath: string, snippets: string[]): string;
 export declare const SUBAGENT_CONTEXT_MARKER = "### NeuroStrata Task & Graph Context";
 export declare function isReadOnlySubagentAgent(agentId?: string | null): boolean;
@@ -316,7 +942,7 @@ export declare const cachedSubagentPromptByTask: Map<string, string | null>;
  * Resolve the active task from the daemon (fail-soft). Caches activeTaskId,
  * activeSessionId and cachedTaskInjection.
  */
-export declare function resolveActiveTaskFromDaemon(namespace: string, preferredTaskId?: string | null): Promise<{
+export declare function resolveActiveTaskFromDaemon(namespace: string, preferredTaskId?: string | null, withPromptInjection?: boolean): Promise<{
     taskId: string | null;
     sessionId: string | null;
     promptInjection: string | null;
@@ -330,9 +956,15 @@ export declare function enrichAndInjectSubagentPrompt(target: Record<string, unk
 export declare let activeSessionId: string | null;
 export declare let activeTaskId: string | null;
 export declare let mutationsSinceNote: number;
+/**
+ * Per-(session, task, worktree) Breath mutation counters (#572) so mutations
+ * in distinct worktrees or by distinct subagents do not share a scalar counter.
+ */
+export declare const mutationsByScope: Map<string, number>;
+export declare function getMutationsSinceNote(sessionId?: string | null, taskId?: string | null, worktree?: string | null): number;
 export declare function resetState(): void;
 export declare function resetClientForTesting(): void;
-export declare function getTrackingState(): {
+export declare function getTrackingState(worktree?: string | null): {
     activeTaskId: string | null;
     activeSessionId: string | null;
     mutationsSinceNote: number;
@@ -341,16 +973,19 @@ export declare function getTrackingState(): {
  *  it reports buffer-pool / RSS pressure. Memory payloads and tool-result
  *  rows never carry it, so matching it can never misfire on user content. */
 export declare const DAEMON_MEMORY_ADVICE_MARKER = "NEUROSTRATA_ADVICE[daemon_memory]";
+/** Undelivered file-touch entries the plugin still holds. */
+export declare function pendingPrefetchCountForTesting(): number;
 export declare function resetAdvisoryStateForTesting(): void;
 /** Drain the live client's pending advisory (if any). Returns-and-clears. */
 export declare function flushPendingDaemonAdvisory(): string | null;
 /** Pull the daemon memory advisory out of the error/diagnostic channel.
  * Only text carrying the marker is inspected — memory payloads and result
  * rows are never matched, so a memory that merely discusses
- * `NEUROSTRATA_BUFFER_POOL_MB` cannot synthesize an advisory. Returns the
+ * `NEUROSTRATA_BUFFER_POOL_BYTES` cannot synthesize an advisory. Returns the
  * guidance string once per 10-minute window, or `null` when already shown
  * or absent. */
 export declare function extractDaemonMemoryAdvisory(errorChannelText: string | null | undefined, nowMs?: number): string | null;
+export declare function wsRecallMemoryIds(block: string): string[];
 export interface SessionEpochState {
     epoch: number;
     baselineInjectedEpoch: number;
@@ -370,6 +1005,11 @@ export declare function resetAllSessionEpochs(): void;
  * Same-epoch repeat calls leave the event untouched.
  */
 export declare function sessionContextHandler(event: any, config: ResolvedConfig): Promise<void>;
+/** `session.hook("prompt")` handler: activate anchors before the model call. */
+export declare function sessionPromptHandler(event: any, config: ResolvedConfig): Promise<{
+    changed: boolean;
+    activatedIds: string[];
+}>;
 /**
  * `session.hook("compaction")` handler. Increments the session epoch and
  * clears seen files, so the very next context hook re-injects the active
@@ -378,12 +1018,24 @@ export declare function sessionContextHandler(event: any, config: ResolvedConfig
 export declare function sessionCompactionHandler(event: any, config: ResolvedConfig): Promise<void>;
 export declare const pendingRecallBlocks: string[];
 export declare const pendingRecallByCall: Map<string, string>;
+/** The files a tool call touches: its one path field, else every file its
+ *  patch text names. */
+export declare function extractFilePaths(args: Record<string, unknown>, altArgs?: Record<string, unknown>, rawPatch?: unknown): string[];
 /**
  * Tool-name extraction for execute.after events. OpenCode V2 passes
  * `event.name`; V1 / Claude / Hermes pass `event.tool` / `event.tool_name`.
  * `event.toolName` is checked first.
  */
 export declare function extractToolName(event: any): string;
+/**
+ * Read this session's active task_id from `.NeuroStrata/active_session.json`
+ * so the plugin can forward it as parent_task_id on candidate submission,
+ * reaching the server-side auto-commit gate (task_id.is_some()) from the live
+ * hook. The session's own entry counts first; without one, a file carrying the
+ * per-session map yields nothing (#517), and a file an older daemon wrote
+ * without the map keeps the top-level task.
+ */
+export declare function readActiveTaskId(projectRoot: string, sessionId?: string | null): string | null;
 export declare function initialize(ctx: any): Promise<void>;
 export declare function handleHookEvent(event: Record<string, unknown>): Promise<Record<string, unknown>>;
 export declare const handleClaudeHookEvent: typeof handleHookEvent;
@@ -398,7 +1050,65 @@ export declare function fetchContextPlan(opts: {
     max_items?: number;
     max_bytes?: number;
     format?: 'json' | 'text';
+    include_code_ast?: boolean;
+    project_root?: string;
 }): Promise<string>;
+/** The handoff excerpt cap; the daemon caps too. */
+export declare const HANDOFF_EXCERPT_MAX = 600;
+/** How long after a Claude `/clear` end its start may claim the pairing. */
+export declare const ENDING_SESSION_MAX_AGE_MS = 30000;
+/**
+ * The last assistant message in a JSONL transcript (Claude Code's
+ * `{type: "assistant", message: {content}}` or Codex's
+ * `{payload: {role: "assistant", content}}`), whitespace folded and cut to
+ * `max` characters. Undefined when there is none or the file is unreadable.
+ */
+export declare function lastAssistantExcerpt(transcriptPath: string | undefined, max?: number): string | undefined;
+/**
+ * The session a starting one replaces, from harness facts only:
+ * - Claude Code: a `clear` start in the same Claude process (`CLAUDE_PID`)
+ *   and folder as a `clear` end recorded within ENDING_SESSION_MAX_AGE_MS
+ *   (Claude runs that end to completion before the start).
+ * - Codex: a `clear` start in the same Codex process
+ *   (`NEUROSTRATA_HARNESS_PID`, set by the runner) and folder as the last
+ *   start seen there; Codex ends the old session only later, so the daemon
+ *   is told it ended (`replacedEnded`).
+ * Any other start replaces nothing.
+ */
+export declare function findReplacedSession(event: Record<string, unknown>, env: Record<string, string | undefined>, state: Record<string, unknown> | null, folder: string, now?: number): {
+    sessionId: string;
+    replacedEnded: boolean;
+    key: string;
+    map: string;
+} | undefined;
+/**
+ * SessionEnd (`end`) and PreCompact (`compact`): asks the daemon to write the
+ * handoff note on the session's tasks, and on `end` to end its claims. A
+ * Claude `/clear` end first records itself under its Claude process, so the
+ * start that follows can take its claims over. Never throws.
+ */
+export declare function writeSessionHandoff(event: Record<string, unknown>, env?: Record<string, string | undefined>): Promise<SessionEventResult | undefined>;
+/**
+ * SessionStart: reports the start, naming the session it replaces when the
+ * harness facts show one (see findReplacedSession). Returns the daemon's
+ * reply, whose `handoffs` the start frame shows. Never throws.
+ */
+export declare function reportSessionStart(event: Record<string, unknown>, env?: Record<string, string | undefined>): Promise<SessionEventResult | undefined>;
+export declare function openCodeSessionReport(event: unknown, folder: string, notOurs: Set<string>): SessionEventBody | undefined;
+/**
+ * Reads OpenCode's event stream (`ctx.event.subscribe()` returns an async
+ * iterable) for the life of the plugin and reports each mapped event. A
+ * stream that ends or fails stops the reports, never the plugin.
+ */
+export declare function watchOpenCodeSessions(stream: unknown, folder: string): Promise<void>;
+/**
+ * A hook runner's lifecycle step, the same on every runner: SessionEnd and
+ * PreCompact report the handoff; SessionStart reports the start and returns
+ * the handoff text its frame shows. Event names match in any case (Copilot
+ * CLI spells them in camelCase). Never throws; '' when there is nothing to
+ * show.
+ */
+export declare function lifecycleHookStep(name: string, event: Record<string, unknown>, env?: Record<string, string | undefined>): Promise<string>;
 export declare function createHarnessPlugin(pluginId?: string, harnessName?: string): {
     id: string;
     name: string;
@@ -412,3 +1122,4 @@ export declare function createHarnessPlugin(pluginId?: string, harnessName?: str
 };
 export declare const plugin: ReturnType<typeof createHarnessPlugin>;
 export default plugin;
+//# sourceMappingURL=index.d.ts.map

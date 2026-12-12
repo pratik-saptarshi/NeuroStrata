@@ -56,8 +56,15 @@ impl AbsPath {
 }
 
 /// Parse `raw` as an absolute path of either platform, or `None` when it is
-/// relative. `.` and `..` components are resolved lexically.
+/// relative. `.` and `..` components are resolved lexically; a `..` at the
+/// top stays at the top, as the operating system reads it.
 fn parse_absolute(raw: &str) -> Option<AbsPath> {
+    parse_absolute_with(raw, false)
+}
+
+/// [`parse_absolute`], refusing (`None`) a path whose `..` climbs above its
+/// root when `refuse_escape` is set.
+fn parse_absolute_with(raw: &str, refuse_escape: bool) -> Option<AbsPath> {
     // POSIX leaves a leading `//` to the system; Linux and macOS read it as
     // `/`. Off Windows only two backslashes (`\\server`) are UNC: that is how
     // a Windows client spells it. Any other pair of leading separators (`//`,
@@ -125,7 +132,9 @@ fn parse_absolute(raw: &str) -> Option<AbsPath> {
         match part {
             "" | "." => {}
             ".." => {
-                parts.pop();
+                if parts.pop().is_none() && refuse_escape {
+                    return None;
+                }
             }
             p => parts.push(p.to_string()),
         }
@@ -156,6 +165,100 @@ pub fn relative_to(path: &str, root: &str) -> Option<String> {
         return None;
     }
     Some(path.parts[root.parts.len()..].join("/"))
+}
+
+/// `path` below `root` by spelling alone, with `/` separators: `""` when the
+/// two are the same path, `None` when `root` does not contain `path`. Unlike
+/// [`relative_to`], the root may be relative, as a CLI walk spells it, and a
+/// `..` that climbs out is refused rather than collapsed: above the top of an
+/// absolute path, or out of a relative root. A relative, empty or `.` root
+/// never contains an absolute or rooted path.
+pub fn relative_lexical(path: &str, root: &str) -> Option<String> {
+    if is_absolute_any(root) {
+        let path = parse_absolute_with(path, true)?;
+        let root = parse_absolute_with(root, true)?;
+        if path.windows != root.windows
+            || path.root != root.root
+            || !path.parts.starts_with(&root.parts)
+        {
+            return None;
+        }
+        return Some(path.parts[root.parts.len()..].join("/"));
+    }
+    if is_absolute_any(path) {
+        return None;
+    }
+    let path = relative_parts(path);
+    let rest = path.strip_prefix(relative_parts(root).as_slice())?;
+    if rest.first().is_some_and(|part| part == "..") {
+        return None;
+    }
+    Some(rest.join("/"))
+}
+
+/// Components of a relative path with `.` dropped and `..` collapsed where
+/// it can be; leading `..` are kept, since they climb out of the start.
+fn relative_parts(raw: &str) -> Vec<String> {
+    let mut parts: Vec<String> = Vec::new();
+    for part in raw.split(['/', '\\']) {
+        match part {
+            "" | "." => {}
+            ".." if parts.last().is_some_and(|top| top != "..") => {
+                parts.pop();
+            }
+            p => parts.push(p.to_string()),
+        }
+    }
+    parts
+}
+
+/// The part of `path` below `root`, for matching its components by name, or
+/// `None` when [`relative_lexical`] says `root` does not contain `path`. When
+/// `root` prefixes `path` component by component, the path keeps its own
+/// components, so on Linux and macOS a `\` inside a file name stays part of
+/// that name. Otherwise (a root spelled `repo/src/..`) the part comes from
+/// [`relative_lexical`] on Windows, and off Windows from the host's own
+/// components with `.` and `..` collapsed, since [`relative_lexical`] reads
+/// `\` as a separator on every host.
+pub fn below_root<'a>(path: &'a Path, root: &Path) -> Option<std::borrow::Cow<'a, Path>> {
+    // Stage 1: the lexical gate decides containment, reading both spellings
+    // with `/` and `\` as separators on every host.
+    let rel = relative_lexical(&path.to_string_lossy(), &root.to_string_lossy())?;
+    // Stage 2: when the spellings already prefix component by component,
+    // keep the caller's own bytes (a `\` inside a file name stays part of it).
+    if let Ok(rest) = path.strip_prefix(root) {
+        return Some(std::borrow::Cow::Borrowed(rest));
+    }
+    // Stage 2 (Windows): the lexical remainder is already in the host's
+    // separator form, so no host round-trip is needed.
+    if cfg!(windows) {
+        return Some(std::borrow::Cow::Owned(PathBuf::from(rel)));
+    }
+    // Stage 3 (non-Windows): the root may have been spelled with `..`
+    // (`repo/src/..`), which only the host's own component collapse can line
+    // up. The lexical gate above already proved containment, so this cannot
+    // escape the root; it only recovers the relative part.
+    collapse_host_components(path)
+        .strip_prefix(collapse_host_components(root))
+        .ok()
+        .map(|rest| std::borrow::Cow::Owned(rest.to_path_buf()))
+}
+
+/// `path` with `.` dropped and `..` collapsed where it can be, by the host's
+/// own components; leading `..` are kept.
+fn collapse_host_components(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut parts: Vec<Component<'_>> = Vec::new();
+    for part in path.components() {
+        match part {
+            Component::CurDir => {}
+            Component::ParentDir if matches!(parts.last(), Some(Component::Normal(_))) => {
+                parts.pop();
+            }
+            other => parts.push(other),
+        }
+    }
+    parts.iter().collect()
 }
 
 /// The host's own form of an absolute path, or `None` when this host would
@@ -249,7 +352,7 @@ fn is_checkout_root(dir: &str) -> bool {
 /// it relative to the checkout); a linked worktree's gitdir holds a
 /// `commondir` file naming the shared directory, a submodule's does not, so a
 /// submodule is its own repository.
-fn common_git_dir(checkout: &str) -> Option<String> {
+pub(crate) fn common_git_dir(checkout: &str) -> Option<String> {
     let checkout = host_path(checkout)?;
     let dot_git = checkout.join(".git");
     if dot_git.is_dir() {
@@ -289,7 +392,7 @@ fn joined(base: &Path, rel: &str) -> String {
 
 /// Whether `a` and `b` name the same location: by spelling, else by their
 /// canonical forms on this host.
-fn same_location(a: &str, b: &str) -> bool {
+pub(crate) fn same_location(a: &str, b: &str) -> bool {
     let lexical = |a: &str, b: &str| matches!((parse_absolute(a), parse_absolute(b)), (Some(a), Some(b)) if a == b);
     if lexical(a, b) {
         return true;
@@ -607,6 +710,11 @@ pub enum RootSource {
     RegistryRoot,
     /// The nearest ancestor holding `.git` (directory or worktree file).
     Marker,
+    /// The root of the project marker (`.NeuroStrata/config.json`) for the
+    /// call's namespace, when it is also the namespace's cached root
+    /// ([`with_marker_spelling`]), matched when its namespace matches the
+    /// caller's.
+    RootConfig,
     /// Absolute, but under no root this namespace knows: left unchanged.
     Outside,
 }
@@ -617,7 +725,9 @@ impl RootSource {
             RootSource::Relative => "relative",
             RootSource::ProjectRoot => "project_root",
             RootSource::RegistryRoot => "registry_root",
+            RootSource::RootConfig => "root_config",
             RootSource::Marker => "marker",
+            RootSource::RootConfig => "root_config",
             RootSource::Outside => "outside",
         }
     }
@@ -732,6 +842,83 @@ pub fn to_project_relative(
             root: None,
             alternates: Vec::new(),
         },
+    }
+}
+
+/// Whether `marker`'s root is `cached_root`, the namespace's cached registry
+/// root. A worktree's root matches in its main checkout's spelling (the
+/// registry caches it that way) or as itself (a root cached at the
+/// worktree), both sides compared canonically, so an alias of the same
+/// folder matches. No cached root, or one missing here, never matches.
+pub fn marker_root_is_cached_root(
+    marker: &crate::root_marker::FoundMarker,
+    cached_root: Option<&str>,
+) -> bool {
+    let Some(cached) = cached_root.and_then(host_path).and_then(|p| canonical(&p)) else {
+        return false;
+    };
+    let mapped = crate::root_marker::in_main_checkout(&marker.root);
+    [mapped, marker.root.clone()]
+        .into_iter()
+        .any(|root| canonical(&root).unwrap_or(root) == cached)
+}
+
+/// [`with_marker_spelling`] after checking that `marker` names
+/// `call_namespace` (ignoring case) and that its root is the cached root
+/// ([`marker_root_is_cached_root`]); in every other case `lookup` comes back
+/// unchanged. Tests use it to state those rules in one call.
+#[cfg(test)]
+pub fn with_root_config(
+    lookup: LookupPath,
+    input: &str,
+    marker: &crate::root_marker::FoundMarker,
+    cached_root: Option<&str>,
+    call_namespace: &str,
+) -> LookupPath {
+    if !marker.config.namespace.eq_ignore_ascii_case(call_namespace)
+        || !marker_root_is_cached_root(marker, cached_root)
+    {
+        return lookup;
+    }
+    with_marker_spelling(lookup, input, marker)
+}
+
+/// Add the project marker's spelling to a file lookup of absolute `input`
+/// (spec 6.2), for a caller that has already checked that `marker` names
+/// the call's namespace (under `server::resolve_namespace`'s case rules)
+/// and that its root is the cached root ([`marker_root_is_cached_root`]).
+/// Unless `lookup` is `Outside` or `Relative`, the path below the marker
+/// root, in its on-disk spelling, becomes `path`, and today's `path` and
+/// `alternates` follow in order. The
+/// marker root is the cached root, so this is a key today's resolution could
+/// already produce for the file; it only stops depending on the caller's
+/// `project_root`. In every other case `lookup` comes back unchanged.
+pub fn with_marker_spelling(
+    lookup: LookupPath,
+    input: &str,
+    marker: &crate::root_marker::FoundMarker,
+) -> LookupPath {
+    if matches!(lookup.source, RootSource::Outside | RootSource::Relative)
+        || !is_absolute_any(input)
+    {
+        return lookup;
+    }
+    let input = follow_parent_components(input);
+    let root = marker.root.to_string_lossy().to_string();
+    let Some(rel) = relative_to_on_disk(&input, &root) else {
+        return lookup;
+    };
+    let path = with_disk_spelling(&input, &root, rel);
+    let mut alternates = vec![lookup.path];
+    alternates.extend(lookup.alternates);
+    let mut seen = std::collections::HashSet::new();
+    seen.insert(crate::parser::ingest::normalize_node_path(&path));
+    alternates.retain(|a| seen.insert(crate::parser::ingest::normalize_node_path(a)));
+    LookupPath {
+        path,
+        source: RootSource::RootConfig,
+        root: Some(root),
+        alternates,
     }
 }
 
@@ -890,7 +1077,10 @@ pub fn lookup_forms(raw: &str, lookup: &LookupPath, known_root: Option<&str>) ->
                 forms.push(joined);
             }
         }
-        RootSource::ProjectRoot | RootSource::RegistryRoot | RootSource::Marker => {
+        RootSource::ProjectRoot
+        | RootSource::RegistryRoot
+        | RootSource::RootConfig
+        | RootSource::Marker => {
             forms.extend(lookup.alternates.iter().cloned());
         }
     }
@@ -1477,6 +1667,7 @@ mod tests {
         let root = canonical(tmp.path()).unwrap().join("example-project");
         std::fs::create_dir_all(root.join(".git")).unwrap();
         std::fs::write(root.join(".git").join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        std::fs::write(root.join(".git").join("config"), "[core]\n\tbare = false\n").unwrap();
         touch(&root.join("src").join("lib.rs"));
         let worktree = root.join(".claude").join("worktrees").join("agent-1");
         touch(&worktree.join("src").join("lib.rs"));
@@ -1511,6 +1702,15 @@ mod tests {
 
     fn s(p: &Path) -> String {
         p.to_string_lossy().to_string()
+    }
+
+    /// Forms are deduplicated by their normalized (`/`) spelling, so on
+    /// Windows a backslash spelling may be stored in its slash form.
+    fn has_form(forms: &[String], want: &str) -> bool {
+        let want = crate::parser::ingest::normalize_node_path(want);
+        forms
+            .iter()
+            .any(|f| crate::parser::ingest::normalize_node_path(f) == want)
     }
 
     fn resolved(path: &str, source: RootSource) -> (String, RootSource) {
@@ -2023,7 +2223,7 @@ mod tests {
             assert_eq!(by_project.lookup.source, RootSource::ProjectRoot);
             assert_eq!(by_project.lookup.path, ".");
             assert!(by_project.forms.iter().any(|f| f == "."));
-            assert!(by_project.forms.iter().any(|f| f == &root_s));
+            assert!(has_form(&by_project.forms, &root_s));
 
             let by_registry =
                 resolve_in_scope_forms(raw, None, Some(&root_s), PathResolutionScope::Prefix)
@@ -2031,14 +2231,14 @@ mod tests {
             assert_eq!(by_registry.lookup.source, RootSource::RegistryRoot);
             assert_eq!(by_registry.lookup.path, ".");
             assert!(by_registry.forms.iter().any(|f| f == "."));
-            assert!(by_registry.forms.iter().any(|f| f == &root_s));
+            assert!(has_form(&by_registry.forms, &root_s));
 
             let by_marker = resolve_in_scope_forms(raw, None, None, PathResolutionScope::Prefix)
                 .expect("prefix equal to checkout root must resolve via .git marker");
             assert_eq!(by_marker.lookup.source, RootSource::Marker);
             assert_eq!(by_marker.lookup.path, ".");
             assert!(by_marker.forms.iter().any(|f| f == "."));
-            assert!(by_marker.forms.iter().any(|f| f == &root_s));
+            assert!(has_form(&by_marker.forms, &root_s));
         }
 
         // Foreign checkout root stays vetoed when a project_root or registry_root is configured.
@@ -2084,7 +2284,7 @@ mod tests {
         let lookup = to_project_relative(&caller, Some(&root_s), None);
         assert_eq!(lookup.path, "src/lib.rs");
         let forms = lookup_forms(&caller, &lookup, Some(&root_s));
-        assert!(forms.iter().any(|f| f == &caller), "{forms:?}");
+        assert!(has_form(&forms, &caller), "{forms:?}");
         assert!(forms.iter().any(|f| f == "src/lib.rs"), "{forms:?}");
         let abs = s(&root.join("src").join("lib.rs"));
         assert!(forms.iter().any(|f| f == &abs), "{forms:?}");
@@ -2339,6 +2539,40 @@ mod tests {
         assert_eq!(main_checkout_root(&s(&wt)), Some(project.clone()));
     }
 
+    /// Unrelated files beside a separate git directory do not make its parent
+    /// a checkout: only Git's own metadata establishes ownership.
+    #[test]
+    fn unrelated_entries_do_not_make_a_parent_the_main_checkout() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = canonical(tmp.path()).unwrap();
+        let data = base.join("data");
+        let common = data.join(".git");
+        std::fs::create_dir_all(&common).unwrap();
+        touch(&data.join("unrelated.txt"));
+        std::fs::write(common.join("config"), "[core]\n\tbare = false\n").unwrap();
+        let wt = base.join("agent-1");
+        link_worktree(&wt, &common.join("worktrees").join("agent-1"));
+
+        assert_eq!(main_checkout_root(&s(&wt)), Some(wt.clone()));
+    }
+
+    /// A main checkout whose working directory holds nothing but `.git` is
+    /// still a checkout when that git directory has Git's own `HEAD` metadata.
+    #[test]
+    fn main_checkout_with_only_dot_git_and_head_is_recognized() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = canonical(tmp.path()).unwrap();
+        let project = base.join("example-project");
+        let common = project.join(".git");
+        std::fs::create_dir_all(&common).unwrap();
+        touch(&common.join("HEAD"));
+        std::fs::write(common.join("config"), "[core]\n\tbare = false\n").unwrap();
+        let wt = base.join("agent-1");
+        link_worktree(&wt, &common.join("worktrees").join("agent-1"));
+
+        assert_eq!(main_checkout_root(&s(&wt)), Some(project.clone()));
+    }
+
     /// `git init --separate-git-dir data/proj/.git sep` + `git worktree add`:
     /// the common directory is `data/proj/.git`, but `data/proj` is no
     /// checkout. The real main checkout `sep` is named nowhere git keeps
@@ -2436,6 +2670,174 @@ mod tests {
             Some(root.clone())
         );
     }
+
+    // ---- the project marker's spelling (spec 6.2) ----
+
+    fn found_marker(root: &Path, namespace: &str) -> crate::root_marker::FoundMarker {
+        crate::root_marker::FoundMarker {
+            root: root.to_path_buf(),
+            config: crate::root_marker::RootConfig::new(namespace),
+            via: crate::root_marker::FoundVia::OwnCheckout,
+        }
+    }
+
+    /// `<tmp>/repo` (a checkout) with `sub/a.rs`; returns (repo, file).
+    fn repo_with_sub_file(tmp: &Path) -> (PathBuf, String) {
+        let repo = dunce::canonicalize(tmp).unwrap().join("repo");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        std::fs::write(repo.join(".git").join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        std::fs::write(repo.join(".git").join("config"), "[core]\n\tbare = false\n").unwrap();
+        std::fs::create_dir_all(repo.join("sub")).unwrap();
+        std::fs::write(repo.join("sub").join("a.rs"), "fn a() {}").unwrap();
+        let file = s(&repo.join("sub").join("a.rs"));
+        (repo, file)
+    }
+
+    #[test]
+    fn deeper_caller_root_also_queries_marker_key() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (repo, file) = repo_with_sub_file(tmp.path());
+        let (repo_s, sub_s) = (s(&repo), s(&repo.join("sub")));
+        let today = to_project_relative(&file, Some(&sub_s), Some(&repo_s));
+        assert_eq!(today.path, "a.rs");
+        let today_forms = lookup_forms(&file, &today, Some(&sub_s));
+
+        // The marker's namespace is matched ignoring case.
+        let marker = found_marker(&repo, "Example-Project");
+        let got = with_root_config(
+            today.clone(),
+            &file,
+            &marker,
+            Some(&repo_s),
+            "example-project",
+        );
+        assert_eq!(got.path, "sub/a.rs");
+        assert_eq!(got.root.as_deref(), Some(repo_s.as_str()));
+        let forms = lookup_forms(&file, &got, Some(&sub_s));
+        assert_eq!(forms[0], "sub/a.rs");
+        // Every spelling today's resolution queried is still queried, in order.
+        assert_eq!(forms[1..].to_vec(), today_forms, "{forms:?}");
+        assert!(forms.contains(&"a.rs".to_string()), "{forms:?}");
+    }
+
+    #[test]
+    fn resolved_from_is_root_config() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (repo, file) = repo_with_sub_file(tmp.path());
+        let repo_s = s(&repo);
+        let today = to_project_relative(&file, None, Some(&repo_s));
+        let got = with_root_config(
+            today,
+            &file,
+            &found_marker(&repo, "ns"),
+            Some(&repo_s),
+            "ns",
+        );
+        assert_eq!(got.source, RootSource::RootConfig);
+        assert_eq!(got.source.as_str(), "root_config");
+        assert_eq!(got.path, "sub/a.rs");
+    }
+
+    #[test]
+    fn existing_marker_wire_value_unchanged() {
+        // `marker` keeps meaning the nearest `.git` ancestor.
+        assert_eq!(RootSource::Marker.as_str(), "marker");
+        let tmp = tempfile::tempdir().unwrap();
+        let (_, file) = repo_with_sub_file(tmp.path());
+        let today = to_project_relative(&file, None, None);
+        assert_eq!(today.source, RootSource::Marker);
+        assert_eq!(today.source.as_str(), "marker");
+    }
+
+    #[test]
+    fn marker_root_differing_from_cache_changes_nothing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (repo, file) = repo_with_sub_file(tmp.path());
+        let sub_s = s(&repo.join("sub"));
+        let marker = found_marker(&repo, "ns");
+        let today = to_project_relative(&file, None, Some(&sub_s));
+        for cached in [Some(sub_s.as_str()), None, Some("/no/such/folder")] {
+            let got = with_root_config(today.clone(), &file, &marker, cached, "ns");
+            assert_eq!(got, today, "cached {cached:?}");
+        }
+    }
+
+    #[test]
+    fn other_namespace_marker_changes_nothing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (repo, file) = repo_with_sub_file(tmp.path());
+        let (repo_s, sub_s) = (s(&repo), s(&repo.join("sub")));
+        let today = to_project_relative(&file, Some(&sub_s), Some(&repo_s));
+        let got = with_root_config(
+            today.clone(),
+            &file,
+            &found_marker(&repo, "other"),
+            Some(&repo_s),
+            "ns",
+        );
+        assert_eq!(got, today);
+    }
+
+    #[test]
+    fn outside_relative_prefix_unchanged() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (repo, _) = repo_with_sub_file(tmp.path());
+        let repo_s = s(&repo);
+        let marker = found_marker(&repo, "ns");
+
+        let relative = to_project_relative("sub/a.rs", None, Some(&repo_s));
+        let got = with_root_config(relative.clone(), "sub/a.rs", &marker, Some(&repo_s), "ns");
+        assert_eq!(got, relative);
+
+        let outside = LookupPath {
+            path: file_in_other_place(tmp.path()),
+            source: RootSource::Outside,
+            root: None,
+            alternates: Vec::new(),
+        };
+        let input = outside.path.clone();
+        let got = with_root_config(outside.clone(), &input, &marker, Some(&repo_s), "ns");
+        assert_eq!(got, outside);
+
+        // Prefix lookups never go through the marker: a folder below the
+        // cached root resolves relative to it, as before.
+        let forms = prefix_lookup_forms(&s(&repo.join("sub")), None, Some(&repo_s)).unwrap();
+        assert_eq!(forms[0], "sub", "{forms:?}");
+    }
+
+    fn file_in_other_place(tmp: &Path) -> String {
+        let other = dunce::canonicalize(tmp).unwrap().join("elsewhere");
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::write(other.join("b.rs"), "").unwrap();
+        s(&other.join("b.rs"))
+    }
+
+    #[test]
+    fn worktree_marker_root_matches_its_main_checkout_cache() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (repo, _) = repo_with_sub_file(tmp.path());
+        let admin = repo.join(".git").join("worktrees").join("wt");
+        std::fs::create_dir_all(&admin).unwrap();
+        std::fs::write(admin.join("commondir"), "../..\n").unwrap();
+        let wt = dunce::canonicalize(tmp.path()).unwrap().join("wt");
+        std::fs::create_dir_all(wt.join("sub")).unwrap();
+        std::fs::write(wt.join(".git"), format!("gitdir: {}\n", s(&admin))).unwrap();
+        std::fs::write(wt.join("sub").join("a.rs"), "").unwrap();
+        let file = s(&wt.join("sub").join("a.rs"));
+
+        let repo_s = s(&repo);
+        let marker = crate::root_marker::FoundMarker {
+            via: crate::root_marker::FoundVia::MainCheckout,
+            ..found_marker(&wt, "ns")
+        };
+        assert!(marker_root_is_cached_root(&marker, Some(&repo_s)));
+        // A root cached at the worktree itself matches too.
+        assert!(marker_root_is_cached_root(&marker, Some(&s(&wt))));
+        let today = to_project_relative(&file, None, Some(&repo_s));
+        let got = with_root_config(today, &file, &marker, Some(&repo_s), "ns");
+        assert_eq!(got.source, RootSource::RootConfig);
+        assert_eq!(got.path, "sub/a.rs");
+    }
     /// A directory symlink followed by `..` must resolve on disk before the
     /// parent is collapsed; lexical normalization searches the link's parent.
     #[test]
@@ -2445,6 +2847,7 @@ mod tests {
         let root = base.join("root");
         std::fs::create_dir_all(root.join(".git")).unwrap();
         std::fs::write(root.join(".git").join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        std::fs::write(root.join(".git").join("config"), "[core]\n\tbare = false\n").unwrap();
         std::fs::create_dir_all(root.join("src")).unwrap();
         let link = base.join("shortcut");
         if !dir_link(&root.join("src"), &link) {
@@ -2485,12 +2888,32 @@ mod tests {
             common.join("config"),
             format!(
                 "[core]\n\tbare = false # harmless\n\tworktree = {}\\#1 ; trailing\n",
-                s(&base.join("sep"))
+                // `\` is an escape in a Git config value, so spell the
+                // Windows path with `/`.
+                s(&base.join("sep")).replace('\\', "/")
             ),
         )
         .unwrap();
         assert_eq!(main_checkout_root(&s(&wt)), Some(escaped.clone()));
         std::fs::write(common.join("config"), "[core]\n\tbare = true # yes\n").unwrap();
+        assert_eq!(main_checkout_root(&s(&wt)), Some(wt.clone()));
+    }
+
+    /// A commented `bare = true` is true: a bare repo with a `.git` common dir
+    /// must not lend its parent to a linked worktree as a main checkout.
+    #[test]
+    fn commented_core_bare_true_is_still_bare() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = canonical(tmp.path()).unwrap();
+        let project = base.join("bare-project");
+        let common = project.join(".git");
+        std::fs::create_dir_all(&common).unwrap();
+        std::fs::write(common.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        touch(&project.join("unrelated.txt"));
+        std::fs::write(common.join("config"), "[core]\n\tbare = true # comment\n").unwrap();
+        let wt = base.join("wt");
+        link_worktree(&wt, &common.join("worktrees").join("wt"));
+
         assert_eq!(main_checkout_root(&s(&wt)), Some(wt.clone()));
     }
 
@@ -2535,6 +2958,34 @@ mod tests {
         assert_eq!(main_checkout_root(&s(&wt)), Some(sep.clone()));
     }
 
+    /// An included config's `core.bare = true` is the effective value: a
+    /// top-level `bare = false` must not make the common dir's parent a main
+    /// checkout.
+    #[test]
+    fn included_core_bare_true_overrides_the_top_level_value() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = canonical(tmp.path()).unwrap();
+        let project = base.join("bare-project");
+        let common = project.join(".git");
+        std::fs::create_dir_all(&common).unwrap();
+        std::fs::write(common.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        touch(&project.join("unrelated.txt"));
+        let inc = base.join("included-config");
+        std::fs::write(&inc, "[core]\n\tbare = true\n").unwrap();
+        std::fs::write(
+            common.join("config"),
+            format!(
+                "[core]\n\tbare = false\n[include]\n\tpath = {}\n",
+                s(&inc).replace('\\', "/")
+            ),
+        )
+        .unwrap();
+        let wt = base.join("wt");
+        link_worktree(&wt, &common.join("worktrees").join("wt"));
+
+        assert_eq!(main_checkout_root(&s(&wt)), Some(wt.clone()));
+    }
+
     /// A checkout holding only its `.git` is still the main checkout; a
     /// common `.git` dropped beside unrelated data is not a checkout.
     #[test]
@@ -2558,5 +3009,102 @@ mod tests {
         let wt2 = base.join("wt2");
         link_worktree(&wt2, &data_common.join("worktrees").join("wt2"));
         assert_eq!(main_checkout_root(&s(&wt2)), Some(wt2.clone()));
+    }
+
+    #[test]
+    fn relative_lexical_absolute_roots() {
+        let rel = |p, r| relative_lexical(p, r);
+        assert_eq!(rel("/r/src/lib.rs", "/r"), Some("src/lib.rs".into()));
+        assert_eq!(rel("/r", "/r/"), Some(String::new()));
+        assert_eq!(rel("/other/x", "/r"), None);
+        // `..` resolved lexically inside the path and in the root.
+        assert_eq!(rel("/r/src/../lib.rs", "/r"), Some("lib.rs".into()));
+        assert_eq!(rel("/r/a/x.rs", "/r/a/src/.."), Some("x.rs".into()));
+        // A `..` that climbs out is refused, even above the top.
+        assert_eq!(rel("/r/src/../../outside.rs", "/r"), None);
+        assert_eq!(rel("/../etc/passwd", "/"), None);
+        // Drive letters fold; the Win32 verbatim prefix is dropped.
+        assert_eq!(
+            rel(r"c:\repo\src\a.rs", r"C:\repo"),
+            Some("src/a.rs".into())
+        );
+        assert_eq!(rel(r"\\?\C:\repo\a.rs", r"C:\repo"), Some("a.rs".into()));
+        // A rooted path without a drive is not under a UNC root.
+        assert_eq!(
+            rel(r"\server\share\repo\src\lib.rs", r"\\server\share\repo"),
+            None
+        );
+        assert_eq!(
+            rel(r"\\server\share\repo\src\lib.rs", r"\\server\share\repo"),
+            Some("src/lib.rs".into())
+        );
+        // An absolute root never contains a relative path.
+        assert_eq!(rel("src/lib.rs", "/r"), None);
+    }
+
+    #[test]
+    fn relative_lexical_relative_roots() {
+        let rel = |p, r| relative_lexical(p, r);
+        assert_eq!(rel("src/lib.rs", "src"), Some("lib.rs".into()));
+        assert_eq!(rel("./src/lib.rs", "."), Some("src/lib.rs".into()));
+        assert_eq!(rel("src/lib.rs", ""), Some("src/lib.rs".into()));
+        assert_eq!(rel("src", "src"), Some(String::new()));
+        assert_eq!(
+            rel("../other/src/a.rs", "../other"),
+            Some("src/a.rs".into())
+        );
+        assert_eq!(rel("lib/a.rs", "src"), None);
+        // A relative root never contains an absolute or rooted path.
+        assert_eq!(rel("/tmp/r/src/lib.rs", "."), None);
+        assert_eq!(rel(r"\tmp\x", "."), None);
+        // A `..` that climbs out of the root is refused.
+        assert_eq!(rel("../x.rs", "."), None);
+        assert_eq!(rel("src/../../x.rs", "src"), None);
+    }
+
+    #[test]
+    fn below_root_keeps_the_paths_own_components_when_the_root_prefixes_it() {
+        let root = Path::new("/r");
+        assert_eq!(
+            below_root(Path::new("/r/src/lib.rs"), root).as_deref(),
+            Some(Path::new("src/lib.rs"))
+        );
+        assert_eq!(below_root(Path::new("/other/x"), root), None);
+        assert_eq!(below_root(Path::new("/r/../../etc/passwd"), root), None);
+        // A root spelled with `..`: the part comes from the lexical rule.
+        assert_eq!(
+            below_root(
+                Path::new("/x/build/repo/src/lib.rs"),
+                Path::new("/x/build/repo/src/..")
+            ),
+            Some(std::borrow::Cow::Owned(PathBuf::from("src/lib.rs")))
+        );
+    }
+
+    /// On Linux and macOS `\` is an ordinary file name character: the part
+    /// below the root keeps `vendor\module.rs` as one component.
+    #[cfg(not(windows))]
+    #[test]
+    fn below_root_keeps_a_backslash_inside_a_unix_file_name() {
+        let below = below_root(Path::new(r"/r/src/vendor\module.rs"), Path::new("/r")).unwrap();
+        assert_eq!(below.components().count(), 2);
+    }
+
+    /// The same holds when the root is spelled with `..`, absolute or
+    /// relative, where the root no longer prefixes the path as written.
+    #[cfg(not(windows))]
+    #[test]
+    fn below_root_keeps_a_backslash_in_a_unix_name_under_a_dotdot_root() {
+        for (path, root) in [
+            (r"/r/src/a\target", "/r/src/.."),
+            (r"r/src/a\target", "r/src/.."),
+        ] {
+            let below = below_root(Path::new(path), Path::new(root)).unwrap();
+            assert_eq!(below.as_ref(), Path::new(r"src/a\target"), "{root}");
+        }
+        assert_eq!(
+            below_root(Path::new("r/x"), Path::new("r/src/..")).as_deref(),
+            Some(Path::new("x"))
+        );
     }
 }

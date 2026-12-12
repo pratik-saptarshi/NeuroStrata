@@ -2,18 +2,18 @@
 
 #![allow(dead_code)]
 
-#[path = "../../src/context/model.rs"]
-mod model;
-#[path = "../../src/context/source.rs"]
-mod source;
 #[path = "../../src/context/freshness.rs"]
 mod freshness;
+#[path = "../../src/context/model.rs"]
+mod model;
 #[path = "../../src/context/plan.rs"]
 mod plan;
 #[path = "../../src/context/render.rs"]
 mod render;
 #[path = "../../src/context/service.rs"]
 mod service;
+#[path = "../../src/context/source.rs"]
+mod source;
 
 use model::{ContextPlan, ContextRequest, Degradation, EgressPolicy, SourceIdentity};
 use service::ContextService;
@@ -63,7 +63,13 @@ fn plan_with_items_dedups_budgets_and_truncates() {
         mk("i4", "content-4"),
     ];
     // Dedup by id/content leaves 3 items; max_items=2 truncates further.
-    let plan = service.plan_with_items(&request, candidates, plan::Budget::from(10_000usize), 2);
+    let plan = service.plan_with_items(
+        &request,
+        Vec::new(),
+        candidates,
+        plan::Budget::from(10_000usize),
+        2,
+    );
     assert_eq!(plan.items.len(), 2);
     assert_eq!(plan.items[0].id, "i1");
     assert_eq!(plan.items[1].id, "i3");
@@ -72,7 +78,13 @@ fn plan_with_items_dedups_budgets_and_truncates() {
 
     // A tight budget starves expensive items instead of half-delivering them.
     let candidates = vec![mk("big", &"x".repeat(1000)), mk("small", "tiny")];
-    let plan = service.plan_with_items(&request, candidates, plan::Budget::from(30usize), 10);
+    let plan = service.plan_with_items(
+        &request,
+        Vec::new(),
+        candidates,
+        plan::Budget::from(30usize),
+        10,
+    );
     assert_eq!(plan.items.len(), 1);
     assert_eq!(plan.items[0].id, "small");
     assert!(plan.truncation); // the out-of-budget item counts as dropped
@@ -80,7 +92,10 @@ fn plan_with_items_dedups_budgets_and_truncates() {
 
 #[test]
 fn source_resolve_sets_relative_path() {
-    let id = source::resolve("src/lib.rs", std::env::temp_dir().to_string_lossy().as_ref());
+    let id = source::resolve(
+        "src/lib.rs",
+        std::env::temp_dir().to_string_lossy().as_ref(),
+    );
     assert_eq!(id.relative_path, "src/lib.rs");
 }
 
@@ -99,8 +114,18 @@ fn freshness_changed_hash() {
 fn plan_dedups_and_budgets() {
     use model::ContextItem;
     let items = vec![
-        ContextItem { id: "a".into(), memory_type: "rule".into(), content: "hello".into(), freshness: None },
-        ContextItem { id: "a".into(), memory_type: "rule".into(), content: "hello2".into(), freshness: None },
+        ContextItem {
+            id: "a".into(),
+            memory_type: "rule".into(),
+            content: "hello".into(),
+            freshness: None,
+        },
+        ContextItem {
+            id: "a".into(),
+            memory_type: "rule".into(),
+            content: "hello2".into(),
+            freshness: None,
+        },
     ];
     let out = plan::rank_dedup_budget(items, 1000usize);
     assert_eq!(out.len(), 1);

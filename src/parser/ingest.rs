@@ -33,7 +33,8 @@ use tree_sitter::{Parser, Query, StreamingIterator};
 // functions through the path they already use.
 pub use crate::parser::generation::{
     exact_target_match, exact_target_match_fallible, exact_target_spellings, generation_key,
-    generation_scoped_id, ingest_version, logical_path_of, sha256_hex, split_scoped_id, symbol_id,
+    generation_scoped_id, ingest_version, is_stored_plain_target, is_unpinned_own_target,
+    logical_path_of, own_namespace_path, sha256_hex, split_scoped_id, symbol_id, unpinned_target,
     NAMESPACE_SEPARATOR,
 };
 
@@ -60,93 +61,81 @@ pub const SKIPPED_DIRS: &[&str] = &[
     ".idea",
     ".vscode",
     "coverage",
+    // Daemon-owned session/plugin state (session_queries.json,
+    // active_session.json, harness plugins). The daemon writes these after
+    // every MCP call; ingesting them makes the freshness watcher mark its own
+    // root dirty and re-ingest on each debounce (issue #355).
+    ".NeuroStrata",
 ];
 
 /// Shared eligibility predicate: would a normal ingest walk consider this
 /// path eligible? Skipped directories and database/transient store artifacts
 /// are rejected; only paths inside the registered root survive.
 pub fn is_ingest_eligible_path(path: &Path, root: &Path) -> bool {
-    if !is_within(path, root) {
+    eligible_path(path, root, || is_regular_file(path))
+}
+
+/// Is this path a regular file, as the ingest walk sees it?
+/// `symlink_metadata`: the walk never ingests a symlink, so a link named
+/// `build` that points at a file must not count as a file either.
+pub fn is_regular_file(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|m| m.is_file())
+}
+
+/// The same check for a path the watcher knows was a file before it went
+/// away: a removal the backend labelled as a file, or a rename's old path
+/// whose destination is a regular file. The path is gone, so the filesystem
+/// cannot say what it was; the event can. A deleted file named `build` is then judged as a file, while
+/// a removal of unknown kind keeps the gone-path-is-a-folder rule.
+pub fn is_ingest_eligible_removed_file(path: &Path, root: &Path) -> bool {
+    eligible_path(path, root, || true)
+}
+
+fn eligible_path(path: &Path, root: &Path, is_file: impl FnOnce() -> bool) -> bool {
+    // Only the part below the root counts: a project that itself sits under
+    // a folder named `build` or `target` is still ingested. A path outside
+    // the root, or one whose `..` climbs out of it, has no such part.
+    let Some(below) = crate::paths::below_root(path, root) else {
         return false;
-    }
-    if path_is_in_skipped_dir(path) {
+    };
+    if path_is_in_skipped_dir(&below, is_file) {
         return false;
     }
     !is_store_artifact(path)
 }
 
-/// Lexical root containment that copes with relative roots (CLI-style) as well
-/// as absolute ones, without touching the filesystem. Component-aware: interior
-/// `.`/`..` are resolved, and a path whose `..` escapes its root is rejected.
-fn is_within(path: &Path, root: &Path) -> bool {
-    let Some(path_norm) = normalize_lexical(path) else {
-        return false;
-    };
-    let Some(root_norm) = normalize_lexical(root) else {
-        return false;
-    };
-
-    if root_norm.is_empty() || root_norm == "." {
-        // A relative, empty, or "." root never authorizes absolute paths.
-        return !path.is_absolute() && !path_norm.is_empty();
-    }
-    if path.is_absolute() != root.is_absolute() {
-        // A relative root does not authorize absolute paths.
-        return false;
-    }
-    path_norm == root_norm || path_norm.starts_with(&format!("{}/", root_norm))
-}
-
-/// Component-aware lexical normalization: resolves interior `.` and `..`,
-/// returns `None` when a `..` escapes the start of the path.
-fn normalize_lexical(path: &Path) -> Option<String> {
-    let s = path.to_string_lossy().replace('\\', "/");
-    let absolute = s.starts_with('/');
-    let mut parts: Vec<String> = Vec::new();
-    for comp in s.split('/') {
-        if comp.is_empty() || comp == "." {
-            continue;
-        }
-        if comp == ".." {
-            if absolute {
-                if parts.pop().is_none() {
-                    // `..` past the root is an escape.
-                    return None;
-                }
+/// `is_file` is asked only when the last component matches a skipped name.
+fn path_is_in_skipped_dir(path: &Path, is_file: impl FnOnce() -> bool) -> bool {
+    // Compare whole components with the host's own separators. A Unix filename
+    // may legitimately contain backslashes (`src\vendor\module.rs` is one file,
+    // not a path inside `vendor`), while `Path` on Windows already exposes both
+    // `\` and `/` as components. Components also cover the case where the path
+    // IS the skipped directory (a watched/ingested `.../target` node), which a
+    // `/name/` substring test misses. Windows filesystems are case-insensitive.
+    let is_skipped = |component: std::path::Component| {
+        let std::path::Component::Normal(name) = component else {
+            return false;
+        };
+        let name = name.to_string_lossy();
+        SKIPPED_DIRS.iter().any(|skip_dir| {
+            if cfg!(windows) {
+                name.eq_ignore_ascii_case(skip_dir)
             } else {
-                match parts.last() {
-                    Some(top) if top != ".." => {
-                        parts.pop();
-                    }
-                    _ => parts.push("..".to_string()),
-                }
+                &*name == *skip_dir
             }
-        } else {
-            parts.push(comp.to_string());
-        }
-    }
-    let joined = if absolute {
-        format!("/{}", parts.join("/"))
-    } else {
-        parts.join("/")
+        })
     };
-    Some(joined)
-}
-
-fn path_is_in_skipped_dir(path: &Path) -> bool {
-    let path_str = path.to_string_lossy().to_string();
-    for skip_dir in SKIPPED_DIRS {
-        let skip_pattern = format!("/{}/", skip_dir);
-        let skip_start = format!("{}/", skip_dir);
-        let skip_exact = format!("./{}", skip_dir);
-        if path_str.contains(&skip_pattern)
-            || path_str.starts_with(&skip_start)
-            || path_str == skip_exact
-        {
-            return true;
-        }
-    }
-    false
+    let mut components = path.components();
+    // The skip list names folders: a file called `build` or `out` is kept. A
+    // path that is gone (a watcher remove event) still counts as a folder, so
+    // deleting `target/` does not start an ingest.
+    // Hidden names (`.env`, `.git`, `.venv`) keep the folder rule even as
+    // files: the walk skips hidden entries, so an event for one could only
+    // start an ingest that never adds it.
+    let last_is_skipped = components.next_back().is_some_and(|last| {
+        is_skipped(last) && (last.as_os_str().to_string_lossy().starts_with('.') || !is_file())
+    });
+    last_is_skipped || components.any(is_skipped)
 }
 
 fn is_store_artifact(path: &Path) -> bool {
@@ -273,7 +262,19 @@ pub fn node_id_for(root: &Path, path: &Path) -> String {
     // the same shape a rule names when it says "src/lib.rs" -- rather than the
     // lib.rs that stripping the ingest root would leave.
     let relative = if path.is_relative() {
-        path.to_path_buf()
+        if root.is_absolute() {
+            // A relative walk under a marker-pinned root: the root is the
+            // marker's absolute folder, the path the walk's relative spelling.
+            // Resolve the path through the working directory so the key is
+            // relative to the marker root, which is where lookups start.
+            let absolute = std::env::current_dir().unwrap_or_default().join(path);
+            absolute
+                .strip_prefix(root)
+                .map(|p| p.to_path_buf())
+                .unwrap_or_else(|_| path.to_path_buf())
+        } else {
+            path.to_path_buf()
+        }
     } else {
         // Absolute: relative to the root being ingested. This used to try the
         // process's working directory first, which made an id depend on where
@@ -1378,6 +1379,52 @@ fn replay_processed_entry(
     Ok(())
 }
 
+/// Folder the stored node keys are relative to. A marker pinning an ancestor
+/// of the walk root can supply that root, but only when it is the namespace's
+/// cached root: `server::marker_use` applies marker spelling to lookups only
+/// in that case, so a marker root that differs from the cached one would make
+/// every key unreachable. Marker discovery needs an absolute path (relative
+/// paths find no marker), while the returned root stays in the walk's own
+/// spelling so a relative walk keeps producing relative keys.
+fn key_root_for_ingest(
+    dir_path: &Path,
+    namespace: &str,
+    cached_root: Option<&str>,
+) -> std::path::PathBuf {
+    let absolute = if dir_path.is_absolute() {
+        dir_path.to_path_buf()
+    } else {
+        std::env::current_dir().unwrap_or_default().join(dir_path)
+    };
+    match crate::root_marker::find_root_marker(&absolute) {
+        Ok(Some(found))
+            if found.config.namespace.eq_ignore_ascii_case(namespace)
+                && crate::paths::marker_root_is_cached_root(&found, cached_root) =>
+        {
+            // `marker_dir()` maps a linked worktree back to the main checkout,
+            // but the walker yields paths in the worktree's own spelling. Keep
+            // that spelling: a relative walk must strip a relative root, and
+            // an absolute one an absolute root, or the key becomes absolute.
+            let root = found.root;
+            if !absolute.starts_with(&root) {
+                return dir_path.to_path_buf();
+            }
+            if dir_path.is_absolute() {
+                root
+            } else {
+                match std::env::current_dir() {
+                    Ok(cwd) => match root.strip_prefix(&cwd) {
+                        Ok(rel) if !rel.as_os_str().is_empty() => rel.to_path_buf(),
+                        _ => root,
+                    },
+                    Err(_) => root,
+                }
+            }
+        }
+        _ => dir_path.to_path_buf(),
+    }
+}
+
 /// Blocking producer: walks the directory tree, reads files, parses ASTs,
 /// and streams owned results through `tx`. Runs on the blocking thread pool
 /// so filesystem I/O never stalls the async runtime.
@@ -1391,6 +1438,7 @@ fn run_producer(
     prev_file_map: std::collections::HashMap<String, String>,
     force_reparse: bool,
     observer: Option<std::sync::Arc<dyn IngestObserver>>,
+    cached_root: Option<String>,
 ) -> anyhow::Result<(
     std::collections::HashSet<String>,
     std::collections::HashMap<String, String>,
@@ -1408,6 +1456,7 @@ fn run_producer(
         std::collections::HashMap::new();
     let mut raw_imports: std::collections::HashMap<String, Vec<String>> =
         std::collections::HashMap::new();
+    let key_root = key_root_for_ingest(&dir_path, &namespace, cached_root.as_deref());
 
     let walker = WalkBuilder::new(&dir_path).build();
 
@@ -1450,13 +1499,13 @@ fn run_producer(
                 .to_string()
         };
 
-        let node_path = node_id_for(&dir_path, path);
+        let node_path = node_id_for(&key_root, path);
 
         let parent_id = if path == dir_path {
             None
         } else if let Some(p) = path.parent() {
-            if p == dir_path || p.strip_prefix(&dir_path).is_ok() {
-                let p_str = node_id_for(&dir_path, p);
+            if p == key_root || p.strip_prefix(&key_root).is_ok() {
+                let p_str = node_id_for(&key_root, p);
                 if p_str != "." && p_str != "" && p_str != node_path {
                     Some(p_str)
                 } else {
@@ -1939,6 +1988,67 @@ async fn run_consumer(
     })
 }
 
+/// Record a refused or failed ingest on the registry. `enrichment_start` has
+/// already marked the run as running, so every early return after it must fail
+/// the run explicitly or the registry keeps reporting it as active until the
+/// stale-lock timeout.
+async fn fail_enrichment(
+    vector_store: &Arc<dyn VectorStore>,
+    embedder: &Arc<dyn Embedder>,
+    namespace: &str,
+    holder: &str,
+    error: &str,
+) {
+    if let Err(fail) = crate::registry::enrichment_fail_owned(
+        vector_store,
+        Some(embedder),
+        namespace,
+        "ingest",
+        error,
+        Some(holder),
+    )
+    .await
+    {
+        tracing::warn!("enrichment registry update failed: {fail}");
+    }
+}
+
+/// Publish through the store's atomic conditional seam when it has one.
+/// Backends that cannot implement compare-and-swap keep working through the
+/// unconditional generation methods: their fallback is safe for one writer and
+/// is documented as such, while a concurrent publisher needs the CAS override.
+async fn publish_for_ingest(
+    vector_store: &Arc<dyn VectorStore>,
+    namespace: &str,
+    source_key: &str,
+    expected: u64,
+    expected_version: u64,
+    target: u64,
+    pending: bool,
+    fallback_displaced: u64,
+) -> anyhow::Result<Option<(u64, u64)>> {
+    if vector_store.supports_atomic_publication().await {
+        vector_store
+            .publish_generation_cas_versioned(
+                namespace,
+                source_key,
+                expected,
+                expected_version,
+                target,
+                pending,
+            )
+            .await
+    } else {
+        // A backend without a CAS publishes unconditionally. It is safe only
+        // for one writer, but its rollback must use the same seam or the
+        // failed generation stays active with unrepaired edges.
+        vector_store
+            .publish_generation(namespace, source_key, target)
+            .await?;
+        Ok(Some((fallback_displaced, 0)))
+    }
+}
+
 pub async fn ingest_directory(
     dir_path: &Path,
     schema: &ParserSchema,
@@ -1948,6 +2058,18 @@ pub async fn ingest_directory(
     observer: Option<Arc<dyn IngestObserver>>,
     node_set: &[String],
 ) -> anyhow::Result<()> {
+    // Reserved destinations are refused before anything else happens: before
+    // the node-set normalization, the directory probe, the previous-generation
+    // read, any embedding work, or `begin_generation`. A namespace that belongs
+    // to the internal staging machinery must never be treated as a project, and
+    // the ordering is what keeps the refusal free.
+    if crate::traits::is_reserved_ingest_destination(namespace) {
+        anyhow::bail!(
+            "ingest destination uses the reserved internal staging namespace '{}'; choose a different namespace",
+            namespace
+        );
+    }
+
     // Normalize node_set: sorted + deduped (C2 deterministic contract).
     let node_set: Vec<String> = {
         let mut v = node_set.to_vec();
@@ -1988,6 +2110,29 @@ pub async fn ingest_directory(
         Err(e) => {
             tracing::warn!("enrichment registry update failed: {e}");
         }
+    }
+    // A process killed after publication but before relinking leaves the
+    // pointer live with its declared edges missing. Complete that relink
+    // before this ingest stages new rows; stores without a pending marker
+    // return 0. Warn-first: a recovery failure must not strand later ingests.
+    let mut recovery_failed = false;
+    if let Err(e) = vector_store
+        .recover_pending_relink(namespace, &source_key)
+        .await
+    {
+        if e.to_string().contains("lease provenance") {
+            // A lookalike owner shares the derived pointer key but not the
+            // lease. Staging here would later overwrite the real owner's
+            // pointer and generation state: refuse before any staging.
+            let message =
+                format!("refusing to ingest namespace '{namespace}' source '{source_key}': {e}");
+            fail_enrichment(&vector_store, &embedder, namespace, &source_key, &message).await;
+            return Err(anyhow::anyhow!(message));
+        }
+        recovery_failed = true;
+        tracing::warn!(
+            "could not finish a relink left pending by a crash in namespace '{namespace}': {e}"
+        );
     }
     let source_identity = crate::context::model::SourceIdentity {
         worktree_id,
@@ -2128,6 +2273,9 @@ pub async fn ingest_directory(
     // blocking thread, streaming owned results through the channel.
     let prev_file_map_clone = prev_file_map.clone();
     let observer_clone = observer.clone();
+    let cached_root = crate::registry::cached_project_root(&vector_store, namespace)
+        .await
+        .unwrap_or(None);
     let producer = tokio::task::spawn_blocking(move || {
         run_producer(
             dir_path_owned,
@@ -2139,6 +2287,7 @@ pub async fn ingest_directory(
             prev_file_map_clone,
             force_reparse,
             observer_clone,
+            cached_root,
         )
     });
 
@@ -2285,6 +2434,15 @@ pub async fn ingest_directory(
                 None => continue,
             };
             if gen != prev_gen {
+                continue;
+            }
+            // A row whose path key is not one the current walk produces
+            // belongs to an older key scheme (the same file ingested from a
+            // subdirectory before a marker pinned keys to its root). The
+            // producer re-stages that file under the current key, so carrying
+            // the old id too would leave a duplicate, stale path here.
+            let key_path = tail.split('#').next().unwrap_or(&tail);
+            if !current_paths.contains(key_path) {
                 continue;
             }
             // The row's `location` is the file it came from (stamped at
@@ -2604,33 +2762,132 @@ pub async fn ingest_directory(
         .await;
     }
 
-    // Atomically flip the active pointer onto this generation. Only now are its
-    // nodes reachable; the previous generation remains as history.
-    if let Err(e) = if unchanged {
-        Ok(())
+    // Publish with one compare-and-flip. The generation this pointer actually
+    // held is returned by the same write turn that flips it, so a stale
+    // publisher cannot overwrite a newer tree and the rollback target is the
+    // generation this publication displaced, not one read earlier.
+    //
+    // `None` covers an unchanged ingest (no pointer move) and a first publish
+    // (the displaced generation is 0): neither has a prior tree to restore.
+    // The stamp returned by the flip is this publication's identity: a later
+    // rollback must match it, not just the generation number it displaced.
+    let (displaced_generation, publication_stamp) = if unchanged {
+        (None, 0)
     } else {
-        vector_store
-            .publish_generation(namespace, &source_key, generation)
-            .await
-    } {
-        // Publication failed: abort the staged generation so its rows do not
-        // leak as orphaned staging (same cleanup as the failure branch above).
-        if let Err(abort) = vector_store
-            .abort_generation(namespace, &source_key, generation)
-            .await
-        {
-            eprintln!(
-                "Failed to abort staging generation {} of namespace {}: {}",
-                generation, namespace, abort
-            );
-        }
-        return Err(anyhow::anyhow!(
-            "stored the nodes of namespace {} but could not make generation {} active: {}",
+        // The expectation is the generation this ingest staged FROM, captured
+        // before staging. Rereading the pointer here would let a concurrent
+        // publication that landed after the snapshot become the expectation,
+        // so a stale publisher would be accepted over the newer tree.
+        let expected = prev_gen;
+        match publish_for_ingest(
+            &vector_store,
             namespace,
+            &source_key,
+            expected,
+            0,
             generation,
-            e
-        ));
-    }
+            true,
+            prev_gen,
+        )
+        .await
+        {
+            Ok(Some((displaced, stamp))) => (Some(displaced), stamp),
+            Ok(None) => {
+                // A newer ingest published first. Our staged snapshot is
+                // stale: abort it and leave the newer tree live.
+                if let Err(abort) = vector_store
+                    .abort_generation(namespace, &source_key, generation)
+                    .await
+                {
+                    eprintln!(
+                        "Failed to abort staging generation {} of namespace {}: {}",
+                        generation, namespace, abort
+                    );
+                }
+                let message = format!(
+                    "stored the nodes of namespace {} but generation {} is stale: a newer generation published first, so the staged nodes were discarded and the newer tree left active",
+                    namespace, generation
+                );
+                fail_enrichment(&vector_store, &embedder, namespace, &source_key, &message).await;
+                return Err(anyhow::anyhow!(message));
+            }
+            Err(e) => {
+                // The pointer flip may have committed before the call failed
+                // (a staging-row delete or the client deadline can fail after
+                // the write). Aborting generation N while it is active clears
+                // the pointer and leaves readers with no tree. Reconcile first:
+                // only a confirmed-unpublished generation may be aborted.
+                let mut note: String;
+                match vector_store.active_generation(namespace, &source_key).await {
+                    Ok(active) if active == generation => {
+                        match publish_for_ingest(
+                            &vector_store,
+                            namespace,
+                            &source_key,
+                            generation,
+                            0,
+                            prev_gen,
+                            true,
+                            generation,
+                        )
+                        .await
+                        {
+                            Ok(Some(_)) => {
+                                note = format!(
+                                    "; publication had committed, so the pointer was restored to generation {prev_gen} with relink recovery pending before the failed generation was discarded"
+                                );
+                                if let Err(abort) = vector_store
+                                    .abort_generation(namespace, &source_key, generation)
+                                    .await
+                                {
+                                    note.push_str(&format!(
+                                        "; could not discard staging generation {generation}: {abort}"
+                                    ));
+                                }
+                            }
+                            Ok(None) => {
+                                note = "; a newer generation owns the pointer, so neither it nor the failed generation was touched".to_string();
+                            }
+                            Err(restore) => {
+                                note = format!(
+                                    "; could not restore generation {prev_gen}: {restore}; the active pointer was left intact"
+                                );
+                            }
+                        }
+                    }
+                    Ok(active) if active == expected => {
+                        note = format!(
+                            "; the pointer still names the expected generation {expected}, so the failed generation was discarded"
+                        );
+                        if let Err(abort) = vector_store
+                            .abort_generation(namespace, &source_key, generation)
+                            .await
+                        {
+                            note.push_str(&format!(
+                                "; could not discard staging generation {generation}: {abort}"
+                            ));
+                        }
+                    }
+                    Ok(active) => {
+                        note = format!(
+                            "; generation {active} is active, so neither it nor generation {generation} was touched"
+                        );
+                    }
+                    Err(status) => {
+                        note = format!(
+                            "; the active generation could not be read ({status}), so generation {generation} was not aborted"
+                        );
+                    }
+                }
+                let message = format!(
+                    "stored the nodes of namespace {} but could not make generation {} active: {}{}",
+                    namespace, generation, e, note
+                );
+                fail_enrichment(&vector_store, &embedder, namespace, &source_key, &message).await;
+                return Err(anyhow::anyhow!(message));
+            }
+        }
+    };
 
     // A rule is not rewritten just because its file came back, so replay what
     // the memories still declare now that the nodes they point at are the
@@ -2638,16 +2895,226 @@ pub async fn ingest_directory(
     //
     // A failure here fails the ingest rather than warning about it: reporting
     // success would hand back a graph whose rules reach none of their code.
-    let linked = vector_store
-        .relink_edges(namespace, &source_key)
-        .await
-        .map_err(|e| {
-        anyhow::anyhow!(
-            "stored the nodes of namespace {} but could not relink the edges its memories declare, so rules do not reach their code; ingest again to retry: {}",
-            namespace,
-            e
-        )
-    })?;
+    // The new generation is already live at this point, so failing loudly is
+    // not enough: roll the pointer back to the captured generation and abort
+    // the generation whose edges could not be rebuilt.
+    let linked = match vector_store.relink_edges(namespace, &source_key).await {
+        Ok(linked) => linked,
+        Err(relink_error) => {
+            if unchanged {
+                // The pointer never moved and the unchanged active generation
+                // still serves the tree. The staging generation was discarded
+                // when `unchanged` was detected; repeat the abort so a failed
+                // first discard cannot leak its rows or its staging marker.
+                let cleanup = vector_store
+                    .abort_generation(namespace, &source_key, generation)
+                    .await;
+                let cleanup_note = match cleanup {
+                    Ok(()) => format!("discarded staging generation {generation}"),
+                    Err(e) => format!("could not discard staging generation {generation}: {e}"),
+                };
+                let message = anyhow::anyhow!(
+                    "namespace {} is unchanged since active generation {prev_gen} but could not relink the edges its memories declare, so rules do not reach their code; the unchanged active generation {prev_gen} is untouched and its staging generation was never published; cleanup: {}; relink error: {}",
+                    namespace,
+                    cleanup_note,
+                    relink_error
+                );
+                fail_enrichment(
+                    &vector_store,
+                    &embedder,
+                    namespace,
+                    &source_key,
+                    &format!("{message}"),
+                )
+                .await;
+                return Err(message);
+            }
+            // A relink whose write timed out may still commit in its blocking
+            // worker. When it did, the edges it wrote belong to the generation
+            // we are about to abandon, so the restored generation must be
+            // relinked before rollback can be reported complete.
+            // An inconclusive status probe (deadline, lock still held by the
+            // timed-out relink worker) cannot be read as "did not commit".
+            // Treat it as uncertain and leave recovery pending on the restored
+            // tree instead of handing back edges that may never be reconciled.
+            let relink_committed = match vector_store
+                .relink_committed_for(namespace, &source_key, generation)
+                .await
+            {
+                Ok(committed) => committed,
+                Err(status_error) => {
+                    tracing::warn!(
+                        "could not determine whether generation {generation} relinked ({status_error}); treating it as committed so the restored generation keeps its recovery marker"
+                    );
+                    true
+                }
+            };
+            match displaced_generation {
+                Some(displaced) if displaced > 0 => {
+                    // Restore only while this ingest's published generation is
+                    // still active and only to the generation this publication
+                    // actually displaced. Keep its pending marker when an
+                    // earlier recovery failed, so a later ingest retries the
+                    // relink the crashed process could not finish.
+                    match publish_for_ingest(
+                        &vector_store,
+                        namespace,
+                        &source_key,
+                        generation,
+                        publication_stamp,
+                        displaced,
+                        recovery_failed || relink_committed,
+                        generation,
+                    )
+                    .await
+                    {
+                        Ok(Some((_, restore_stamp))) => {
+                            let mut relink_note = String::new();
+                            if relink_committed {
+                                match vector_store.relink_edges(namespace, &source_key).await {
+                                    Ok(_) => {
+                                        relink_note =
+                                            format!("; relinked restored generation {displaced}")
+                                    }
+                                    Err(e) => {
+                                        // The restored generation still needs
+                                        // recovery: leave a matching marker on it.
+                                        match publish_for_ingest(
+                                            &vector_store,
+                                            namespace,
+                                            &source_key,
+                                            displaced,
+                                            restore_stamp,
+                                            displaced,
+                                            true,
+                                            displaced,
+                                        )
+                                        .await
+                                        {
+                                            Ok(Some(_)) => {}
+                                            Ok(None) => relink_note.push_str(&format!(
+                                                "; could not mark restored generation {displaced} pending: a newer generation owns the pointer"
+                                            )),
+                                            Err(mark_error) => relink_note.push_str(&format!(
+                                                "; could not mark restored generation {displaced} pending: {mark_error}"
+                                            )),
+                                        }
+                                        relink_note.push_str(&format!(
+                                            "; could not relink restored generation {displaced}: {e}"
+                                        ));
+                                    }
+                                }
+                            }
+                            // The pointer is back on the displaced generation,
+                            // so this abort only deletes the failed rows.
+                            let abort = vector_store
+                                .abort_generation(namespace, &source_key, generation)
+                                .await;
+                            let abort_note = match abort {
+                                Ok(()) => format!("aborted generation {generation}"),
+                                Err(e) => format!("could not abort generation {generation}: {e}"),
+                            };
+                            let message = anyhow::anyhow!(
+                                "stored the nodes of namespace {} but could not relink the edges its memories declare, so rules do not reach their code; rollback restored generation {}; {}{}; relink error: {}",
+                                namespace,
+                                displaced,
+                                abort_note,
+                                relink_note,
+                                relink_error
+                            );
+                            fail_enrichment(
+                                &vector_store,
+                                &embedder,
+                                namespace,
+                                &source_key,
+                                &format!("{message}"),
+                            )
+                            .await;
+                            return Err(message);
+                        }
+                        Ok(None) => {
+                            // Another ingest owns the pointer now. Aborting
+                            // would clear a generation that is not ours, so
+                            // leave both the pointer and its tree intact.
+                            let message = anyhow::anyhow!(
+                                "stored the nodes of namespace {} but could not relink the edges its memories declare, so rules do not reach their code; a newer generation is active so stale rollback target {} was left untouched and generation {} was not aborted; relink error: {}",
+                                namespace,
+                                displaced,
+                                generation,
+                                relink_error
+                            );
+                            fail_enrichment(
+                                &vector_store,
+                                &embedder,
+                                namespace,
+                                &source_key,
+                                &format!("{message}"),
+                            )
+                            .await;
+                            return Err(message);
+                        }
+                        Err(restore_error) => {
+                            // Restore failed, so the pointer may still name
+                            // generation N. Aborting N clears the active
+                            // pointer and leaves every reader with no tree.
+                            let message = anyhow::anyhow!(
+                                "stored the nodes of namespace {} but could not relink the edges its memories declare, so rules do not reach their code; could not restore generation {}: {}; generation {} was not aborted so its active pointer stays intact; relink error: {}",
+                                namespace,
+                                displaced,
+                                restore_error,
+                                generation,
+                                relink_error
+                            );
+                            fail_enrichment(
+                                &vector_store,
+                                &embedder,
+                                namespace,
+                                &source_key,
+                                &format!("{message}"),
+                            )
+                            .await;
+                            return Err(message);
+                        }
+                    }
+                }
+                _ => {
+                    // No prior generation (a first ingest, or a namespace an
+                    // earlier failed first ingest emptied): there is nothing
+                    // to restore. Abort the generation just published, which
+                    // also clears the pointer, so the documented post-failure
+                    // state is "no active generation (0) and no nodes from
+                    // the failed generation" -- never a live tree without
+                    // edges.
+                    let abort = vector_store
+                        .abort_generation(namespace, &source_key, generation)
+                        .await;
+                    let abort_note = match abort {
+                        Ok(()) => format!(
+                            "aborted generation {generation}; no previous generation existed, so the namespace has no active generation (0) and none of generation {generation}'s nodes remain"
+                        ),
+                        Err(e) => format!(
+                            "could not abort generation {generation}: {e}; the namespace may still serve generation {generation} without its rule edges"
+                        ),
+                    };
+                    let message = anyhow::anyhow!(
+                        "stored the nodes of namespace {} but could not relink the edges its memories declare, so rules do not reach their code; rollback with no prior generation to restore: {}; relink error: {}",
+                        namespace,
+                        abort_note,
+                        relink_error
+                    );
+                    fail_enrichment(
+                        &vector_store,
+                        &embedder,
+                        namespace,
+                        &source_key,
+                        &format!("{message}"),
+                    )
+                    .await;
+                    return Err(message);
+                }
+            }
+        }
+    };
     println!(
         "Relinked {} declared edges in namespace {}",
         linked, namespace
@@ -2657,7 +3124,7 @@ pub async fn ingest_directory(
     }
 
     // Cache project_root into the registry row (best-effort) for hook hygiene.
-    crate::registry::cache_project_root(
+    crate::registry::cache_project_root_unless_marked(
         &vector_store,
         Some(&embedder),
         namespace,
@@ -2977,6 +3444,24 @@ mod tests {
         }
     }
 
+    /// Counts embeddings so a test can prove a refused ingest never reached
+    /// the embedding stage.
+    struct CountingEmbedder {
+        calls: std::sync::atomic::AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl Embedder for CountingEmbedder {
+        async fn embed(&self, _text: &str) -> anyhow::Result<Vec<f32>> {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(vec![0.0; 4])
+        }
+
+        fn dimensions(&self) -> usize {
+            4
+        }
+    }
+
     struct FailingEmbedder;
 
     #[async_trait::async_trait]
@@ -2988,6 +3473,98 @@ mod tests {
         fn dimensions(&self) -> usize {
             4
         }
+    }
+
+    /// A namespace that belongs to the internal staging machinery is refused
+    /// as the very first thing ingest does: no walk, no embedding, no
+    /// generation, and no change to rows already in it (issue #417).
+    #[tokio::test]
+    async fn reserved_ingest_destinations_are_rejected_before_staging_or_embedding() {
+        let tmp = std::env::temp_dir().join(format!("ns-reserved-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp).expect("create temp dir");
+        std::fs::write(tmp.join("planted.rs"), "fn planted() {}").expect("write planted file");
+
+        let db = std::env::temp_dir().join(format!("ns-reserved-db-{}", uuid::Uuid::new_v4()));
+        let concrete =
+            Arc::new(crate::store::LadybugStore::for_testing(&db, 4).expect("open temp database"));
+        let store: Arc<dyn VectorStore> = concrete.clone();
+        let reserved = "__neurostrata_ingest_stage__probe";
+        store.init(reserved).await.expect("create the schema");
+
+        let seed_id = qualified_id(reserved, "seeded.rs");
+        store
+            .upsert(
+                reserved,
+                &seed_id,
+                vec![0.0; 4],
+                MemoryPayload {
+                    content: "Path: seeded.rs".to_string(),
+                    user_id: "auto-ingestor".to_string(),
+                    memory_type: "file".to_string(),
+                    agent_name: None,
+                    location: "seeded.rs".to_string(),
+                    location_lines: String::new(),
+                    metadata: serde_json::json!({}),
+                },
+            )
+            .await
+            .expect("seed a row in the reserved namespace");
+
+        let embedder = Arc::new(CountingEmbedder {
+            calls: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let schema =
+            ParserSchema::load(include_str!("../schema.json")).expect("shipped schema parses");
+        let error = ingest_directory(
+            &tmp,
+            &schema,
+            embedder.clone(),
+            store.clone(),
+            reserved,
+            None,
+            &[],
+        )
+        .await
+        .expect_err("a reserved destination is refused");
+
+        assert!(
+            error
+                .to_string()
+                .contains("ingest destination uses the reserved internal staging namespace"),
+            "the refusal names the reserved staging namespace: {error}"
+        );
+        assert_eq!(
+            embedder.calls.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "refusal happens before any embedding work"
+        );
+        assert_eq!(
+            store
+                .active_generation(reserved, &source_key_for(&tmp))
+                .await
+                .expect("read"),
+            0,
+            "refusal leaves the active pointer untouched"
+        );
+        assert!(
+            concrete
+                .staging_generations_for_test(reserved)
+                .await
+                .expect("read staging rows")
+                .is_empty(),
+            "refusal happens before any generation is allocated: begin_generation could stage without moving the active pointer"
+        );
+        assert!(
+            store
+                .get(reserved, &seed_id)
+                .await
+                .expect("read seeded row")
+                .is_some(),
+            "the refusal leaves rows already in the namespace untouched"
+        );
+
+        std::fs::remove_dir_all(&tmp).ok();
+        std::fs::remove_dir_all(&db).ok();
     }
 
     #[tokio::test]
@@ -3091,6 +3668,222 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&tmp);
         let _ = std::fs::remove_dir_all(&db);
+    }
+
+    /// In a linked worktree the marker folder is spelled in the worktree,
+    /// while `marker_dir()` maps it back to the main checkout. Keys must be
+    /// stripped against the walk's own spelling or they become absolute.
+    #[test]
+    fn key_root_for_linked_worktree_uses_the_worktree_spelling() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = dunce::canonicalize(tmp.path()).unwrap();
+        let repo = base.join("repo");
+        let src_main = repo.join("src");
+        std::fs::create_dir_all(repo.join(".git/worktrees/wt")).unwrap();
+        std::fs::write(repo.join(".git/worktrees/wt/commondir"), "../..\n").unwrap();
+        // A linked worktree's common dir counts as a checkout only with HEAD
+        // (paths::main_checkout_of_common); without it no marker is found.
+        std::fs::write(repo.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        std::fs::create_dir_all(src_main.join(".NeuroStrata")).unwrap();
+        std::fs::write(
+            src_main.join(".NeuroStrata/config.json"),
+            r#"{"version":1,"namespace":"test-ns"}"#,
+        )
+        .unwrap();
+        let wt = base.join("wt");
+        let src_wt = wt.join("src");
+        let nested_wt = src_wt.join("lib");
+        std::fs::create_dir_all(&nested_wt).unwrap();
+        std::fs::create_dir_all(src_main.join("lib")).unwrap();
+        std::fs::write(wt.join(".git"), "gitdir: ../repo/.git/worktrees/wt\n").unwrap();
+
+        let pinned_wt = dunce::canonicalize(&src_wt).unwrap();
+        assert_eq!(
+            key_root_for_ingest(&nested_wt, "test-ns", Some(&pinned_wt.to_string_lossy())),
+            src_wt,
+            "a nested ingest must key from the marker folder in the worktree's own spelling"
+        );
+        // A cached root that disagrees with the marker must not move the keys
+        // onto a root path lookups do not use.
+        assert_eq!(
+            key_root_for_ingest(&nested_wt, "test-ns", Some(&repo.to_string_lossy())),
+            nested_wt,
+            "a marker that is not the cached root must not key from the marker"
+        );
+    }
+
+    /// A marker pins the repo root; ingesting only its `src/` subfolder must
+    /// still key nodes from the pinned root, or absolute lookups that start
+    /// from the cached root can never reach them.
+    #[tokio::test]
+    async fn subdirectory_ingest_keys_nodes_from_the_marked_root() {
+        let tmp = std::env::temp_dir().join(format!("ns-subdir-key-{}", uuid::Uuid::new_v4()));
+        let repo = tmp.join("repo");
+        let src = repo.join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        std::fs::create_dir_all(repo.join(".NeuroStrata")).unwrap();
+        std::fs::write(
+            repo.join(".NeuroStrata").join("config.json"),
+            r#"{"version":1,"namespace":"test-ns"}"#,
+        )
+        .unwrap();
+        std::fs::write(src.join("lib.rs"), "pub fn x() {}\n").unwrap();
+
+        let db = tmp.join("db");
+        let store: Arc<dyn VectorStore> =
+            Arc::new(crate::store::LadybugStore::for_testing(&db, 4).expect("open temp database"));
+        store.init("test-ns").await.unwrap();
+        let pinned = dunce::canonicalize(&repo).unwrap();
+        crate::registry::cache_project_root(
+            &store,
+            Some(&(Arc::new(ZeroEmbedder) as Arc<dyn Embedder>)),
+            "test-ns",
+            &pinned.to_string_lossy(),
+        )
+        .await;
+        let schema =
+            ParserSchema::load(include_str!("../schema.json")).expect("shipped schema parses");
+        ingest_directory(
+            &dunce::canonicalize(&src).unwrap(),
+            &schema,
+            Arc::new(ZeroEmbedder),
+            store.clone(),
+            "test-ns",
+            None,
+            &[],
+        )
+        .await
+        .expect("ingest succeeds");
+
+        let locations: Vec<String> = store
+            .list("test-ns", None, None)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|row| row.payload.location)
+            .collect();
+        assert!(
+            locations.iter().any(|p| p == "src/lib.rs"),
+            "expected a root-relative key, got {locations:?}"
+        );
+        assert!(
+            !locations.iter().any(|p| p == "lib.rs"),
+            "an ingest-folder-relative key is unreachable from the pinned root: {locations:?}"
+        );
+    }
+
+    /// A relative walk under an absolute marker root must key from that root,
+    /// or lookups started at the marker cannot reach the stored node.
+    #[test]
+    fn a_relative_walk_under_an_absolute_marker_root_keys_from_the_marker() {
+        let cwd = std::env::current_dir().unwrap();
+        assert_eq!(
+            node_id_for(&cwd, std::path::Path::new("./src/lib.rs")),
+            "src/lib.rs",
+            "the walk's relative spelling must resolve through cwd to the marker root"
+        );
+    }
+
+    /// A marker above a cached subfolder is not used for key spelling: path
+    /// lookups still start at the cached root, so keys must agree with it.
+    /// Re-ingesting after the cache moves to the marker root must not leave
+    /// the obsolete subfolder-relative keys behind (carry-forward skip).
+    #[tokio::test]
+    async fn ingest_follows_the_cached_root_and_drops_obsolete_keys_on_reingest() {
+        let tmp = std::env::temp_dir().join(format!("ns-key-scheme-{}", uuid::Uuid::new_v4()));
+        let repo = tmp.join("repo");
+        let src = repo.join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        std::fs::create_dir_all(repo.join(".NeuroStrata")).unwrap();
+        std::fs::write(
+            repo.join(".NeuroStrata").join("config.json"),
+            r#"{"version":1,"namespace":"test-ns"}"#,
+        )
+        .unwrap();
+        std::fs::write(src.join("lib.rs"), "pub fn x() {}\n").unwrap();
+
+        let db = tmp.join("db");
+        let store: Arc<dyn VectorStore> =
+            Arc::new(crate::store::LadybugStore::for_testing(&db, 4).expect("open temp database"));
+        store.init("test-ns").await.unwrap();
+        let schema =
+            ParserSchema::load(include_str!("../schema.json")).expect("shipped schema parses");
+        let embedder: Arc<dyn Embedder> = Arc::new(ZeroEmbedder);
+        let pinned_repo = dunce::canonicalize(&repo).unwrap();
+        let pinned_src = dunce::canonicalize(&src).unwrap();
+
+        // Cached root disagrees with the marker: keys must be relative to the
+        // cached subfolder, not to the marker root.
+        crate::registry::cache_project_root(
+            &store,
+            Some(&embedder),
+            "test-ns",
+            &pinned_src.to_string_lossy(),
+        )
+        .await;
+        ingest_directory(
+            &pinned_src,
+            &schema,
+            embedder.clone(),
+            store.clone(),
+            "test-ns",
+            None,
+            &[],
+        )
+        .await
+        .expect("first ingest succeeds");
+
+        let locations = || async {
+            store
+                .list("test-ns", None, None)
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|row| row.payload.location)
+                .collect::<Vec<_>>()
+        };
+        let first = locations().await;
+        assert!(
+            first.iter().any(|p| p == "lib.rs"),
+            "mismatched cached root must key from it: {first:?}"
+        );
+        assert!(
+            !first.iter().any(|p| p == "src/lib.rs"),
+            "the marker root is not the cached root, so its spelling is not used: {first:?}"
+        );
+
+        // Move the cached root to the marker root and re-ingest unchanged
+        // files: keys become root-relative and the old keys must not linger.
+        crate::registry::cache_project_root(
+            &store,
+            Some(&embedder),
+            "test-ns",
+            &pinned_repo.to_string_lossy(),
+        )
+        .await;
+        ingest_directory(
+            &pinned_src,
+            &schema,
+            embedder.clone(),
+            store.clone(),
+            "test-ns",
+            None,
+            &[],
+        )
+        .await
+        .expect("second ingest succeeds");
+
+        let second = locations().await;
+        assert!(
+            second.iter().any(|p| p == "src/lib.rs"),
+            "now the marker root is cached: {second:?}"
+        );
+        assert!(
+            !second.iter().any(|p| p == "lib.rs"),
+            "carry-forward must not keep the obsolete subfolder key: {second:?}"
+        );
     }
 
     #[tokio::test]
@@ -3234,6 +4027,553 @@ mod tests {
 
         std::fs::remove_dir_all(&worktree_a).ok();
         std::fs::remove_dir_all(&worktree_b).ok();
+        std::fs::remove_dir_all(&db).ok();
+    }
+
+    #[tokio::test]
+    async fn a_rule_keeps_its_file_across_reingest_and_worktrees() {
+        // A rule saved while worktree A's generation is published must name
+        // its file without that generation, so it is still found after A is
+        // re-ingested and from worktree B.
+        use crate::traits::GraphRead;
+        let worktree_a = std::env::temp_dir().join(format!("ns-plain-a-{}", uuid::Uuid::new_v4()));
+        let worktree_b = std::env::temp_dir().join(format!("ns-plain-b-{}", uuid::Uuid::new_v4()));
+        for root in [&worktree_a, &worktree_b] {
+            std::fs::create_dir_all(root.join("src")).expect("create worktree");
+            std::fs::write(root.join("src/hello.rs"), "fn main() {}").expect("write hello");
+            std::fs::write(root.join("src/other.rs"), "fn other() {}").expect("write other");
+        }
+        let db = std::env::temp_dir().join(format!("ns-plain-db-{}", uuid::Uuid::new_v4()));
+        let ladybug =
+            Arc::new(crate::store::LadybugStore::for_testing(&db, 4).expect("open temp database"));
+        let store: Arc<dyn VectorStore> = ladybug.clone();
+        store.init("ns").await.expect("create the schema");
+        let schema =
+            ParserSchema::load(include_str!("../schema.json")).expect("shipped schema parses");
+        let ingest = |root: std::path::PathBuf| {
+            let schema = schema.clone();
+            let store = store.clone();
+            async move {
+                ingest_directory(
+                    &root,
+                    &schema,
+                    Arc::new(ZeroEmbedder),
+                    store,
+                    "ns",
+                    None,
+                    &[],
+                )
+                .await
+                .expect("worktree ingests");
+            }
+        };
+
+        ingest(worktree_a.clone()).await;
+        store
+            .upsert(
+                "ns",
+                "rule-hello",
+                vec![0.0; 4],
+                crate::traits::MemoryPayload {
+                    content: "hello.rs keeps main tiny".to_string(),
+                    user_id: "agent".to_string(),
+                    memory_type: "rule".to_string(),
+                    agent_name: None,
+                    location: String::new(),
+                    location_lines: String::new(),
+                    metadata: serde_json::json!({
+                        "governs": ["src/hello.rs"],
+                        "valid_from": 1_700_000_000,
+                    }),
+                },
+            )
+            .await
+            .expect("rule saved");
+        let (_, saved) = store.get("ns", "rule-hello").await.unwrap().unwrap();
+        assert_eq!(
+            saved.metadata["governs"],
+            serde_json::json!(["ns::src/hello.rs"]),
+            "the stored target names no generation"
+        );
+
+        ingest(worktree_b.clone()).await;
+        std::fs::write(worktree_a.join("src/other.rs"), "fn other() { loop {} }").unwrap();
+        ingest(worktree_a.clone()).await;
+        assert!(
+            store
+                .active_generation("ns", &source_key_for(&worktree_a))
+                .await
+                .unwrap()
+                > 1,
+            "worktree A published a newer generation"
+        );
+
+        let kind_from = |root: &std::path::PathBuf| {
+            let ladybug = ladybug.clone();
+            let source = source_key_for(root);
+            async move {
+                let hits = ladybug
+                    .memories_for_file(
+                        "ns",
+                        Some(&source),
+                        "src/hello.rs",
+                        None,
+                        false,
+                        &[],
+                        &[],
+                        20,
+                    )
+                    .await
+                    .expect("graph read succeeds");
+                hits.into_iter()
+                    .find(|h| h.id == "rule-hello")
+                    .unwrap_or_else(|| panic!("the rule is found for src/hello.rs from {source}"))
+                    .match_kind
+            }
+        };
+        // A's re-ingest relinked the plain target to A's new generation.
+        assert_eq!(
+            kind_from(&worktree_a).await,
+            crate::traits::GraphMatchKind::ExactFile,
+            "the relinked edge makes the rule an exact file match from A"
+        );
+        // B's ingest relinked the plain target to B's node and A's later
+        // re-ingest leaves that edge in place, so B also gets an exact match.
+        assert_eq!(
+            kind_from(&worktree_b).await,
+            crate::traits::GraphMatchKind::ExactFile,
+            "B's relink bound the plain target to B's node"
+        );
+
+        std::fs::remove_dir_all(&worktree_a).ok();
+        std::fs::remove_dir_all(&worktree_b).ok();
+        std::fs::remove_dir_all(&db).ok();
+    }
+
+    #[tokio::test]
+    async fn a_rule_saved_while_two_worktrees_are_published_reaches_both() {
+        // Both worktrees are published before the rule is saved, so the path
+        // is held by two generations of one namespace when the rule is written.
+        use crate::traits::{GraphMatchKind, GraphRead};
+        let worktree_a = std::env::temp_dir().join(format!("ns-two-a-{}", uuid::Uuid::new_v4()));
+        let worktree_b = std::env::temp_dir().join(format!("ns-two-b-{}", uuid::Uuid::new_v4()));
+        for root in [&worktree_a, &worktree_b] {
+            std::fs::create_dir_all(root.join("src")).expect("create worktree");
+            std::fs::write(root.join("src/hello.rs"), "fn main() {}").expect("write hello");
+            std::fs::write(root.join("src/other.rs"), "fn other() {}").expect("write other");
+        }
+        let db = std::env::temp_dir().join(format!("ns-two-db-{}", uuid::Uuid::new_v4()));
+        let ladybug =
+            Arc::new(crate::store::LadybugStore::for_testing(&db, 4).expect("open temp database"));
+        let store: Arc<dyn VectorStore> = ladybug.clone();
+        store.init("ns").await.expect("create the schema");
+        let schema =
+            ParserSchema::load(include_str!("../schema.json")).expect("shipped schema parses");
+        let ingest = |root: std::path::PathBuf| {
+            let schema = schema.clone();
+            let store = store.clone();
+            async move {
+                ingest_directory(
+                    &root,
+                    &schema,
+                    Arc::new(ZeroEmbedder),
+                    store,
+                    "ns",
+                    None,
+                    &[],
+                )
+                .await
+                .expect("worktree ingests");
+            }
+        };
+        let kind_from = |root: &std::path::PathBuf| {
+            let ladybug = ladybug.clone();
+            let source = source_key_for(root);
+            async move {
+                ladybug
+                    .memories_for_file(
+                        "ns",
+                        Some(&source),
+                        "src/hello.rs",
+                        None,
+                        false,
+                        &[],
+                        &[],
+                        20,
+                    )
+                    .await
+                    .expect("graph read succeeds")
+                    .into_iter()
+                    .find(|h| h.id == "rule-hello")
+                    .map(|h| h.match_kind)
+            }
+        };
+
+        ingest(worktree_a.clone()).await;
+        ingest(worktree_b.clone()).await;
+        let gen_a = store
+            .active_generation("ns", &source_key_for(&worktree_a))
+            .await
+            .unwrap();
+        let gen_b = store
+            .active_generation("ns", &source_key_for(&worktree_b))
+            .await
+            .unwrap();
+        assert!(gen_b > gen_a, "B is the newest published worktree");
+
+        store
+            .upsert(
+                "ns",
+                "rule-hello",
+                vec![0.0; 4],
+                crate::traits::MemoryPayload {
+                    content: "hello.rs keeps main tiny".to_string(),
+                    user_id: "agent".to_string(),
+                    memory_type: "rule".to_string(),
+                    agent_name: None,
+                    location: String::new(),
+                    location_lines: String::new(),
+                    metadata: serde_json::json!({
+                        "governs": ["src/hello.rs"],
+                        "valid_from": 1_700_000_000,
+                    }),
+                },
+            )
+            .await
+            .expect("rule saved");
+        let (_, saved) = store.get("ns", "rule-hello").await.unwrap().unwrap();
+        let before = (kind_from(&worktree_a).await, kind_from(&worktree_b).await);
+
+        std::fs::write(worktree_a.join("src/other.rs"), "fn other() { loop {} }").unwrap();
+        ingest(worktree_a.clone()).await;
+        let after = (kind_from(&worktree_a).await, kind_from(&worktree_b).await);
+
+        let observed = format!(
+            "stored governs {}, before A re-ingest (A, B) {before:?}, after {after:?}",
+            saved.metadata["governs"]
+        );
+        // The write-time index lists one row per logical path (the newest
+        // generation), so the bare path resolves and is stored unpinned.
+        assert_eq!(
+            saved.metadata["governs"],
+            serde_json::json!(["ns::src/hello.rs"]),
+            "{observed}"
+        );
+        // The write binds the newest generation only (B); A finds the rule
+        // through the declaration.
+        assert_eq!(
+            before,
+            (
+                Some(GraphMatchKind::MetadataFallback),
+                Some(GraphMatchKind::ExactFile)
+            ),
+            "{observed}"
+        );
+        // A's re-ingest binds A's new node and leaves B's edge in place.
+        assert_eq!(
+            after,
+            (
+                Some(GraphMatchKind::ExactFile),
+                Some(GraphMatchKind::ExactFile)
+            ),
+            "{observed}"
+        );
+
+        std::fs::remove_dir_all(&worktree_a).ok();
+        std::fs::remove_dir_all(&worktree_b).ok();
+        std::fs::remove_dir_all(&db).ok();
+    }
+
+    /// A memory payload for the plain-target tests below.
+    fn plain_target_payload(
+        memory_type: &str,
+        metadata: serde_json::Value,
+    ) -> crate::traits::MemoryPayload {
+        crate::traits::MemoryPayload {
+            content: format!("{memory_type} about a file"),
+            user_id: "agent".to_string(),
+            memory_type: memory_type.to_string(),
+            agent_name: None,
+            location: String::new(),
+            location_lines: String::new(),
+            metadata,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_rule_saved_beside_a_pre_generation_row_binds_the_active_node() {
+        // A store upgraded from before generations still holds `ns::src/a.rs`
+        // as a row of its own. The rule's stored target has that spelling, but
+        // its edge must reach the active generation's node, not the old row.
+        use crate::traits::{GraphMatchKind, GraphRead};
+        let root = std::env::temp_dir().join(format!("ns-legacy-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(root.join("src")).expect("create worktree");
+        std::fs::write(root.join("src/a.rs"), "fn a() {}").expect("write a");
+        let db = std::env::temp_dir().join(format!("ns-legacy-db-{}", uuid::Uuid::new_v4()));
+        let ladybug =
+            Arc::new(crate::store::LadybugStore::for_testing(&db, 4).expect("open temp database"));
+        let store: Arc<dyn VectorStore> = ladybug.clone();
+        store.init("ns").await.expect("create the schema");
+        let schema =
+            ParserSchema::load(include_str!("../schema.json")).expect("shipped schema parses");
+        ingest_directory(
+            &root,
+            &schema,
+            Arc::new(ZeroEmbedder),
+            store.clone(),
+            "ns",
+            None,
+            &[],
+        )
+        .await
+        .expect("worktree ingests");
+        let source = source_key_for(&root);
+        let generation = store.active_generation("ns", &source).await.unwrap();
+        let active_node = format!("ns::{generation}::src/a.rs");
+        assert!(store.get("ns", &active_node).await.unwrap().is_some());
+
+        let mut legacy = plain_target_payload("file", serde_json::json!({}));
+        legacy.user_id = "auto-ingestor".to_string();
+        store
+            .upsert("ns", "ns::src/a.rs", vec![0.0; 4], legacy)
+            .await
+            .expect("legacy row written");
+        assert!(
+            store.get("ns", "ns::src/a.rs").await.unwrap().is_some(),
+            "precondition: the pre-generation row exists under its own id"
+        );
+
+        store
+            .upsert(
+                "ns",
+                "rule-a",
+                vec![0.0; 4],
+                plain_target_payload("rule", serde_json::json!({ "governs": ["src/a.rs"] })),
+            )
+            .await
+            .expect("rule saved");
+        let (_, saved) = store.get("ns", "rule-a").await.unwrap().unwrap();
+        assert_eq!(
+            saved.metadata["governs"],
+            serde_json::json!(["ns::src/a.rs"])
+        );
+
+        let hit = ladybug
+            .memories_for_file("ns", Some(&source), "src/a.rs", None, false, &[], &[], 20)
+            .await
+            .expect("graph read succeeds")
+            .into_iter()
+            .find(|h| h.id == "rule-a")
+            .map(|h| (h.match_kind, h.explanation));
+        assert_eq!(
+            hit.as_ref().map(|(kind, _)| *kind),
+            Some(GraphMatchKind::ExactFile),
+            "the GOVERNS edge reaches {active_node}, not the pre-generation row: {hit:?}"
+        );
+
+        std::fs::remove_dir_all(&root).ok();
+        std::fs::remove_dir_all(&db).ok();
+    }
+
+    #[tokio::test]
+    async fn a_rule_naming_a_file_only_the_older_worktree_holds_links_at_save() {
+        // Two worktrees are published and only the older one holds the file.
+        // The write resolves the path to the older worktree's node; the edge
+        // must form at save time, since `related_to` has no metadata fallback.
+        use crate::traits::{GraphMatchKind, GraphRead};
+        let worktree_a = std::env::temp_dir().join(format!("ns-old-a-{}", uuid::Uuid::new_v4()));
+        let worktree_b = std::env::temp_dir().join(format!("ns-old-b-{}", uuid::Uuid::new_v4()));
+        for root in [&worktree_a, &worktree_b] {
+            std::fs::create_dir_all(root.join("src")).expect("create worktree");
+            std::fs::write(root.join("src/hello.rs"), "fn main() {}").expect("write hello");
+        }
+        std::fs::write(worktree_a.join("src/only_a.rs"), "fn only_a() {}").expect("write only_a");
+        let db = std::env::temp_dir().join(format!("ns-old-db-{}", uuid::Uuid::new_v4()));
+        let ladybug =
+            Arc::new(crate::store::LadybugStore::for_testing(&db, 4).expect("open temp database"));
+        let store: Arc<dyn VectorStore> = ladybug.clone();
+        store.init("ns").await.expect("create the schema");
+        let schema =
+            ParserSchema::load(include_str!("../schema.json")).expect("shipped schema parses");
+        for root in [&worktree_a, &worktree_b] {
+            ingest_directory(
+                root,
+                &schema,
+                Arc::new(ZeroEmbedder),
+                store.clone(),
+                "ns",
+                None,
+                &[],
+            )
+            .await
+            .expect("worktree ingests");
+        }
+        let source_a = source_key_for(&worktree_a);
+        let gen_a = store.active_generation("ns", &source_a).await.unwrap();
+        let gen_b = store
+            .active_generation("ns", &source_key_for(&worktree_b))
+            .await
+            .unwrap();
+        assert!(gen_b > gen_a, "B is the newest published worktree");
+
+        store
+            .upsert(
+                "ns",
+                "rule-only-a",
+                vec![0.0; 4],
+                plain_target_payload("rule", serde_json::json!({ "governs": ["src/only_a.rs"] })),
+            )
+            .await
+            .expect("rule saved");
+        store
+            .upsert(
+                "ns",
+                "fact-only-a",
+                vec![0.0; 4],
+                plain_target_payload(
+                    "fact",
+                    serde_json::json!({ "related_to": ["src/only_a.rs"] }),
+                ),
+            )
+            .await
+            .expect("fact saved");
+        for (id, key) in [("rule-only-a", "governs"), ("fact-only-a", "related_to")] {
+            let (_, saved) = store.get("ns", id).await.unwrap().unwrap();
+            assert_eq!(
+                saved.metadata[key],
+                serde_json::json!(["ns::src/only_a.rs"]),
+                "{id} stores the unpinned target"
+            );
+        }
+
+        let kinds_from_a = || {
+            let ladybug = ladybug.clone();
+            let source_a = source_a.clone();
+            async move {
+                ladybug
+                    .memories_for_file(
+                        "ns",
+                        Some(&source_a),
+                        "src/only_a.rs",
+                        None,
+                        false,
+                        &[],
+                        &[],
+                        20,
+                    )
+                    .await
+                    .expect("graph read succeeds")
+                    .into_iter()
+                    .map(|h| (h.id, h.match_kind))
+                    .collect::<Vec<(String, GraphMatchKind)>>()
+            }
+        };
+        let kind_of = |hits: &[(String, GraphMatchKind)], id: &str| {
+            hits.iter().find(|(h, _)| h == id).map(|(_, k)| *k)
+        };
+        let hits = kinds_from_a().await;
+        assert_eq!(
+            kind_of(&hits, "rule-only-a"),
+            Some(GraphMatchKind::ExactFile),
+            "the GOVERNS edge reaches ns::{gen_a}::src/only_a.rs at save: {hits:?}"
+        );
+        assert_eq!(
+            kind_of(&hits, "fact-only-a"),
+            Some(GraphMatchKind::Related),
+            "the RELATES_TO edge reaches ns::{gen_a}::src/only_a.rs at save: {hits:?}"
+        );
+
+        // Saved with the stored spelling, `ns::src/only_a.rs`: both the two
+        // memories saved again and two new ones that never had an edge must
+        // reach the older worktree's node, not only the newest generation. The
+        // new ones matter because a re-save leaves the first save's edges.
+        for (id, memory_type, key) in [
+            ("rule-only-a", "rule", "governs"),
+            ("fact-only-a", "fact", "related_to"),
+            ("rule-only-a-plain", "rule", "governs"),
+            ("fact-only-a-plain", "fact", "related_to"),
+        ] {
+            store
+                .upsert(
+                    "ns",
+                    id,
+                    vec![0.0; 4],
+                    plain_target_payload(
+                        memory_type,
+                        serde_json::json!({ key: ["ns::src/only_a.rs"] }),
+                    ),
+                )
+                .await
+                .expect("memory saved with the stored spelling");
+        }
+        let hits = kinds_from_a().await;
+        for (id, kind) in [
+            ("rule-only-a", GraphMatchKind::ExactFile),
+            ("fact-only-a", GraphMatchKind::Related),
+            ("rule-only-a-plain", GraphMatchKind::ExactFile),
+            ("fact-only-a-plain", GraphMatchKind::Related),
+        ] {
+            assert_eq!(
+                kind_of(&hits, id),
+                Some(kind),
+                "{id} saved as ns::src/only_a.rs links ns::{gen_a}::src/only_a.rs: {hits:?}"
+            );
+        }
+
+        std::fs::remove_dir_all(&worktree_a).ok();
+        std::fs::remove_dir_all(&worktree_b).ok();
+        std::fs::remove_dir_all(&db).ok();
+    }
+
+    #[tokio::test]
+    async fn an_own_namespace_row_id_binds_that_row_not_a_bare_id_elsewhere() {
+        // `ns::note-x` is a real row, not a file. Path resolution of `note-x`
+        // would find the bare id another namespace holds; the edge must stay
+        // on the row the target names.
+        let db = std::env::temp_dir().join(format!("ns-rowid-db-{}", uuid::Uuid::new_v4()));
+        let ladybug =
+            Arc::new(crate::store::LadybugStore::for_testing(&db, 4).expect("open temp database"));
+        let store: Arc<dyn VectorStore> = ladybug.clone();
+        store.init("ns").await.expect("create the schema");
+        store.init("other").await.expect("create the schema");
+        store
+            .upsert(
+                "ns",
+                "ns::note-x",
+                vec![0.0; 4],
+                plain_target_payload("fact", serde_json::json!({})),
+            )
+            .await
+            .expect("own row written");
+        store
+            .upsert(
+                "other",
+                "note-x",
+                vec![0.0; 4],
+                plain_target_payload("fact", serde_json::json!({})),
+            )
+            .await
+            .expect("bare row written");
+        assert!(store.get("ns", "ns::note-x").await.unwrap().is_some());
+        assert!(store.get("other", "note-x").await.unwrap().is_some());
+
+        store
+            .upsert(
+                "ns",
+                "rule-x",
+                vec![0.0; 4],
+                plain_target_payload("rule", serde_json::json!({ "related_to": ["ns::note-x"] })),
+            )
+            .await
+            .expect("rule saved");
+        assert!(
+            ladybug
+                .has_edge("ns", "rule-x", "RELATES_TO", "ns::note-x")
+                .await
+                .unwrap(),
+            "the RELATES_TO edge reaches the row the target names"
+        );
+
         std::fs::remove_dir_all(&db).ok();
     }
 
@@ -4590,8 +5930,8 @@ use super::x;"#;
     }
 
     /// Memory probe, not a correctness test: ingests `NS_PROBE_DIR` twice into a
-    /// store opened the way the daemon opens it (default 384 MB buffer-pool cap;
-    /// set `NEUROSTRATA_BUFFER_POOL_MB=0` to measure the engine default) so peak
+    /// store opened the way the daemon opens it (default 384 MiB buffer-pool cap;
+    /// set `NEUROSTRATA_BUFFER_POOL_BYTES=0` to measure the engine default) so peak
     /// working set can be read from outside the process. Run:
     ///   NS_PROBE_DIR=<dir> cargo test --bin neurostrata-mcp ingest_memory_probe -- --ignored --nocapture
     #[tokio::test]
@@ -5124,6 +6464,9 @@ use super::x;"#;
         /// on every ingest, and failing that one would abort the ingest in
         /// `run_consumer` instead of exercising the carry-forward pass.
         upsert_marker: &'static str,
+        /// When set, this double models a custom backend that cannot provide
+        /// atomic conditional publication and must use the legacy fallback.
+        legacy_publication: bool,
     }
 
     impl CarryFailingStore {
@@ -5199,6 +6542,29 @@ use super::x;"#;
         ) -> anyhow::Result<()> {
             self.inner
                 .publish_generation(namespace, source_key, generation)
+                .await
+        }
+
+        async fn supports_atomic_publication(&self) -> bool {
+            if self.legacy_publication {
+                return false;
+            }
+            self.inner.supports_atomic_publication().await
+        }
+
+        async fn publish_generation_cas(
+            &self,
+            namespace: &str,
+            source_key: &str,
+            expected: u64,
+            target: u64,
+            pending: bool,
+        ) -> anyhow::Result<Option<u64>> {
+            if self.legacy_publication {
+                anyhow::bail!("this backend has no atomic conditional publication");
+            }
+            self.inner
+                .publish_generation_cas(namespace, source_key, expected, target, pending)
                 .await
         }
 
@@ -5320,6 +6686,791 @@ use super::x;"#;
         }
     }
 
+    /// Delegating store double whose `relink_edges` fails while `fail` is
+    /// armed, so a test can break the pass that runs after publication and
+    /// prove the ingest rolls the pointer back instead of leaving a published
+    /// generation without its rule edges (issue #417).
+    struct RelinkFailingStore {
+        inner: Arc<dyn VectorStore>,
+        fail: std::sync::atomic::AtomicBool,
+    }
+
+    impl RelinkFailingStore {
+        fn armed(&self) -> bool {
+            self.fail.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    impl crate::traits::AsAny for RelinkFailingStore {
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl VectorStore for RelinkFailingStore {
+        async fn init(&self, namespace: &str) -> anyhow::Result<()> {
+            self.inner.init(namespace).await
+        }
+
+        async fn upsert(
+            &self,
+            namespace: &str,
+            id: &str,
+            vector: Vec<f32>,
+            payload: MemoryPayload,
+        ) -> anyhow::Result<crate::traits::UpsertReport> {
+            self.inner.upsert(namespace, id, vector, payload).await
+        }
+
+        async fn search(
+            &self,
+            namespace: &str,
+            vector: Vec<f32>,
+            limit: usize,
+            include_tasks: bool,
+            include_archived: bool,
+        ) -> anyhow::Result<Vec<crate::traits::SearchResult>> {
+            self.inner
+                .search(namespace, vector, limit, include_tasks, include_archived)
+                .await
+        }
+
+        async fn delete(&self, namespace: &str, id: &str) -> anyhow::Result<()> {
+            self.inner.delete(namespace, id).await
+        }
+
+        async fn clear_ingested(&self, namespace: &str) -> anyhow::Result<()> {
+            self.inner.clear_ingested(namespace).await
+        }
+
+        async fn relink_edges(&self, namespace: &str, source_key: &str) -> anyhow::Result<usize> {
+            if self.armed() {
+                self.fail.store(false, std::sync::atomic::Ordering::SeqCst);
+                anyhow::bail!("injected relink failure (test double)");
+            }
+            self.inner.relink_edges(namespace, source_key).await
+        }
+
+        async fn begin_generation(&self, namespace: &str, source_key: &str) -> anyhow::Result<u64> {
+            self.inner.begin_generation(namespace, source_key).await
+        }
+
+        async fn publish_generation(
+            &self,
+            namespace: &str,
+            source_key: &str,
+            generation: u64,
+        ) -> anyhow::Result<()> {
+            self.inner
+                .publish_generation(namespace, source_key, generation)
+                .await
+        }
+
+        async fn supports_atomic_publication(&self) -> bool {
+            self.inner.supports_atomic_publication().await
+        }
+
+        async fn publish_generation_cas(
+            &self,
+            namespace: &str,
+            source_key: &str,
+            expected: u64,
+            target: u64,
+            pending: bool,
+        ) -> anyhow::Result<Option<u64>> {
+            self.inner
+                .publish_generation_cas(namespace, source_key, expected, target, pending)
+                .await
+        }
+
+        async fn abort_generation(
+            &self,
+            namespace: &str,
+            source_key: &str,
+            generation: u64,
+        ) -> anyhow::Result<()> {
+            self.inner
+                .abort_generation(namespace, source_key, generation)
+                .await
+        }
+
+        async fn active_generation(
+            &self,
+            namespace: &str,
+            source_key: &str,
+        ) -> anyhow::Result<u64> {
+            self.inner.active_generation(namespace, source_key).await
+        }
+
+        async fn generation_nodes(
+            &self,
+            namespace: &str,
+            generation: u64,
+        ) -> anyhow::Result<Vec<String>> {
+            self.inner.generation_nodes(namespace, generation).await
+        }
+
+        async fn list(
+            &self,
+            namespace: &str,
+            user_id: Option<&str>,
+            memory_type: Option<&str>,
+        ) -> anyhow::Result<Vec<crate::traits::SearchResult>> {
+            self.inner.list(namespace, user_id, memory_type).await
+        }
+
+        async fn generation_summary(
+            &self,
+            namespace: &str,
+            generation: u64,
+        ) -> anyhow::Result<Vec<crate::traits::GenerationRow>> {
+            self.inner.generation_summary(namespace, generation).await
+        }
+
+        async fn get(
+            &self,
+            namespace: &str,
+            id: &str,
+        ) -> anyhow::Result<Option<(Vec<f32>, MemoryPayload)>> {
+            self.inner.get(namespace, id).await
+        }
+
+        async fn relocate(
+            &self,
+            id: &str,
+            from: &str,
+            to: &str,
+        ) -> anyhow::Result<crate::traits::RelocateOutcome> {
+            self.inner.relocate(id, from, to).await
+        }
+
+        async fn list_namespaces(&self) -> anyhow::Result<Vec<String>> {
+            self.inner.list_namespaces().await
+        }
+
+        async fn export_graph(
+            &self,
+            include_retired: bool,
+            include_archived: bool,
+            project_contexts: &std::collections::HashMap<String, std::path::PathBuf>,
+            anchor_override: Option<&crate::source_context::ScopedAnchorOverride>,
+        ) -> anyhow::Result<serde_json::Value> {
+            self.inner
+                .export_graph(
+                    include_retired,
+                    include_archived,
+                    project_contexts,
+                    anchor_override,
+                )
+                .await
+        }
+
+        async fn increment_access_count(&self, namespace: &str, id: &str) -> anyhow::Result<()> {
+            self.inner.increment_access_count(namespace, id).await
+        }
+
+        async fn export_database(&self, dir: &str) -> anyhow::Result<()> {
+            self.inner.export_database(dir).await
+        }
+
+        async fn checkpoint(&self) -> anyhow::Result<()> {
+            self.inner.checkpoint().await
+        }
+    }
+
+    /// Delegating store double for the worst relink-rollback case: the
+    /// post-publication relink fails, the restore of the previous generation
+    /// fails, and the abort of the failed generation fails too (issue #417).
+    ///
+    /// The poison targets are fixed deliberately: the driver publishes
+    /// generation 1 before arming, so the failed generation is 2 and the
+    /// restore target is 1.
+    struct RelinkAndRollbackFailingStore {
+        inner: Arc<dyn VectorStore>,
+        fail_relink: std::sync::atomic::AtomicBool,
+        fail_restore: std::sync::atomic::AtomicBool,
+        fail_abort: std::sync::atomic::AtomicBool,
+        abort_calls: std::sync::atomic::AtomicUsize,
+    }
+
+    impl crate::traits::AsAny for RelinkAndRollbackFailingStore {
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl VectorStore for RelinkAndRollbackFailingStore {
+        async fn init(&self, namespace: &str) -> anyhow::Result<()> {
+            self.inner.init(namespace).await
+        }
+
+        async fn upsert(
+            &self,
+            namespace: &str,
+            id: &str,
+            vector: Vec<f32>,
+            payload: MemoryPayload,
+        ) -> anyhow::Result<crate::traits::UpsertReport> {
+            self.inner.upsert(namespace, id, vector, payload).await
+        }
+
+        async fn search(
+            &self,
+            namespace: &str,
+            vector: Vec<f32>,
+            limit: usize,
+            include_tasks: bool,
+            include_archived: bool,
+        ) -> anyhow::Result<Vec<crate::traits::SearchResult>> {
+            self.inner
+                .search(namespace, vector, limit, include_tasks, include_archived)
+                .await
+        }
+
+        async fn delete(&self, namespace: &str, id: &str) -> anyhow::Result<()> {
+            self.inner.delete(namespace, id).await
+        }
+
+        async fn clear_ingested(&self, namespace: &str) -> anyhow::Result<()> {
+            self.inner.clear_ingested(namespace).await
+        }
+
+        async fn relink_edges(&self, namespace: &str, source_key: &str) -> anyhow::Result<usize> {
+            if self
+                .fail_relink
+                .swap(false, std::sync::atomic::Ordering::SeqCst)
+            {
+                anyhow::bail!("injected relink failure (test double)");
+            }
+            self.inner.relink_edges(namespace, source_key).await
+        }
+
+        async fn begin_generation(&self, namespace: &str, source_key: &str) -> anyhow::Result<u64> {
+            self.inner.begin_generation(namespace, source_key).await
+        }
+
+        async fn publish_generation(
+            &self,
+            namespace: &str,
+            source_key: &str,
+            generation: u64,
+        ) -> anyhow::Result<()> {
+            // Generation 1 is only ever published as the rollback restore
+            // here: generation 1's original publication happened before the
+            // double was armed.
+            if generation == 1 && self.fail_restore.load(std::sync::atomic::Ordering::SeqCst) {
+                anyhow::bail!("injected rollback restore failure (test double)");
+            }
+            self.inner
+                .publish_generation(namespace, source_key, generation)
+                .await
+        }
+
+        async fn supports_atomic_publication(&self) -> bool {
+            self.inner.supports_atomic_publication().await
+        }
+
+        async fn publish_generation_cas(
+            &self,
+            namespace: &str,
+            source_key: &str,
+            expected: u64,
+            target: u64,
+            pending: bool,
+        ) -> anyhow::Result<Option<u64>> {
+            if target == 1 && self.fail_restore.load(std::sync::atomic::Ordering::SeqCst) {
+                anyhow::bail!("injected rollback restore failure (test double)");
+            }
+            self.inner
+                .publish_generation_cas(namespace, source_key, expected, target, pending)
+                .await
+        }
+
+        async fn abort_generation(
+            &self,
+            namespace: &str,
+            source_key: &str,
+            generation: u64,
+        ) -> anyhow::Result<()> {
+            self.abort_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if generation == 2 && self.fail_abort.load(std::sync::atomic::Ordering::SeqCst) {
+                anyhow::bail!("injected rollback abort failure (test double)");
+            }
+            self.inner
+                .abort_generation(namespace, source_key, generation)
+                .await
+        }
+
+        async fn active_generation(
+            &self,
+            namespace: &str,
+            source_key: &str,
+        ) -> anyhow::Result<u64> {
+            self.inner.active_generation(namespace, source_key).await
+        }
+
+        async fn generation_nodes(
+            &self,
+            namespace: &str,
+            generation: u64,
+        ) -> anyhow::Result<Vec<String>> {
+            self.inner.generation_nodes(namespace, generation).await
+        }
+
+        async fn list(
+            &self,
+            namespace: &str,
+            user_id: Option<&str>,
+            memory_type: Option<&str>,
+        ) -> anyhow::Result<Vec<crate::traits::SearchResult>> {
+            self.inner.list(namespace, user_id, memory_type).await
+        }
+
+        async fn generation_summary(
+            &self,
+            namespace: &str,
+            generation: u64,
+        ) -> anyhow::Result<Vec<crate::traits::GenerationRow>> {
+            self.inner.generation_summary(namespace, generation).await
+        }
+
+        async fn get(
+            &self,
+            namespace: &str,
+            id: &str,
+        ) -> anyhow::Result<Option<(Vec<f32>, MemoryPayload)>> {
+            self.inner.get(namespace, id).await
+        }
+
+        async fn relocate(
+            &self,
+            id: &str,
+            from: &str,
+            to: &str,
+        ) -> anyhow::Result<crate::traits::RelocateOutcome> {
+            self.inner.relocate(id, from, to).await
+        }
+
+        async fn list_namespaces(&self) -> anyhow::Result<Vec<String>> {
+            self.inner.list_namespaces().await
+        }
+
+        async fn export_graph(
+            &self,
+            include_retired: bool,
+            include_archived: bool,
+            project_contexts: &std::collections::HashMap<String, std::path::PathBuf>,
+            anchor_override: Option<&crate::source_context::ScopedAnchorOverride>,
+        ) -> anyhow::Result<serde_json::Value> {
+            self.inner
+                .export_graph(
+                    include_retired,
+                    include_archived,
+                    project_contexts,
+                    anchor_override,
+                )
+                .await
+        }
+
+        async fn increment_access_count(&self, namespace: &str, id: &str) -> anyhow::Result<()> {
+            self.inner.increment_access_count(namespace, id).await
+        }
+
+        async fn export_database(&self, dir: &str) -> anyhow::Result<()> {
+            self.inner.export_database(dir).await
+        }
+
+        async fn checkpoint(&self) -> anyhow::Result<()> {
+            self.inner.checkpoint().await
+        }
+    }
+
+    /// A relink failure happens after publication. Without a rollback the new
+    /// generation stays active with none of its rule edges; the previous
+    /// generation, which the store still holds, is the safe thing to restore.
+    #[tokio::test]
+    async fn a_failed_relink_rolls_back_to_the_previous_generation() {
+        let db = std::env::temp_dir().join(format!("ns-relink-db-{}", uuid::Uuid::new_v4()));
+        let inner: Arc<dyn VectorStore> =
+            Arc::new(crate::store::LadybugStore::for_testing(&db, 4).expect("open temp database"));
+        let failing = Arc::new(RelinkFailingStore {
+            inner: inner.clone(),
+            fail: std::sync::atomic::AtomicBool::new(false),
+        });
+        let store: Arc<dyn VectorStore> = failing.clone();
+        store.init("relink-ns").await.expect("create the schema");
+
+        let dir = std::env::temp_dir().join(format!("ns-relink-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("create dir");
+        std::fs::write(dir.join("hello.rs"), "fn hello() {}").expect("write file");
+        let schema =
+            ParserSchema::load(include_str!("../schema.json")).expect("shipped schema parses");
+        let source_key = source_key_for(&dir);
+
+        ingest_directory(
+            &dir,
+            &schema,
+            Arc::new(ZeroEmbedder),
+            store.clone(),
+            "relink-ns",
+            None,
+            &[],
+        )
+        .await
+        .expect("first ingest publishes generation 1");
+        assert_eq!(
+            inner
+                .active_generation("relink-ns", &source_key)
+                .await
+                .expect("read"),
+            1
+        );
+
+        // A changed file stages and publishes generation 2; the injected
+        // relink failure then hits before the rule edges are rebuilt.
+        std::fs::write(dir.join("hello.rs"), "fn hello_again() {}").expect("change file");
+        failing
+            .fail
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let error = ingest_directory(
+            &dir,
+            &schema,
+            Arc::new(ZeroEmbedder),
+            store.clone(),
+            "relink-ns",
+            None,
+            &[],
+        )
+        .await
+        .expect_err("a failed relink fails the ingest");
+
+        assert!(
+            format!("{error}").contains("relink"),
+            "the error names the relink failure: {error}"
+        );
+        assert_eq!(
+            inner
+                .active_generation("relink-ns", &source_key)
+                .await
+                .expect("read"),
+            1,
+            "the previous generation is restored after a failed relink"
+        );
+        assert!(
+            inner
+                .generation_nodes("relink-ns", 2)
+                .await
+                .expect("read")
+                .is_empty(),
+            "the generation that failed relink is aborted, not left staged"
+        );
+        let gen1_id = generation_scoped_id("relink-ns", 1, "hello.rs");
+        assert!(
+            inner
+                .get("relink-ns", &gen1_id)
+                .await
+                .expect("read")
+                .is_some(),
+            "the restored generation is still reachable"
+        );
+
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::remove_dir_all(&db).ok();
+    }
+
+    /// On a first ingest there is no earlier generation to restore. The
+    /// documented post-failure state is a clean empty namespace: no active
+    /// generation and none of generation 1's rows or staging marker left
+    /// behind, so a retry starts from zero rather than half a tree (#417).
+    #[tokio::test]
+    async fn a_failed_relink_on_the_first_ingest_leaves_no_generation_active() {
+        let db = std::env::temp_dir().join(format!("ns-relink-first-db-{}", uuid::Uuid::new_v4()));
+        let concrete =
+            Arc::new(crate::store::LadybugStore::for_testing(&db, 4).expect("open temp database"));
+        let inner: Arc<dyn VectorStore> = concrete.clone();
+        let failing = Arc::new(RelinkFailingStore {
+            inner: inner.clone(),
+            fail: std::sync::atomic::AtomicBool::new(false),
+        });
+        let store: Arc<dyn VectorStore> = failing.clone();
+        store
+            .init("relink-first-ns")
+            .await
+            .expect("create the schema");
+
+        let dir = std::env::temp_dir().join(format!("ns-relink-first-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("create dir");
+        std::fs::write(dir.join("hello.rs"), "fn hello() {}").expect("write file");
+        let schema =
+            ParserSchema::load(include_str!("../schema.json")).expect("shipped schema parses");
+
+        // Armed for the first ingest: generation 1 publishes, then relink
+        // fails with no previous generation to fall back to.
+        failing
+            .fail
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let error = ingest_directory(
+            &dir,
+            &schema,
+            Arc::new(ZeroEmbedder),
+            store.clone(),
+            "relink-first-ns",
+            None,
+            &[],
+        )
+        .await
+        .expect_err("a failed relink fails the first ingest");
+
+        let text = format!("{error}");
+        assert!(
+            text.contains("no prior generation"),
+            "the error documents the no-prior-generation rollback state: {text}"
+        );
+        assert!(
+            text.contains("injected relink failure"),
+            "the error keeps the relink failure: {text}"
+        );
+        assert_eq!(
+            inner
+                .active_generation("relink-first-ns", &source_key_for(&dir))
+                .await
+                .expect("read"),
+            0,
+            "a first ingest whose relink fails leaves no active generation"
+        );
+        assert!(
+            inner
+                .generation_nodes("relink-first-ns", 1)
+                .await
+                .expect("read")
+                .is_empty(),
+            "none of the failed generation's nodes remain reachable"
+        );
+        assert!(
+            inner
+                .get(
+                    "relink-first-ns",
+                    &generation_scoped_id("relink-first-ns", 1, "hello.rs")
+                )
+                .await
+                .expect("read")
+                .is_none(),
+            "the failed generation's rows are gone, not merely unreferenced"
+        );
+        assert!(
+            concrete
+                .staging_generations_for_test("relink-first-ns")
+                .await
+                .expect("read staging markers")
+                .is_empty(),
+            "the failed generation's staging marker is removed"
+        );
+
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::remove_dir_all(&db).ok();
+    }
+
+    /// An unchanged ingest never moves the pointer: its staging generation is
+    /// discarded before publication. When relink then fails, the previously
+    /// active generation must stay active and the discarded generation must
+    /// leave no staging marker behind (#417).
+    #[tokio::test]
+    async fn a_failed_relink_on_an_unchanged_ingest_leaves_it_active_and_no_staging() {
+        let db = std::env::temp_dir().join(format!("ns-relink-same-db-{}", uuid::Uuid::new_v4()));
+        let concrete =
+            Arc::new(crate::store::LadybugStore::for_testing(&db, 4).expect("open temp database"));
+        let inner: Arc<dyn VectorStore> = concrete.clone();
+        let failing = Arc::new(RelinkFailingStore {
+            inner: inner.clone(),
+            fail: std::sync::atomic::AtomicBool::new(false),
+        });
+        let store: Arc<dyn VectorStore> = failing.clone();
+        store
+            .init("relink-same-ns")
+            .await
+            .expect("create the schema");
+
+        let dir = std::env::temp_dir().join(format!("ns-relink-same-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("create dir");
+        std::fs::write(dir.join("hello.rs"), "fn hello() {}").expect("write file");
+        let schema =
+            ParserSchema::load(include_str!("../schema.json")).expect("shipped schema parses");
+
+        ingest_directory(
+            &dir,
+            &schema,
+            Arc::new(ZeroEmbedder),
+            store.clone(),
+            "relink-same-ns",
+            None,
+            &[],
+        )
+        .await
+        .expect("first ingest publishes generation 1");
+        let source_key = source_key_for(&dir);
+
+        // No file changes: the second ingest stages nothing, discards its
+        // generation, and then hits the injected relink failure.
+        failing
+            .fail
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let error = ingest_directory(
+            &dir,
+            &schema,
+            Arc::new(ZeroEmbedder),
+            store.clone(),
+            "relink-same-ns",
+            None,
+            &[],
+        )
+        .await
+        .expect_err("a failed relink fails the unchanged ingest");
+
+        let text = format!("{error}");
+        assert!(
+            text.contains("unchanged") && text.contains("active generation 1"),
+            "the error documents the unchanged-generation state: {text}"
+        );
+        assert!(
+            text.contains("injected relink failure"),
+            "the error keeps the relink failure: {text}"
+        );
+        assert_eq!(
+            inner
+                .active_generation("relink-same-ns", &source_key)
+                .await
+                .expect("read"),
+            1,
+            "the unchanged active generation is not rolled back"
+        );
+        assert!(
+            inner
+                .generation_nodes("relink-same-ns", 2)
+                .await
+                .expect("read")
+                .is_empty(),
+            "the discarded generation has no rows"
+        );
+        assert!(
+            concrete
+                .staging_generations_for_test("relink-same-ns")
+                .await
+                .expect("read staging markers")
+                .is_empty(),
+            "the discarded generation leaks no staging marker"
+        );
+
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::remove_dir_all(&db).ok();
+    }
+
+    /// When restoring the previous generation fails, the error must name both
+    /// the relink failure and the restore failure, and the failed generation
+    /// must NOT be aborted: aborting clears the active pointer and leaves every
+    /// reader with no tree at all (#417).
+    #[tokio::test]
+    async fn a_failed_relink_reports_the_rollback_failures_too() {
+        let db =
+            std::env::temp_dir().join(format!("ns-relink-combined-db-{}", uuid::Uuid::new_v4()));
+        let inner: Arc<dyn VectorStore> =
+            Arc::new(crate::store::LadybugStore::for_testing(&db, 4).expect("open temp database"));
+        let failing = Arc::new(RelinkAndRollbackFailingStore {
+            inner: inner.clone(),
+            fail_relink: std::sync::atomic::AtomicBool::new(false),
+            fail_restore: std::sync::atomic::AtomicBool::new(false),
+            fail_abort: std::sync::atomic::AtomicBool::new(false),
+            abort_calls: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let store: Arc<dyn VectorStore> = failing.clone();
+        store
+            .init("relink-combined-ns")
+            .await
+            .expect("create the schema");
+
+        let dir = std::env::temp_dir().join(format!("ns-relink-combined-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("create dir");
+        std::fs::write(dir.join("hello.rs"), "fn hello() {}").expect("write file");
+        let schema =
+            ParserSchema::load(include_str!("../schema.json")).expect("shipped schema parses");
+        let source_key = source_key_for(&dir);
+
+        ingest_directory(
+            &dir,
+            &schema,
+            Arc::new(ZeroEmbedder),
+            store.clone(),
+            "relink-combined-ns",
+            None,
+            &[],
+        )
+        .await
+        .expect("first ingest publishes generation 1");
+
+        std::fs::write(dir.join("hello.rs"), "fn hello_again() {}").expect("change file");
+        failing
+            .fail_relink
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        failing
+            .fail_restore
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        failing
+            .fail_abort
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let error = ingest_directory(
+            &dir,
+            &schema,
+            Arc::new(ZeroEmbedder),
+            store.clone(),
+            "relink-combined-ns",
+            None,
+            &[],
+        )
+        .await
+        .expect_err("a failed relink with a failed rollback fails the ingest");
+
+        let text = format!("{error}");
+        for expected in [
+            "injected relink failure",
+            "could not restore generation 1",
+            "injected rollback restore failure",
+            "generation 2 was not aborted",
+        ] {
+            assert!(
+                text.contains(expected),
+                "the combined error names {expected:?}: {text}"
+            );
+        }
+        assert_eq!(
+            inner
+                .active_generation("relink-combined-ns", &source_key)
+                .await
+                .expect("read"),
+            2,
+            "with both rollback steps failing the unrelinked generation stays active"
+        );
+        assert!(
+            !inner
+                .generation_nodes("relink-combined-ns", 2)
+                .await
+                .expect("read")
+                .is_empty(),
+            "the failed abort also leaves generation 2's rows in place"
+        );
+        assert_eq!(
+            failing
+                .abort_calls
+                .load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "a failed restore must not even attempt to abort the active generation"
+        );
+
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::remove_dir_all(&db).ok();
+    }
+
     /// Shared driver for the carry-fault tests: publish generation 1 of a
     /// one-file directory, arm one carry-forward fault, then ingest the
     /// unchanged directory again. The unchanged file is skipped by the
@@ -5343,6 +7494,7 @@ use super::x;"#;
             fault,
             summary_calls: std::sync::atomic::AtomicUsize::new(0),
             upsert_marker: "hello.rs",
+            legacy_publication: false,
         });
         let store: Arc<dyn VectorStore> = failing.clone();
         store.init("carry-ns").await.expect("create the schema");
@@ -5476,6 +7628,7 @@ use super::x;"#;
             fault: CarryFault::Summary,
             summary_calls: std::sync::atomic::AtomicUsize::new(0),
             upsert_marker: "hello.rs",
+            legacy_publication: false,
         });
         let store: Arc<dyn VectorStore> = failing.clone();
         store.init("probe").await.expect("create the schema");
@@ -5975,6 +8128,36 @@ use super::x;"#;
         }
     }
 
+    /// Issue #355: daemon session/plugin state under `.NeuroStrata` is a
+    /// self-write — the watcher must not treat it as an ingest trigger.
+    #[test]
+    fn eligibility_rejects_neurostrata_session_state() {
+        let root = std::path::Path::new("/tmp/fresh-root");
+        for rel in [
+            ".NeuroStrata/session_queries.json",
+            ".NeuroStrata/active_session.json",
+            ".NeuroStrata/plugins/opencode/index.js",
+            ".NeuroStrata/docs/a-rule.md",
+        ] {
+            let path = format!("/tmp/fresh-root/{rel}");
+            assert!(
+                !is_ingest_eligible_path(std::path::Path::new(&path), root),
+                "daemon state {rel} must not be an ingest trigger"
+            );
+        }
+        // Store-artifact behavior is unchanged: still rejected.
+        let db_path = "/tmp/fresh-root/.NeuroStrata/store.db";
+        assert!(!is_ingest_eligible_path(
+            std::path::Path::new(db_path),
+            root
+        ));
+        // Normal source outside the daemon state is still eligible.
+        assert!(is_ingest_eligible_path(
+            std::path::Path::new("/tmp/fresh-root/src/lib.rs"),
+            root
+        ));
+    }
+
     #[test]
     fn eligibility_rejects_database_and_store_artifacts() {
         let root = std::path::Path::new("/tmp/fresh-root");
@@ -5992,6 +8175,43 @@ use super::x;"#;
         let root = std::path::Path::new("/tmp/fresh-root");
         assert!(is_ingest_eligible_path(
             std::path::Path::new("/tmp/fresh-root/src/lib.rs"),
+            root
+        ));
+    }
+
+    /// A project inside a folder named like a skipped one (`build`, `target`)
+    /// is ingested: only folders below the root are matched.
+    #[test]
+    fn eligibility_ignores_skipped_names_above_the_root() {
+        for root in ["/home/u/build/proj", "/work/target/app", "/srv/vendor/x"] {
+            let root = std::path::Path::new(root);
+            assert!(
+                is_ingest_eligible_path(&root.join("src").join("lib.rs"), root),
+                "{}",
+                root.display()
+            );
+            assert!(
+                !is_ingest_eligible_path(&root.join("target").join("x.rs"), root),
+                "{}",
+                root.display()
+            );
+            assert!(
+                !is_ingest_eligible_path(&root.join("node_modules").join("a.js"), root),
+                "{}",
+                root.display()
+            );
+        }
+        // A trailing slash on the root and a `.` in the path: Path components
+        // drop both.
+        let root = std::path::Path::new("/home/u/build/proj/");
+        assert!(is_ingest_eligible_path(
+            std::path::Path::new("/home/u/build/./proj/src/lib.rs"),
+            root
+        ));
+        // A root itself named like a skipped folder: main rejected this.
+        let root = std::path::Path::new("/x/target");
+        assert!(is_ingest_eligible_path(
+            &root.join("src").join("lib.rs"),
             root
         ));
     }
@@ -6027,6 +8247,227 @@ use super::x;"#;
         assert!(!is_ingest_eligible_path(
             std::path::Path::new("/tmp/fresh-root/src/lib.rs"),
             std::path::Path::new("."),
+        ));
+    }
+
+    /// Windows-native spelling: `\` and `/` are both components to `Path`.
+    #[cfg(windows)]
+    #[test]
+    fn skip_dirs_are_rejected_in_backslash_separated_paths() {
+        let root = std::path::Path::new(r"C:\repo");
+        for rel in [
+            r".git\config",
+            r"target\debug\x.rs",
+            r"web\node_modules\a.js",
+        ] {
+            let path = format!(r"C:\repo\{rel}");
+            assert!(
+                !is_ingest_eligible_path(std::path::Path::new(&path), root),
+                "{path} must be rejected"
+            );
+        }
+        assert!(is_ingest_eligible_path(
+            std::path::Path::new(r"C:\repo\src\lib.rs"),
+            root
+        ));
+    }
+
+    /// Review on #389: on Unix a backslash is an ordinary filename character.
+    /// `src\vendor\module.rs` names one file, not a path inside `vendor`.
+    #[cfg(not(windows))]
+    #[test]
+    fn backslashes_in_unix_filenames_do_not_imply_a_skipped_dir() {
+        let root = std::path::Path::new("/tmp/fresh-root");
+        assert!(is_ingest_eligible_path(
+            std::path::Path::new("/tmp/fresh-root/src/vendor\\module.rs"),
+            root
+        ));
+    }
+
+    /// Review on #389: skipped directories are case-insensitive on Windows.
+    #[cfg(windows)]
+    #[test]
+    fn skipped_dirs_match_case_insensitively_on_windows() {
+        let root = std::path::Path::new(r"C:\repo");
+        for rel in [
+            r"TARGET\debug\x.rs",
+            r".GIT\config",
+            r"src\NODE_MODULES\a.js",
+        ] {
+            let path = format!(r"C:\repo\{rel}");
+            assert!(
+                !is_ingest_eligible_path(std::path::Path::new(&path), root),
+                "{path} must be rejected"
+            );
+        }
+    }
+
+    /// Review on #389: the walked/watched path can be the skipped directory
+    /// itself; a `/name/` substring test misses the final component.
+    #[test]
+    fn a_path_ending_at_a_skipped_dir_is_rejected() {
+        let root = std::path::Path::new("/tmp/fresh-root");
+        for skip_dir in SKIPPED_DIRS {
+            let path = format!("/tmp/fresh-root/src/{skip_dir}");
+            assert!(
+                !is_ingest_eligible_path(std::path::Path::new(&path), root),
+                "the skipped directory itself must be rejected: {path}"
+            );
+        }
+    }
+
+    /// A custom backend that cannot offer atomic publication must still ingest
+    /// through the unconditional `publish_generation` fallback instead of
+    /// failing outright or silently skipping generation publication.
+    #[tokio::test]
+    async fn custom_backend_without_cas_uses_publication_fallback() {
+        let tmp = std::env::temp_dir().join(format!("ns-legacy-backend-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp).expect("create temp dir");
+        std::fs::write(tmp.join("hello.rs"), "fn main() {}").expect("write file");
+        let db =
+            std::env::temp_dir().join(format!("ns-legacy-backend-db-{}", uuid::Uuid::new_v4()));
+        let inner: Arc<dyn VectorStore> =
+            Arc::new(crate::store::LadybugStore::for_testing(&db, 4).expect("open temp database"));
+        let store = Arc::new(CarryFailingStore {
+            inner: inner.clone(),
+            fail: std::sync::atomic::AtomicBool::new(false),
+            fault: CarryFault::Upsert,
+            summary_calls: std::sync::atomic::AtomicUsize::new(0),
+            upsert_marker: "never-matches",
+            legacy_publication: true,
+        });
+        let store: Arc<dyn VectorStore> = store;
+        store.init("legacy-ns").await.expect("create schema");
+        let schema = ParserSchema::load(include_str!("../schema.json")).expect("schema");
+        ingest_directory(
+            &tmp,
+            &schema,
+            Arc::new(ZeroEmbedder),
+            store.clone(),
+            "legacy-ns",
+            None,
+            &[],
+        )
+        .await
+        .expect("ingest via fallback when backend has no CAS");
+        let key = source_key_for(&tmp);
+        assert_eq!(
+            store
+                .active_generation("legacy-ns", &key)
+                .await
+                .expect("read active gen"),
+            1,
+            "generation published through the fallback path"
+        );
+        let id = generation_scoped_id("legacy-ns", 1, "hello.rs");
+        assert!(
+            store.get("legacy-ns", &id).await.expect("read").is_some(),
+            "source row landed in generation 1"
+        );
+        std::fs::remove_dir_all(&tmp).ok();
+        std::fs::remove_dir_all(&db).ok();
+    }
+
+    /// The skip list names folders. A file that happens to be called `build`,
+    /// `out` or `env` is ingested; a folder of that name is still skipped.
+    #[tokio::test]
+    async fn a_file_named_like_a_skipped_folder_is_ingested() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::create_dir_all(root.join("scripts")).unwrap();
+        std::fs::create_dir_all(root.join("build")).unwrap();
+        std::fs::write(root.join("src").join("lib.rs"), "pub fn a() {}").unwrap();
+        std::fs::write(root.join("scripts").join("build"), "#!/bin/sh\n").unwrap();
+        std::fs::write(root.join("env"), "#!/bin/sh\n").unwrap();
+        std::fs::write(root.join("build").join("gen.rs"), "pub fn g() {}").unwrap();
+
+        assert!(is_ingest_eligible_path(
+            &root.join("scripts").join("build"),
+            root
+        ));
+        assert!(is_ingest_eligible_path(&root.join("env"), root));
+        assert!(!is_ingest_eligible_path(&root.join("build"), root));
+        assert!(!is_ingest_eligible_path(
+            &root.join("build").join("gen.rs"),
+            root
+        ));
+
+        let schema = ParserSchema::load(include_str!("../schema.json")).expect("schema parses");
+        let report = dry_run_directory(root, &schema, "estimate").await.unwrap();
+        assert!(report.contains("Files: 3\n"), "{report}");
+    }
+
+    /// Hidden skipped names stay skipped even as files: the walk never yields
+    /// hidden entries, so `.env` or a worktree's `.git` file must not wake
+    /// the watcher for an ingest that cannot add them.
+    #[test]
+    fn a_hidden_file_named_like_a_skipped_folder_stays_skipped() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        std::fs::write(root.join(".env"), "SECRET=1\n").unwrap();
+        std::fs::write(root.join(".git"), "gitdir: ../main/.git\n").unwrap();
+        assert!(!is_ingest_eligible_path(&root.join(".env"), root));
+        assert!(!is_ingest_eligible_path(&root.join(".git"), root));
+    }
+
+    /// A deleted path cannot be checked on disk. Labelled by the watcher as a
+    /// removed file, `scripts/build` is eligible; unlabelled it still counts
+    /// as a folder. Hidden names stay skipped either way.
+    #[test]
+    fn a_removed_file_named_like_a_skipped_folder_is_eligible() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let gone = root.join("scripts").join("build");
+        assert!(is_ingest_eligible_removed_file(&gone, root));
+        assert!(!is_ingest_eligible_path(&gone, root));
+        assert!(!is_ingest_eligible_removed_file(&root.join(".env"), root));
+        assert!(!is_ingest_eligible_removed_file(
+            &root.join("target").join("x.rs"),
+            root
+        ));
+    }
+
+    /// A symlink is never ingested, so a link named like a skipped folder
+    /// does not count as a file even when it points at one.
+    #[cfg(unix)]
+    #[test]
+    fn a_symlink_named_like_a_skipped_folder_stays_skipped() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        std::fs::write(root.join("real.sh"), "#!/bin/sh\n").unwrap();
+        std::os::unix::fs::symlink(root.join("real.sh"), root.join("build")).unwrap();
+        assert!(!is_ingest_eligible_path(&root.join("build"), root));
+    }
+
+    /// A root spelled with `..` still matches skipped folders only below
+    /// itself: a `build` folder above the root does not reject its files.
+    #[test]
+    fn a_root_spelled_with_dotdot_matches_skipped_folders_below_it_only() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("build").join("repo");
+        std::fs::create_dir_all(repo.join("src")).unwrap();
+        std::fs::create_dir_all(repo.join("target")).unwrap();
+        let root = repo.join("src").join("..");
+        assert!(is_ingest_eligible_path(
+            &repo.join("src").join("lib.rs"),
+            &root
+        ));
+        assert!(!is_ingest_eligible_path(
+            &repo.join("target").join("x.rs"),
+            &root
+        ));
+    }
+
+    /// Review on #386: `\server\share\repo\x` (rooted, no drive) is not
+    /// under the UNC root `\\server\share\repo`, though both normalize to the
+    /// same components.
+    #[cfg(windows)]
+    #[test]
+    fn a_driveless_rooted_path_is_not_under_a_unc_root() {
+        assert!(!is_ingest_eligible_path(
+            std::path::Path::new(r"\server\share\repo\src\lib.rs"),
+            std::path::Path::new(r"\\server\share\repo"),
         ));
     }
 }

@@ -4,10 +4,10 @@
 //! crate-free `task::routing` module from its real path -- the same pattern
 //! `tests/graph_read/memories_for_file_test.rs` uses for its ranking helpers.
 
-#[path = "../src/graph_read/memories_for_file.rs"]
-mod memories_for_file;
 #[path = "../src/task/graph_advisories.rs"]
 mod graph_advisories;
+#[path = "../src/graph_read/memories_for_file.rs"]
+mod memories_for_file;
 #[path = "../src/task/routing.rs"]
 mod routing;
 #[path = "../src/task/snapshot_readiness.rs"]
@@ -587,6 +587,10 @@ fn snapshot_readiness_failed_and_replayed_events_excluded() {
 /// ledger entries, then inspect the ledger it leaves behind.
 #[test]
 fn precommit_no_longer_fabricates_ledger_rows() {
+    let Some(bash) = hook_bash() else {
+        eprintln!("skipped: no Git bash to run the hook with");
+        return;
+    };
     let tmp = tempfile::tempdir().expect("tempdir");
     let repo = tmp.path().join("repo");
     std::fs::create_dir_all(repo.join(".git/hooks")).unwrap();
@@ -621,11 +625,24 @@ fn precommit_no_longer_fabricates_ledger_rows() {
         std::fs::set_permissions(&hook_path, perms).unwrap();
     }
 
-    let out = std::process::Command::new("bash")
-        .arg(&hook_path)
-        .current_dir(&repo)
-        .output()
-        .expect("run pre-commit hook");
+    let mut hook_cmd = std::process::Command::new(&bash);
+    hook_cmd
+        // Git bash reads `C:/...`; a backslash path is mangled.
+        .arg(hook_path.to_string_lossy().replace('\\', "/"))
+        .current_dir(&repo);
+    // Git's hook runner puts its usr/bin (mkdir, grep, sed, ...) on PATH. A
+    // bare bash.exe launch does not, so mirror `run_pre_commit` in
+    // src/task/mod.rs and add the same utility directory here.
+    if cfg!(windows) {
+        if let Some(bin) = bash.parent() {
+            let mut paths = vec![bin.to_path_buf()];
+            paths.extend(std::env::split_paths(
+                &std::env::var_os("PATH").unwrap_or_default(),
+            ));
+            hook_cmd.env("PATH", std::env::join_paths(paths).expect("join PATH"));
+        }
+    }
+    let out = hook_cmd.output().expect("run pre-commit hook");
     assert!(
         out.status.success(),
         "hook failed: {}",
@@ -633,23 +650,45 @@ fn precommit_no_longer_fabricates_ledger_rows() {
     );
 
     let ledger_path = repo.join(".NeuroStrata/session_queries.json");
-    let ledger: Value = std::fs::read_to_string(&ledger_path)
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_else(|| serde_json::json!({}));
+    // The hook creates the ledger; a hook that exits without doing its work
+    // must not pass as "no fabricated rows".
+    let ledger: Value = serde_json::from_str(
+        &std::fs::read_to_string(&ledger_path).expect("the hook writes the ledger"),
+    )
+    .expect("the ledger is JSON");
     let no_fabricated_rows = ledger
         .get("queries")
         .and_then(Value::as_array)
         .map(|rows| {
-            rows.iter().all(|row| {
-                row.get("tool").and_then(Value::as_str) != Some("pre-commit")
-            })
+            rows.iter()
+                .all(|row| row.get("tool").and_then(Value::as_str) != Some("pre-commit"))
         })
         .unwrap_or(true);
     assert!(
         no_fabricated_rows,
         "pre-commit hook fabricated ledger rows: {ledger}"
     );
+}
+
+/// Git's own bash: on Windows `bash` on PATH may be WSL's launcher, which
+/// cannot run a hook against a Windows checkout. Same lookup as the unit
+/// tests' `hook_bash` in src/task/mod.rs.
+fn hook_bash() -> Option<std::path::PathBuf> {
+    if cfg!(windows) {
+        let out = std::process::Command::new("git")
+            .arg("--exec-path")
+            .output()
+            .ok()?;
+        let exec = std::path::PathBuf::from(String::from_utf8_lossy(&out.stdout).trim());
+        // <git>/mingw64/libexec/git-core -> <git>
+        let git_root = exec.parent()?.parent()?.parent()?.to_path_buf();
+        ["usr/bin/bash.exe", "bin/bash.exe"]
+            .iter()
+            .map(|rel| git_root.join(rel))
+            .find(|p| p.is_file())
+    } else {
+        Some(std::path::PathBuf::from("bash"))
+    }
 }
 
 /// Build a fully-populated receipt from raw query/content text. The raw text
@@ -686,7 +725,10 @@ fn receipt_fields_are_digest_only() {
     let v = sample_receipt(raw_query, raw_content).to_value();
     let obj = v.as_object().expect("receipt must be a JSON object");
     assert!(!obj.contains_key("query"), "raw query must never be stored");
-    assert!(!obj.contains_key("content"), "raw content must never be stored");
+    assert!(
+        !obj.contains_key("content"),
+        "raw content must never be stored"
+    );
     let qd = tool_receipts::digest(raw_query);
     let cd = tool_receipts::digest(raw_content);
     assert_eq!(v["query_digest"].as_str(), Some(qd.as_str()));
@@ -725,8 +767,14 @@ fn receipt_tool_invocations_are_additive_only() {
     tool_receipts::bump_tool_invocation(&mut doc, "neurostrata_related");
     tool_receipts::bump_tool_invocation(&mut doc, "neurostrata_related");
     tool_receipts::bump_tool_invocation(&mut doc, "neurostrata_taxonomy");
-    assert_eq!(doc["tool_invocations"]["neurostrata_related"].as_u64(), Some(2));
-    assert_eq!(doc["tool_invocations"]["neurostrata_taxonomy"].as_u64(), Some(1));
+    assert_eq!(
+        doc["tool_invocations"]["neurostrata_related"].as_u64(),
+        Some(2)
+    );
+    assert_eq!(
+        doc["tool_invocations"]["neurostrata_taxonomy"].as_u64(),
+        Some(1)
+    );
     assert!(doc.get("quota").is_none());
     assert!(doc.get("gate").is_none());
     assert!(doc.get("nudge").is_none());
@@ -755,7 +803,14 @@ fn receipts_are_private_and_digest_only() {
     let mut candidates = doc["queries"].as_array().cloned().unwrap_or_default();
     candidates.extend(doc["events"].as_array().cloned().unwrap_or_default());
 
-    let shareable = ["rule", "fact", "procedure", "action_type", "thesis", "concept"];
+    let shareable = [
+        "rule",
+        "fact",
+        "procedure",
+        "action_type",
+        "thesis",
+        "concept",
+    ];
     let exported = mesh_exportable_rows(&candidates, &shareable);
     assert!(
         exported.iter().all(|row| row.get("event_id").is_none()),
@@ -792,7 +847,10 @@ fn receipt_status_reflects_real_outcome_not_dispatch_time() {
 
     assert_eq!(mk(&empty, false).status, ReceiptStatus::Empty);
     assert_eq!(mk(&unsupported, false).status, ReceiptStatus::Unsupported);
-    assert_eq!(mk("No relevant memories found.", false).status, ReceiptStatus::Empty);
+    assert_eq!(
+        mk("No relevant memories found.", false).status,
+        ReceiptStatus::Empty
+    );
     assert_eq!(mk("boom", true).status, ReceiptStatus::Failed);
 
     let ok = mk(&success, false);
@@ -827,11 +885,18 @@ fn every_graph_tool_has_post_dispatch_receipt_path() {
         .to_value();
         assert_eq!(receipt["tool"].as_str(), Some(*tool));
         assert_eq!(receipt["status"].as_str(), Some("success"));
-        assert_eq!(receipt.as_object().unwrap().len(), RECEIPT_FIELD_NAMES.len());
+        assert_eq!(
+            receipt.as_object().unwrap().len(),
+            RECEIPT_FIELD_NAMES.len()
+        );
         assert!(!route_class(tool).is_empty());
         covered.insert(*tool);
     }
-    assert_eq!(covered.len(), 8, "R8 requires all eight graph tools covered");
+    assert_eq!(
+        covered.len(),
+        8,
+        "R8 requires all eight graph tools covered"
+    );
     for required in [
         "neurostrata_memories_for_file",
         "neurostrata_related",
@@ -914,7 +979,10 @@ fn validate_warns_only_on_unresolved_applicable_triggers() {
         clean["recommendations"].as_array().unwrap().is_empty(),
         "a genuine one-hop lookup must not warn"
     );
-    assert!(clean["unresolved_trigger_ids"].as_array().unwrap().is_empty());
+    assert!(clean["unresolved_trigger_ids"]
+        .as_array()
+        .unwrap()
+        .is_empty());
 
     // Applicable T_HIGH_BLAST with no genuine related receipt: the prescribed
     // action was emitted, but the escalation dispatch failed. The one-hop
@@ -954,7 +1022,11 @@ fn validate_warns_only_on_unresolved_applicable_triggers() {
         .iter()
         .map(|v| v.as_str().unwrap())
         .collect();
-    assert_eq!(codes, vec![W_GRAPH_NO_EXPANSION], "only the unmet escalation warns");
+    assert_eq!(
+        codes,
+        vec![W_GRAPH_NO_EXPANSION],
+        "only the unmet escalation warns"
+    );
     assert_eq!(report["high_blast_radius_unexplored"], true);
     assert_eq!(
         report["unresolved_trigger_ids"],

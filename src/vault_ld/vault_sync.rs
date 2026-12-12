@@ -2,7 +2,7 @@
 //!
 //! Contains the shared MCP + CLI handler plus entry-point export/import logic.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -246,9 +246,11 @@ pub fn note_to_turtle(note: &VaultNote) -> Result<String, String> {
     turtle.push_str(&format!("@prefix yaml: <{}> .\n", YAML_LD_CONTEXT));
     turtle.push_str("\n");
 
-    // Memory ids are UUIDs/bare slugs, not absolute IRIs; wrap them in a
-    // stable urn: so the Turtle parses. Preserve ids that are already IRIs.
-    let subject = if note.id.contains(':') {
+    // Memory ids are UUIDs/bare slugs or qualified `ns::path` names, not
+    // absolute IRIs. A colon in the first path segment of a relative IRI is
+    // illegal, so only absolute IRIs are used verbatim; every other id gets
+    // the stable urn: wrapper.
+    let subject = if note.id.contains("://") || note.id.starts_with("urn:") {
         note.id.clone()
     } else {
         format!("urn:vault:{}", note.id)
@@ -489,6 +491,116 @@ fn write_export_destination(path: &Path, contents: &[u8]) -> Result<(), String> 
         .map_err(|e| format!("Failed to write {}: {}", path.display(), e))
 }
 
+/// Read the `namespace` stamp from an exported note, if present.
+///
+/// The stamp is written only by `VaultNote::to_markdown_with_namespace`.
+/// Hand-authored YAML-LD notes have no stamp and must never be retired by
+/// an export; neither may notes another namespace exported into the vault.
+fn exported_namespace(markdown: &str) -> Option<String> {
+    let markdown = markdown.strip_prefix('\u{feff}').unwrap_or(markdown);
+    let mut lines = markdown.lines();
+    if lines.next().map(|line| line.trim()) != Some("---") {
+        return None;
+    }
+    let mut frontmatter_lines = Vec::new();
+    let mut closed = false;
+    for line in lines {
+        if !closed {
+            if line.trim() == "---" {
+                closed = true;
+            } else {
+                frontmatter_lines.push(line);
+            }
+        }
+    }
+    if !closed || frontmatter_lines.is_empty() {
+        return None;
+    }
+    // Strict line parse of the plain scalar our exporter writes. No
+    // deserialization of caller-controlled text: a quoted or ambiguous value
+    // is simply treated as unstamped and therefore never retired.
+    let mut namespace = None;
+    for line in frontmatter_lines {
+        let trimmed = line.trim_start();
+        let Some(value) = trimmed.strip_prefix("namespace:") else {
+            continue;
+        };
+        if namespace.is_some() {
+            return None;
+        }
+        let value = value.trim();
+        if value.is_empty()
+            || value.starts_with(['"', '\''])
+            || value.chars().any(|c| c.is_control() || c == '#')
+        {
+            return None;
+        }
+        namespace = Some(value.to_string());
+    }
+    namespace
+}
+
+/// Retire stale exports for notes that left the active set.
+///
+/// Only files that parse as a NeuroStrata-exported YAML-LD note stamped with
+/// the exporting namespace AND whose `@id` is absent from `active_ids` are
+/// renamed to `<name>.md.retired`. The importer collects only `.md` entries,
+/// so a tombstone is inert and can never resurrect a retired note.
+/// User-authored Markdown (no YAML-LD frontmatter), notes belonging to other
+/// namespaces, unstamped legacy notes, importer history projections, and
+/// still-active notes are left untouched. Returns retired ids in order.
+fn tombstone_stale_vault_exports(
+    vault_dir: &Path,
+    active_ids: &BTreeSet<String>,
+    namespace: &str,
+) -> Result<Vec<String>, String> {
+    let mut retired = Vec::new();
+    let entries = std::fs::read_dir(vault_dir)
+        .map_err(|e| format!("Failed to read vault directory: {}", e))?;
+    for entry in entries {
+        let path = match entry {
+            Ok(entry) => entry.path(),
+            Err(e) => return Err(format!("Failed to read vault entry: {}", e)),
+        };
+        if !path.is_file() || path.extension().and_then(|s| s.to_str()) != Some("md") {
+            continue;
+        }
+        // A parse failure means this is not a NeuroStrata export; leave it
+        // exactly as the user wrote it.
+        let Ok(content) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        let Ok(note) = VaultNote::from_markdown(&content) else {
+            continue;
+        };
+        if note.context != YAML_LD_CONTEXT || note.id.contains(".vault-history.") {
+            continue;
+        }
+        // A shared vault can hold exports from other namespaces and notes
+        // the user wrote for import. Neither belongs to this export's
+        // active set, but neither may be retired by it either.
+        if exported_namespace(&content).as_deref() != Some(namespace) {
+            continue;
+        }
+        if active_ids.contains(&note.id) {
+            continue;
+        }
+        let mut tombstone_name = path.clone().into_os_string();
+        tombstone_name.push(".retired");
+        let tombstone = PathBuf::from(tombstone_name);
+        if tombstone.exists() {
+            std::fs::remove_file(&tombstone).map_err(|e| {
+                format!("Failed to replace tombstone {}: {}", tombstone.display(), e)
+            })?;
+        }
+        std::fs::rename(&path, &tombstone)
+            .map_err(|e| format!("Failed to retire stale export {}: {}", path.display(), e))?;
+        retired.push(note.id);
+    }
+    retired.sort();
+    Ok(retired)
+}
+
 /// Export vault contents to the configured path using the default caps.
 pub async fn export_vault(
     config: VaultSyncConfig,
@@ -522,20 +634,26 @@ pub async fn export_vault_with_limits(
         .await
         .map_err(|e| format!("Failed to list memories: {}", e))?;
 
-    // Filter by ReBAC can_read_memory, then drop retired rows: an export is
-    // the current-knowledge surface, and `list` is generation-scoped only.
     let principal = config.principal.as_deref().unwrap_or("default");
     let now = chrono::Utc::now().timestamp();
+
+    // Staleness must be judged against the UNFILTERED store view (Codex
+    // review 4670091162). A note can be live yet unreadable to this export
+    // principal (ReBAC), or written by a newer overlapping export from a
+    // different snapshot. Deriving `active_ids` from `filtered` renamed both
+    // kinds of still-active Markdown exports to `.retired`.
+    let active_ids: BTreeSet<String> = memories
+        .iter()
+        .filter(|m| !crate::store::ladybug::is_retired_at(&m.payload.metadata, now))
+        .map(|m| m.id.clone())
+        .collect();
+
+    // Filter by ReBAC can_read_memory, then drop retired rows: an export is
+    // the current-knowledge surface, and `list` is generation-scoped only.
     let filtered: Vec<SearchResult> = memories
         .into_iter()
         .filter(|m| rebac::can_read_memory(principal, &m.payload.user_id, &m.payload.metadata))
-        .filter(|m| {
-            let metadata = &m.payload.metadata;
-            !crate::store::ladybug::is_retired_at(metadata, now)
-                && metadata
-                    .get("superseded_by")
-                    .map_or(true, serde_json::Value::is_null)
-        })
+        .filter(|m| !crate::store::ladybug::is_retired_at(&m.payload.metadata, now))
         .collect();
 
     // Convert to VaultNotes
@@ -561,7 +679,7 @@ pub async fn export_vault_with_limits(
     }
     let mut export_total_bytes: u64 = 0;
     for note in &notes {
-        let size = note.to_markdown().len() as u64;
+        let size = note.to_markdown_with_namespace(&config.namespace).len() as u64;
         if size > limits.max_file_bytes {
             return Err(format!(
                 "vault export file for id '{}' exceeds maximum of {} bytes",
@@ -620,7 +738,7 @@ pub async fn export_vault_with_limits(
             unsafe_destination = true;
             continue;
         }
-        planned_writes.push((filepath, note.to_markdown()));
+        planned_writes.push((filepath, note.to_markdown_with_namespace(&config.namespace)));
     }
 
     // Generate the Canvas and check its destination too, still before any
@@ -655,6 +773,14 @@ pub async fn export_vault_with_limits(
         } else {
             exported += 1;
         }
+    }
+
+    // Issue #372: an earlier export may have left a `.md` file behind for a
+    // note that has since retired. Tombstone it so a reimport cannot bring it
+    // back as live knowledge, without touching user-authored files.
+    if let Err(e) = tombstone_stale_vault_exports(&canonical_vault, &active_ids, &config.namespace)
+    {
+        errors.push(e);
     }
 
     write_export_destination(&canvas_path, canvas_json.as_bytes())?;
@@ -798,6 +924,10 @@ async fn exact_keep_targets(
 /// a vault declaration.
 fn vault_declared_targets(prior: &crate::traits::MemoryPayload) -> Option<Vec<String>> {
     let metadata = &prior.metadata;
+    // Vault-owned by provenance stamp - or by the legacy leg: a row written
+    // before `vault_source` existed carries `exact_edge_targets` alone. The
+    // store boundary strips caller-supplied stamps on new writes, so a
+    // stored exact-only row is a legacy vault row, not a caller forgery.
     let vault_owned = metadata
         .get("vault_source")
         .and_then(Value::as_bool)
@@ -882,6 +1012,25 @@ fn strip_history_edge_declarations(metadata: &mut serde_json::Value) {
 }
 
 /// A failed history rollback must be surfaced, never treated as success.
+/// A bare history id stays readable when the head id is short enough, otherwise
+/// the prefix is content-addressed. A qualified head id (`ns::path`) always
+/// takes the hashed form: its history copy belongs to the same namespace, so a
+/// readable candidate would carry a second `::` and a redundant owner prefix.
+/// Ask the shared validator rather than re-deriving the cap: any future bound
+/// is then honoured automatically.
+fn vault_history_id(note_id: &str) -> String {
+    let uuid = uuid::Uuid::new_v4();
+    let candidate = format!("{note_id}.vault-history.{uuid}");
+    if !note_id.contains(crate::domain::NAMESPACE_SEPARATOR)
+        && crate::domain::validate_id(&candidate).is_ok()
+    {
+        return candidate;
+    }
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(note_id.as_bytes());
+    format!("h{}.vault-history.{uuid}", &hex::encode(digest)[..32])
+}
+
 fn cleanup_orphan_error(history_id: &str, cleanup_err: &str) -> String {
     format!(
         "ORPHAN HISTORY: could not roll back history row {history_id} after a head write failure: {cleanup_err}"
@@ -1171,7 +1320,6 @@ pub async fn import_vault_with_limits(
         related: Vec<String>,
         history: Option<(String, Vec<f32>, crate::traits::MemoryPayload)>,
     }
-
     let mut planned: Vec<Planned> = Vec::new();
     // An unchanged declarer skips planning, so its edge can never observe a
     // preferred target that only arrives in this turn. Record the declaration
@@ -1189,14 +1337,21 @@ pub async fn import_vault_with_limits(
             continue;
         }
 
-        let (prior_vector, prior_payload) = match store.get(&config.namespace, &note.id).await {
-            Ok(Some(pair)) => (Some(pair.0), Some(pair.1)),
-            Ok(None) => (None, None),
-            Err(e) => {
-                errors.push(format!("Failed to read prior head {}: {}", note.id, e));
-                continue;
-            }
-        };
+        // A prior head may carry a noncanonical spelling from an older
+        // release. Read canonical-first with a raw fallback and keep the
+        // effective id, so every following write and edge names the row that
+        // exists instead of forking a canonical twin.
+        let (prior_vector, prior_payload, effective_id) =
+            match crate::server::lookup_effective_row(store.as_ref(), &config.namespace, &note.id)
+                .await
+            {
+                Ok(Some((effective, vector, payload))) => (Some(vector), Some(payload), effective),
+                Ok(None) => (None, None, note.id.clone()),
+                Err(e) => {
+                    errors.push(format!("Failed to read prior head {}: {}", note.id, e));
+                    continue;
+                }
+            };
 
         // #336 backstop: a stub is additive only. If a prior head exists for
         // a stub id (a write landed between resolution and planning), refuse
@@ -1253,7 +1408,7 @@ pub async fn import_vault_with_limits(
                 // stays a silent no-op, exactly as the unchanged path was before.
                 if writable_prior(principal, prior).is_ok() {
                     if let Some(declared) = vault_declared_targets(prior) {
-                        unchanged_declarers.push((note.id.clone(), declared));
+                        unchanged_declarers.push((effective_id.clone(), declared));
                     }
                 }
                 continue;
@@ -1313,15 +1468,18 @@ pub async fn import_vault_with_limits(
             }
             // `visible_to` / `eligibility` (and any future structured field)
             // already came across in the wholesale copy above.
-            let history_id = format!("{}.vault-history.{}", note.id, uuid::Uuid::new_v4());
-            retire_metadata(&mut prior.metadata, &note.id, now);
+            // The history row and its stamps name the row that actually exists:
+            // a case-variant address resolves to `effective_id`, so retiring
+            // the prior head under the caller's spelling would point the
+            // lineage at a twin that was never written.
+            let history_id = vault_history_id(&effective_id);
+            retire_metadata(&mut prior.metadata, &effective_id, now);
             strip_history_edge_declarations(&mut prior.metadata);
-            metadata["supersedes"] = serde_json::json!(history_id);
             history = Some((history_id, hv, prior));
         }
 
         planned.push(Planned {
-            id: note.id,
+            id: effective_id,
             vector,
             metadata,
             content: note.content,
@@ -1335,10 +1493,13 @@ pub async fn import_vault_with_limits(
     let mut imported = 0;
     let mut imported_ids: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
     let mut deferred_retry: Vec<(String, Vec<f32>, crate::traits::MemoryPayload)> = Vec::new();
-    for item in planned {
-        let cleanup_id = item.history.as_ref().map(|(id, _, _)| id.clone());
-        if let Some((history_id, history_vector, history_payload)) = item.history {
-            if let Err(e) = store
+    for mut item in planned {
+        // The staged history row's real id, known only after its write: the
+        // store may keep a raw spelling or report the canonical one. Rollback
+        // and the head's `supersedes` pointer must name what landed.
+        let mut cleanup_id = None;
+        if let Some((history_id, history_vector, history_payload)) = item.history.take() {
+            match store
                 .upsert(
                     &config.namespace,
                     &history_id,
@@ -1347,8 +1508,14 @@ pub async fn import_vault_with_limits(
                 )
                 .await
             {
-                errors.push(format!("Failed to preserve history for {}: {}", item.id, e));
-                continue;
+                Ok(hist_report) => {
+                    cleanup_id = Some(hist_report.id.clone());
+                    item.metadata["supersedes"] = serde_json::json!(hist_report.id);
+                }
+                Err(e) => {
+                    errors.push(format!("Failed to preserve history for {}: {}", item.id, e));
+                    continue;
+                }
             }
         }
 
@@ -1381,14 +1548,23 @@ pub async fn import_vault_with_limits(
         {
             Ok(report) => {
                 imported += 1;
-                imported_ids.insert(item.id.clone());
+                // The store reports the row it actually wrote: a raw spelling
+                // it kept in place, or the canonical spelling it minted. Edge
+                // reconciliation and the imported set must use that id.
+                let effective_id = report.id.clone();
+                imported_ids.insert(effective_id.clone());
                 if let Err(e) = store
-                    .reconcile_declared_edges(&config.namespace, &item.id, "RELATES_TO", &keep.ids)
+                    .reconcile_declared_edges(
+                        &config.namespace,
+                        &effective_id,
+                        "RELATES_TO",
+                        &keep.ids,
+                    )
                     .await
                 {
                     errors.push(format!(
                         "Failed to retire stale edges for {}: {}",
-                        item.id, e
+                        effective_id, e
                     ));
                 }
                 // A declarer may precede its target in id order, and an alias
@@ -1397,7 +1573,7 @@ pub async fn import_vault_with_limits(
                 // stored.
                 if !report.deferred_edges.is_empty() || keep.pending_preferred {
                     if let Some((payload, vector)) = retry {
-                        deferred_retry.push((item.id.clone(), vector, payload));
+                        deferred_retry.push((effective_id, vector, payload));
                     }
                 }
             }
@@ -1480,10 +1656,23 @@ pub async fn handle_vault_sync(
         .and_then(|v| v.as_str())
         .unwrap_or("export");
 
-    let namespace = args
-        .get("namespace")
-        .and_then(|v| v.as_str())
-        .unwrap_or("NeuroStrata");
+    // Argument syntax first: a present namespace is validated unchanged
+    // before the sync opens the store or walks the vault. An absent one keeps
+    // the documented `NeuroStrata` default.
+    let namespace = match crate::domain::optional_namespace_arg(args, "NeuroStrata") {
+        Ok(ns) => ns,
+        Err(e) => {
+            return serde_json::json!({
+                "success": false,
+                "message": e.to_string(),
+                "notes_exported": 0,
+                "topology_exported": false,
+                "canvas_path": null,
+                "errors": [],
+            })
+            .to_string();
+        }
+    };
 
     let vault_path = args
         .get("vault_path")
@@ -1576,6 +1765,29 @@ mod tests {
             related: related.iter().map(|s| s.to_string()).collect(),
             content: String::new(),
         }
+    }
+
+    /// Seed a row the public write gate now refuses: export sanitization must
+    /// still handle legacy rows whose ids predate DR-2, so the test writes the
+    /// row directly instead of weakening `upsert`.
+    async fn seed_legacy_row(
+        store: &crate::store::ladybug::LadybugStore,
+        namespace: &str,
+        id: &str,
+    ) {
+        let query = format!(
+            "CREATE (:Memory {{id: '{}', namespace: '{}', content: '{}', memory_type: 'fact', location: '', metadata: '{{}}'}})",
+            crate::store::ladybug::escape_ladybug_string(id),
+            crate::store::ladybug::escape_ladybug_string(namespace),
+            crate::store::ladybug::escape_ladybug_string(&format!("body of {id}")),
+        );
+        store
+            .with_conn(move |conn| {
+                conn.query(&query)?;
+                Ok(())
+            })
+            .await
+            .expect("seed legacy row");
     }
 
     #[test]
@@ -2763,30 +2975,22 @@ mod tests {
         let root = std::env::temp_dir().join(format!("ns-col-{}", uuid::Uuid::new_v4()));
         let vault = root.join("vault");
         std::fs::create_dir_all(&vault).expect("create vault");
-        let store: std::sync::Arc<dyn VectorStore> = std::sync::Arc::new(
-            crate::store::ladybug::LadybugStore::for_testing(&root.join("db"), 4)
+        let store = std::sync::Arc::new(
+            crate::store::ladybug::LadybugStore::for_testing(root.join("db"), 4)
                 .expect("temp store"),
         );
         let ns = "vault_collision";
         store.init(ns).await.expect("init");
-        for id in ["a/b", "a:b", r"a\b"] {
-            store
-                .upsert(
-                    ns,
-                    id,
-                    vec![0.0; 4],
-                    crate::traits::MemoryPayload {
-                        content: format!("body of {id}"),
-                        user_id: "default".to_string(),
-                        memory_type: "fact".to_string(),
-                        agent_name: None,
-                        location: String::new(),
-                        location_lines: String::new(),
-                        metadata: serde_json::json!({}),
-                    },
-                )
-                .await
-                .expect("seed note");
+        // Three distinct ids whose `:` and `/` path separators flatten to the
+        // same `vault_collision__x_y_z.md` filename. Each id names the
+        // namespace that owns it, so the store's ownership gate cannot refuse
+        // a seed before the collision assertions run.
+        for id in [
+            "vault_collision::x/y/z",
+            "vault_collision::x/y:z",
+            "vault_collision::x:y/z",
+        ] {
+            seed_legacy_row(&store, ns, id).await;
         }
         let config = VaultSyncConfig {
             namespace: ns.to_string(),
@@ -2808,7 +3012,10 @@ mod tests {
             result.errors
         );
         assert!(
-            result.errors.iter().any(|e| e.contains("a_b.md")),
+            result
+                .errors
+                .iter()
+                .any(|e| e.contains("vault_collision__x_y_z.md")),
             "{:?}",
             result.errors
         );
@@ -2819,10 +3026,12 @@ mod tests {
             .count();
         assert_eq!(md_count, 1, "only one file may be written");
 
-        // Re-import into a fresh store + namespace: count must match export.
-        let fresh_ns = "vault_collision_reimport";
+        // Re-import into a fresh store: count must match export. The namespace
+        // stays the same because the exported frontmatter names qualified ids
+        // owned by it; a foreign prefix is refused at the store by design.
+        let fresh_ns = ns;
         let fresh_store: std::sync::Arc<dyn VectorStore> = std::sync::Arc::new(
-            crate::store::ladybug::LadybugStore::for_testing(&root.join("db2"), 4)
+            crate::store::ladybug::LadybugStore::for_testing(root.join("db2"), 4)
                 .expect("fresh temp store"),
         );
         fresh_store
@@ -2859,29 +3068,13 @@ mod tests {
         let root = std::env::temp_dir().join(format!("ns-exp-{}", uuid::Uuid::new_v4()));
         let vault = root.join("vault");
         std::fs::create_dir_all(&vault).expect("create vault");
-        let store: std::sync::Arc<dyn VectorStore> = std::sync::Arc::new(
-            crate::store::ladybug::LadybugStore::for_testing(&root.join("db"), 4)
+        let store = std::sync::Arc::new(
+            crate::store::ladybug::LadybugStore::for_testing(root.join("db"), 4)
                 .expect("temp store"),
         );
         let ns = "vault_exp";
         store.init(ns).await.expect("init");
-        store
-            .upsert(
-                ns,
-                r"..\..\outside\victim",
-                vec![0.0; 4],
-                crate::traits::MemoryPayload {
-                    content: "hostile".to_string(),
-                    user_id: "default".to_string(),
-                    memory_type: "fact".to_string(),
-                    agent_name: None,
-                    location: String::new(),
-                    location_lines: String::new(),
-                    metadata: serde_json::json!({}),
-                },
-            )
-            .await
-            .expect("seed hostile id");
+        seed_legacy_row(&store, ns, r"..\..\outside\victim").await;
         let config = VaultSyncConfig {
             namespace: ns.to_string(),
             vault_path: vault.clone(),
@@ -5296,12 +5489,15 @@ mod tests {
                     memory_type: "fact".to_string(),
                     location: String::new(),
                     user_id: "me".to_string(),
-                    agent_name: None,
+                    // Vault-owned seed: only the trusted importer keeps
+                    // its stamps past the store boundary.
+                    agent_name: Some(crate::store::ladybug::VAULT_IMPORTER_AGENT.to_string()),
                     location_lines: String::new(),
                     metadata: serde_json::json!({
                         "canonical_sha256": alias.canonical_sha256,
                         "fingerprint_version": FINGERPRINT_VERSION,
                         "exact_edge_targets": true,
+                        "vault_source": true,
                     }),
                 },
             )
@@ -5313,6 +5509,7 @@ mod tests {
             "fingerprint_version": FINGERPRINT_VERSION,
             "related_to": ["z"],
             "exact_edge_targets": true,
+            "vault_source": true,
         });
         if let Some(mesh) = mesh {
             metadata["mesh"] = mesh;
@@ -5327,7 +5524,7 @@ mod tests {
                     memory_type: "fact".to_string(),
                     location: String::new(),
                     user_id: owner.to_string(),
-                    agent_name: None,
+                    agent_name: Some(crate::store::ladybug::VAULT_IMPORTER_AGENT.to_string()),
                     location_lines: String::new(),
                     metadata: metadata.clone(),
                 },
@@ -5349,7 +5546,7 @@ mod tests {
                     memory_type: "fact".to_string(),
                     location: String::new(),
                     user_id: owner.to_string(),
-                    agent_name: None,
+                    agent_name: Some(crate::store::ladybug::VAULT_IMPORTER_AGENT.to_string()),
                     location_lines: String::new(),
                     metadata: declared,
                 },
@@ -5989,6 +6186,284 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    /// Issue #372: a note retired after a prior export must not survive as a
+    /// live `.md`; user-authored files stay untouched; reimport cannot
+    /// resurrect the retired note.
+    #[tokio::test]
+    async fn export_tombstones_stale_files_without_touching_user_notes() {
+        let root =
+            std::env::temp_dir().join(format!("ns-vault-stale-export-{}", uuid::Uuid::new_v4()));
+        let vault = root.join("vault");
+        std::fs::create_dir_all(&vault).expect("create vault");
+        let store: std::sync::Arc<dyn VectorStore> = std::sync::Arc::new(
+            crate::store::ladybug::LadybugStore::for_testing(root.join("db"), 4)
+                .expect("temp store"),
+        );
+        let ns = "vault_stale_export";
+        store.init(ns).await.expect("init");
+        store
+            .upsert(
+                ns,
+                "keep-note",
+                vec![0.0; 4],
+                crate::traits::MemoryPayload {
+                    content: "keep body".to_string(),
+                    user_id: "default".to_string(),
+                    memory_type: "fact".to_string(),
+                    agent_name: None,
+                    location: String::new(),
+                    location_lines: String::new(),
+                    metadata: serde_json::json!({}),
+                },
+            )
+            .await
+            .expect("seed keep");
+
+        let config = vault_config(&root, &vault, ns);
+        let first = export_vault(config.clone(), store.clone())
+            .await
+            .expect("first export");
+        assert!(first.success, "{:?}", first.errors);
+        assert!(vault.join("keep-note.md").exists());
+
+        // Simulate a prior export of a note that has since retired, plus an
+        // unrelated user-authored Markdown file in the same vault.
+        let stale = note("retired-note", &[]);
+        std::fs::write(
+            vault.join("retired-note.md"),
+            stale.to_markdown_with_namespace(ns),
+        )
+        .expect("write stale export");
+        std::fs::write(vault.join("my-journal.md"), "# My journal\n\nJust me.\n")
+            .expect("write user file");
+
+        let second = export_vault(config.clone(), store.clone())
+            .await
+            .expect("re-export");
+        assert!(second.success, "{:?}", second.errors);
+        assert!(vault.join("keep-note.md").exists(), "active note must stay");
+        assert!(
+            !vault.join("retired-note.md").exists(),
+            "retired note must be tombstoned"
+        );
+        assert!(
+            vault.join("retired-note.md.retired").exists(),
+            "tombstone file must exist"
+        );
+        assert_eq!(
+            std::fs::read_to_string(vault.join("my-journal.md")).unwrap(),
+            "# My journal\n\nJust me.\n",
+            "user-authored file must be untouched"
+        );
+
+        // Reimport cannot resurrect the retired note: the tombstone's
+        // extension is not `md`, so the importer never collects it.
+        let fresh_root = root.join("fresh");
+        std::fs::create_dir_all(&fresh_root).expect("create fresh root");
+        let fresh_store: std::sync::Arc<dyn VectorStore> = std::sync::Arc::new(
+            crate::store::ladybug::LadybugStore::for_testing(fresh_root.join("db"), 4)
+                .expect("fresh store"),
+        );
+        let fresh_ns = "vault_stale_reimport";
+        fresh_store.init(fresh_ns).await.expect("init fresh");
+        let import_cfg = vault_config(&root, &vault, fresh_ns);
+        let imported = import_vault(
+            import_cfg,
+            fresh_store.clone(),
+            std::sync::Arc::new(TestEmbedder),
+        )
+        .await
+        .expect("import");
+        let ids: Vec<String> = fresh_store
+            .list(fresh_ns, None, None)
+            .await
+            .expect("list")
+            .into_iter()
+            .map(|r| r.id)
+            .collect();
+        assert!(
+            ids.iter().any(|id| id.contains("keep-note")),
+            "active note must reimport: {:?}",
+            ids
+        );
+        assert!(
+            !ids.iter().any(|id| id.contains("retired-note")),
+            "retired note must not be resurrected: {:?} (errors {:?})",
+            ids,
+            imported.errors
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Proof claim c6 (PR #400): the stale-export tombstone pass must be
+    /// scoped to the exporting namespace. A shared vault may also hold
+    /// another namespace's exports and hand-written YAML-LD notes.
+    #[tokio::test]
+    async fn export_tombstones_only_its_own_namespace_in_a_shared_vault() {
+        let root = std::env::temp_dir().join(format!("ns-vault-shared-{}", uuid::Uuid::new_v4()));
+        let vault = root.join("vault");
+        std::fs::create_dir_all(&vault).expect("create vault");
+        let store: std::sync::Arc<dyn VectorStore> = std::sync::Arc::new(
+            crate::store::ladybug::LadybugStore::for_testing(root.join("db"), 4)
+                .expect("temp store"),
+        );
+        let probe_ns = "vault_shared_probe";
+        let other_ns = "vault_shared_other";
+        for ns in [probe_ns, other_ns] {
+            store.init(ns).await.expect("init namespace");
+            for suffix in ["a", "b", "c"] {
+                let id = format!("{ns}-{suffix}");
+                store
+                    .upsert(
+                        ns,
+                        &id,
+                        vec![0.0; 4],
+                        crate::traits::MemoryPayload {
+                            content: format!("body of {id}"),
+                            user_id: "default".to_string(),
+                            memory_type: "fact".to_string(),
+                            agent_name: None,
+                            location: String::new(),
+                            location_lines: String::new(),
+                            metadata: serde_json::json!({}),
+                        },
+                    )
+                    .await
+                    .expect("seed note");
+            }
+        }
+        let probe_cfg = vault_config(&root, &vault, probe_ns);
+        let other_cfg = vault_config(&root, &vault, other_ns);
+
+        let first_probe = export_vault(probe_cfg.clone(), store.clone())
+            .await
+            .expect("first probe export");
+        assert!(first_probe.success, "{:?}", first_probe.errors);
+
+        let other_export = export_vault(other_cfg.clone(), store.clone())
+            .await
+            .expect("other export");
+        assert!(other_export.success, "{:?}", other_export.errors);
+        for suffix in ["a", "b", "c"] {
+            let file = format!("{probe_ns}-{suffix}.md");
+            assert!(
+                vault.join(&file).exists() && !vault.join(format!("{file}.retired")).exists(),
+                "{file} must survive another namespace's export"
+            );
+        }
+
+        let probe_export = export_vault(probe_cfg.clone(), store.clone())
+            .await
+            .expect("probe export");
+        assert!(probe_export.success, "{:?}", probe_export.errors);
+        for suffix in ["a", "b", "c"] {
+            let file = format!("{other_ns}-{suffix}.md");
+            assert!(
+                vault.join(&file).exists() && !vault.join(format!("{file}.retired")).exists(),
+                "{file} must survive probe's export"
+            );
+        }
+
+        // A hand-authored YAML-LD note carries no namespace stamp.
+        std::fs::write(
+            vault.join("hand-authored.md"),
+            note("hand-authored", &[]).to_markdown(),
+        )
+        .expect("write hand-authored note");
+        // An own-namespace note that left the active set must still retire.
+        std::fs::write(
+            vault.join(format!("{probe_ns}-stale.md")),
+            note("stale", &[]).to_markdown_with_namespace(probe_ns),
+        )
+        .expect("write stale own-namespace export");
+
+        let reexport = export_vault(probe_cfg, store).await.expect("re-export");
+        assert!(reexport.success, "{:?}", reexport.errors);
+        assert!(
+            vault.join("hand-authored.md").exists(),
+            "hand-authored YAML-LD note must not be retired"
+        );
+        assert!(
+            vault.join(format!("{probe_ns}-stale.md.retired")).exists(),
+            "own stale export must still be tombstoned"
+        );
+        for suffix in ["a", "b", "c"] {
+            let file = format!("{other_ns}-{suffix}.md");
+            assert!(
+                vault.join(&file).exists() && !vault.join(format!("{file}.retired")).exists(),
+                "{file} must survive the re-export"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Codex review 4670091162: an active export unreadable to the current
+    /// principal must not be renamed to `.retired` by a re-export.
+    #[tokio::test]
+    async fn reexport_preserves_active_exports_unreadable_to_principal() {
+        let root =
+            std::env::temp_dir().join(format!("ns-vault-rebac-export-{}", uuid::Uuid::new_v4()));
+        let vault = root.join("vault");
+        std::fs::create_dir_all(&vault).expect("create vault");
+        let store: std::sync::Arc<dyn VectorStore> = std::sync::Arc::new(
+            crate::store::ladybug::LadybugStore::for_testing(root.join("db"), 4)
+                .expect("temp store"),
+        );
+        let ns = "vault_rebac_export";
+        store.init(ns).await.expect("init");
+        // Owned by alice and restricted to her: admin can export it, bob
+        // cannot read it.
+        store
+            .upsert(
+                ns,
+                "restricted-note",
+                vec![0.0; 4],
+                crate::traits::MemoryPayload {
+                    content: "restricted body".to_string(),
+                    user_id: "alice".to_string(),
+                    memory_type: "fact".to_string(),
+                    agent_name: None,
+                    location: String::new(),
+                    location_lines: String::new(),
+                    metadata: serde_json::json!({"visible_to": ["alice"]}),
+                },
+            )
+            .await
+            .expect("seed restricted");
+
+        let config = vault_config(&root, &vault, ns);
+        let admin_cfg = VaultSyncConfig {
+            principal: Some("admin".to_string()),
+            ..config.clone()
+        };
+        let first = export_vault(admin_cfg, store.clone())
+            .await
+            .expect("admin export");
+        assert!(first.success, "{:?}", first.errors);
+        assert!(vault.join("restricted-note.md").exists());
+
+        // Bob cannot read the note, so it is not rewritten; the file from the
+        // admin export is still active and must survive the re-export.
+        let bob_cfg = VaultSyncConfig {
+            principal: Some("bob".to_string()),
+            ..config
+        };
+        let second = export_vault(bob_cfg, store.clone())
+            .await
+            .expect("bob re-export");
+        assert!(second.success, "{:?}", second.errors);
+        assert!(
+            vault.join("restricted-note.md").exists(),
+            "active-but-unreadable export must not be retired: {:?}",
+            second.errors
+        );
+        assert!(!vault.join("restricted-note.md.retired").exists());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     /// #344: a stale export's history file must not become live knowledge.
     #[tokio::test]
     async fn import_ignores_stale_vault_history_files() {
@@ -6197,5 +6672,160 @@ mod tests {
         assert_eq!(head.metadata["fingerprint_version"], serde_json::json!(2));
         assert!(head.metadata.get("supersedes").is_none());
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The history id is derived from the shared validator, not a hand-rolled
+    /// length budget, and a qualified head id always takes the hashed form:
+    /// whatever DR-2 refuses today (a path-bearing spelling, a qualified
+    /// prefix, or an id already near the cap) becomes content-addressed, while
+    /// a plain bare id keeps its readable prefix.
+    #[test]
+    fn vault_history_ids_stay_valid_for_every_note_shape() {
+        let long = format!("note-{}", "x".repeat(120));
+        for note_id in [
+            "src/lib.rs",
+            "file:src/lib.rs",
+            "src/Makefile",
+            long.as_str(),
+            "probe::src/lib.rs",
+            "probe::note-1",
+        ] {
+            let history = vault_history_id(note_id);
+            assert!(
+                history.starts_with('h'),
+                "{note_id:?} must hash its history id"
+            );
+            assert!(
+                crate::domain::validate_id(&history).is_ok(),
+                "{note_id:?} produced an invalid history id"
+            );
+            assert!(
+                history.len() <= crate::domain::MAX_ID_CHARS,
+                "{note_id:?} produced an overlong history id: {} chars",
+                history.len()
+            );
+            assert!(
+                history.contains(".vault-history."),
+                "{note_id:?} lost the history marker"
+            );
+            assert!(
+                !history.contains(crate::domain::NAMESPACE_SEPARATOR),
+                "{note_id:?} kept a namespace separator in a hashed history id"
+            );
+            assert_ne!(vault_history_id(note_id), history, "each call is unique");
+        }
+        assert!(
+            vault_history_id("normal-note").starts_with("normal-note.vault-history."),
+            "a plain bare id keeps its readable prefix"
+        );
+    }
+
+    /// A pre-existing row written under a differently-cased prefix must not be
+    /// forked by a reimport that addresses it through that same spelling. The
+    /// history row is keyed to the row that exists, and its `superseded_by`
+    /// names that effective id, not the caller's spelling.
+    #[tokio::test]
+    async fn reimport_of_a_case_variant_head_keeps_one_row_and_a_bound_lineage() {
+        for (seed_id, effective_id) in [
+            // A legacy row stored with a noncanonical prefix, addressed in
+            // that same spelling: the write updates the row in place.
+            ("Probe::note-1", "Probe::note-1"),
+            // A canonical row addressed through the noncanonical prefix: the
+            // write lands on the canonical row it resolved to.
+            ("probe::note-1", "probe::note-1"),
+        ] {
+            let root =
+                std::env::temp_dir().join(format!("ns-vault-lineage-{}", uuid::Uuid::new_v4()));
+            let vault = root.join("vault");
+            std::fs::create_dir_all(&vault).expect("create vault");
+            let lb = std::sync::Arc::new(
+                crate::store::ladybug::LadybugStore::for_testing(root.join("db"), 4)
+                    .expect("temp store"),
+            );
+            let store: std::sync::Arc<dyn VectorStore> = lb.clone();
+            let ns = "probe";
+            store.init(ns).await.expect("init namespace");
+            let embedder: std::sync::Arc<dyn Embedder> = std::sync::Arc::new(TestEmbedder);
+
+            // Seed the prior head exactly as an older release left it. A
+            // noncanonical id cannot be seeded through `upsert` (which
+            // canonicalizes), so that row is created verbatim.
+            if seed_id == "Probe::note-1" {
+                let query = format!(
+                    "CREATE (:Memory {{id: '{}', namespace: '{}', content: 'old body', user_id: 'default', memory_type: 'fact', location: '', metadata: '{{\"vault_source\": true}}', embedding: [0.0, 0.0, 0.0, 0.0]}})",
+                    crate::store::ladybug::escape_ladybug_string(seed_id),
+                    crate::store::ladybug::escape_ladybug_string(ns),
+                );
+                lb.with_conn(move |conn| {
+                    conn.query(&query)?;
+                    Ok(())
+                })
+                .await
+                .expect("seed legacy prior head");
+            } else {
+                store
+                    .upsert(
+                        ns,
+                        seed_id,
+                        vec![0.0; 4],
+                        crate::traits::MemoryPayload {
+                            content: "old body".to_string(),
+                            user_id: "default".to_string(),
+                            memory_type: "fact".to_string(),
+                            agent_name: None,
+                            location: String::new(),
+                            location_lines: String::new(),
+                            metadata: serde_json::json!({"vault_source": true}),
+                        },
+                    )
+                    .await
+                    .expect("seed prior head");
+            }
+
+            let mut changed = note("Probe::note-1", &[]);
+            changed.content = "new body".to_string();
+            changed.canonical_sha256 = changed.fingerprint();
+            std::fs::write(vault.join("note-1.md"), changed.to_markdown()).expect("write note");
+
+            let result = import_vault(vault_config(&root, &vault, ns), store.clone(), embedder)
+                .await
+                .expect("import");
+            assert!(result.errors.is_empty(), "{:?}", result.errors);
+
+            let (_, head) = store
+                .get(ns, effective_id)
+                .await
+                .unwrap()
+                .unwrap_or_else(|| panic!("seed {seed_id}: the effective head must exist"));
+            let twin_id = if effective_id == "probe::note-1" {
+                "Probe::note-1"
+            } else {
+                "probe::note-1"
+            };
+            assert!(
+                store.get(ns, twin_id).await.unwrap().is_none(),
+                "seed {seed_id}: reimport forked {twin_id}"
+            );
+            assert_eq!(head.content, "new body", "seed {seed_id}");
+
+            let history_id = head.metadata["supersedes"]
+                .as_str()
+                .unwrap_or_else(|| panic!("seed {seed_id}: head must cite history"));
+            assert!(
+                history_id.starts_with('h'),
+                "a qualified head hashes its history id"
+            );
+            let (_, history) = store
+                .get(ns, history_id)
+                .await
+                .unwrap()
+                .unwrap_or_else(|| panic!("seed {seed_id}: history row must resolve"));
+            assert_eq!(
+                history.metadata["superseded_by"],
+                serde_json::json!(effective_id),
+                "seed {seed_id}: superseded_by must name the row that exists"
+            );
+            let _ = std::fs::remove_dir_all(&root);
+        }
     }
 }

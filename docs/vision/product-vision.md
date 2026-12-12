@@ -17,6 +17,8 @@ The engine unifies:
 - Counterfactual copy-on-write ontology scenarios
 - Fail-closed kinetic actions with bitemporal revert logs
 
+Memory and session state belong to a project. The home folder is never a session root unless it is itself a git checkout, so for a session started in the home folder, or in a folder under it that is not a project, neither the daemon nor the harness plugins write session files into the home folder.
+
 ## Three-Strata Cognitive Architecture
 
 The memory model is organized into three strata that mirror the cognitive sciences:
@@ -24,6 +26,10 @@ The memory model is organized into three strata that mirror the cognitive scienc
 1. **Global** — cross-project, always-available knowledge
 2. **Domain** — project-scoped and namespace-scoped rules and facts
 3. **Task** — the working memory of a single unit of work, including the **Central Executive** task machine that enforces locks and completion gates
+
+A task claim is a lease held by one session, live only while that session keeps calling; its claim decisions are proven in the formal kernel. Row retirement has one predicate across the store, the task gate, and completion extraction: an expiry in any writer shape (integer, float, or RFC 3339), a named replacement, an explicit retirement marker, or an unreadable expiry value all retire the row everywhere, so no surface forgives a row another hides.
+
+Only the session holding a task's claim, or its subagents, may change the task's status or complete it; a sessionless caller cannot bypass a live claim held by another session. Another session takes a live claim only by an explicit takeover with a reason and authenticated admin/owner authority (caller-supplied takeover args alone are not sufficient), which the claim's history records. Holder-gate refusals do not disclose the raw holder session id. These decisions are proven in the formal kernel, which also records its own trust boundaries: `names_holder` must come from the stored claim, and the status→state forcing stays in the claim adapter outside the verified surface.
 
 On top of these strata sits **SynapticGraph**, the retrieval substrate: a usage-and-provenance gain subtracted from vector distance, then a bounded directed graph expansion over `RELATES_TO`/`CONTAINS`/`GOVERNS` edges. Retrieval is deterministic and never depends on lexical search.
 
@@ -34,7 +40,8 @@ On top of these strata sits **SynapticGraph**, the retrieval substrate: a usage-
 - Local-first, single-binary deployment with no mandatory cloud service
 - Bitemporal correctness — every memory mutation is versioned and revertible
 - Formal verification of the core decision kernels and state machines — Lean 4 parity for the taxonomy, procedure, and connector theorems, plus Kani bounded proofs for gate, budget, bounds, and ordering properties
-- v1.19.0 certified OWL 2 RL materialization: a 26-rule formal kernel independently verifies a complete derivation certificate for every inferred triple, with Lean parity evidence. Certification covers only this implemented kernel — not arbitrary reasoning.
+- v1.19.1 generational context graph: LadybugDB and the Episodic Buffer form the persistent heap; `working_set` is a bounded 4,096-byte L1 cache with a 3-tier KV-cache projection (Tier 0 cache-stable Golden Rules prefix, Tier 1 quantized 8-message stride folding with a 12-message hot tail, and Tier 2 tail delta with typed `working_set.edges`, 1-hop/2-hop spreading activation, pre-turn prompt activation, and deterministic zero-LLM compaction takeover). The Rust/Lean/TypeScript GC decision kernel applies TTL and budget eviction, quantized stride folding, and cache-tier routing, replaces eligible nodes with deterministic pointer stubs of at most 192 bytes, and promotes re-referenced stubs on fitting page faults. A 3,969-row Rust/Lean parity corpus, 32 Kani symbolic proof harnesses, and an 8-mutant Kani mutation gate pin the eviction, reset, and stride-folding behavior.
+- v1.19.0 certified OWL 2 RL materialization: a 36-rule formal kernel (`Owl2RlRuleId::ALL` enumerates 36 rule IDs, all emitted by the certified audit path as derivation/violation steps, including the `owl-universe` axiom family) independently verifies a complete derivation certificate for every inferred triple, with Lean parity evidence. Certification covers only this implemented kernel — not arbitrary reasoning. Property semantics are certified in both directions: `ScmEqp1`/`ScmEqp2` prove `owl:equivalentProperty` entails each sub-property direction, and `prp-spo2` certifies bounded N-hop property-chain derivations (`MAX_PRP_SPO2_CHAIN_DEPTH = 256`). Certificate steps carry a widened `u16` premise count (cap 65,535 premises) so large `owl:oneOf`/list witnesses remain certifiable.
 - v1.19.0 fail-closed gates: pre-push and staged-quality checks no longer silently succeed when a checker is missing or exits abnormally.
 - The shell-exemption kernel bounds caller JSON nesting at 64 levels and fails closed on payloads it cannot fully validate, so hostile input cannot overflow the daemon stack.
 - Graph-first exploration that keeps agent context windows small

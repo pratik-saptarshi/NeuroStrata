@@ -3,7 +3,7 @@ use crate::rdf::ontology::OntologyIndex;
 use crate::rdf::ontology::QueryBudget;
 use crate::traits::{EvidenceEdge, EvidenceKind, MemoryPayload, SearchEvidence, SearchResult};
 use serde_json::json;
-use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
 /// Configuration for deterministic reasoning.
 #[derive(Debug, Clone, Copy)]
@@ -379,9 +379,10 @@ use sha2::{Digest, Sha256};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum ReasoningProfile {
-    /// Caller label for hierarchy-oriented queries. It does NOT restrict the
-    /// closure: `reason_full()` always materializes full OWL 2 RL; the label is
-    /// recorded on the certificate for operator visibility only (I10).
+    /// Restricted RDFS closure: only RDFS-allowed rules survive the audit
+    /// filter (`prp-dom`, `prp-rng`, `prp-spo1`, `cax-sco`, `rdfs11-subClassOf`,
+    /// `scm-spo`, `rdfs-container-membership`); OWL-only entailments and OWL
+    /// inconsistency violations are pruned before certification.
     Rdfs,
     /// Full supported DataFrog OWL 2 RL materialization + certified derivations.
     OwlRl,
@@ -404,7 +405,7 @@ impl ReasoningProfile {
 
 /// Identifies the W3C OWL 2 RL rule that fired to produce an inferred triple.
 /// Serde tags match `crate::formal_kernel::KernelOwl2RlRuleId::as_str` exactly.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Owl2RlRuleId {
     /// prp-dom: (?p rdfs:domain ?c) ^ (?x ?p ?y) => (?x rdf:type ?c)
     #[serde(rename = "prp-dom")]
@@ -497,9 +498,99 @@ pub enum Owl2RlRuleId {
     /// typing plus subPropertyOf rdfs:member). One premise: the usage triple.
     #[serde(rename = "rdfs-container-membership")]
     RdfsContainer,
+    /// scm-spo: transitive rdfs:subPropertyOf closure.
+    /// (?p1 rdfs:subPropertyOf ?p2) ^ (?p2 rdfs:subPropertyOf ?p3)
+    /// => (?p1 rdfs:subPropertyOf ?p3)
+    #[serde(rename = "scm-spo")]
+    ScmSpo,
+    /// scm-eqp1: equivalentProperty implies mutual subPropertyOf links.
+    /// (?p1 owl:equivalentProperty ?p2)
+    /// => (?p1 rdfs:subPropertyOf ?p2), (?p2 rdfs:subPropertyOf ?p1)
+    #[serde(rename = "scm-eqp1")]
+    ScmEqp1,
+    /// scm-eqp2: reverse equivalentProperty link implies subPropertyOf.
+    /// (?p2 owl:equivalentProperty ?p1) => (?p1 rdfs:subPropertyOf ?p2)
+    #[serde(rename = "scm-eqp2")]
+    ScmEqp2,
+    /// cls-oo: oneOf enumeration member is an instance of the enumeration class.
+    /// (?c owl:oneOf ?list) ^ LIST[?list, ..., ?y, ...] => (?y rdf:type ?c)
+    #[serde(rename = "cls-oo")]
+    ClsOo,
+    /// prp-fp: functional property entailment.
+    /// (?p rdf:type owl:FunctionalProperty) ^ (?x ?p ?y1) ^ (?x ?p ?y2),
+    /// y1 != y2 => (?y1 owl:sameAs ?y2)
+    #[serde(rename = "prp-fp")]
+    PrpFp,
+    /// prp-ifp: inverse-functional property entailment.
+    /// (?p rdf:type owl:InverseFunctionalProperty) ^ (?x1 ?p ?y) ^ (?x2 ?p ?y),
+    /// x1 != x2 => (?x1 owl:sameAs ?x2)
+    #[serde(rename = "prp-ifp")]
+    PrpIfp,
+    /// prp-irp: irreflexive property inconsistency.
+    /// (?p rdf:type owl:IrreflexiveProperty) ^ (?x ?p ?x) => inconsistency
+    #[serde(rename = "prp-irp")]
+    PrpIrp,
+    /// prp-asyp: asymmetric property inconsistency.
+    /// (?p rdf:type owl:AsymmetricProperty) ^ (?x ?p ?y) ^ (?y ?p ?x)
+    /// => inconsistency
+    #[serde(rename = "prp-asyp")]
+    PrpAsyp,
+    /// prp-pdw: disjoint properties inconsistency.
+    /// (?p1 owl:propertyDisjointWith ?p2) ^ (?x ?p1 ?y) ^ (?x ?p2 ?y)
+    /// => inconsistency
+    #[serde(rename = "prp-pdw")]
+    PrpPdw,
+    /// cls-com: complementary classes inconsistency.
+    /// (?c1 owl:complementOf ?c2) ^ (?x rdf:type ?c1) ^ (?x rdf:type ?c2)
+    /// => inconsistency
+    #[serde(rename = "cls-com")]
+    ClsCom,
 }
 
 impl Owl2RlRuleId {
+    pub const ALL: [Owl2RlRuleId; 36] = [
+        Self::PrpDom,
+        Self::PrpRng,
+        Self::PrpTrp,
+        Self::PrpSymp,
+        Self::PrpInv,
+        Self::PrpSpo1,
+        Self::PrpSpo2,
+        Self::PrpEqp,
+        Self::CaxSco,
+        Self::CaxEqc,
+        Self::ClsHv,
+        Self::ClsSvf,
+        Self::ClsAvf,
+        Self::CaxDwViolation,
+        Self::OwlUniverse,
+        Self::ScmEqc,
+        Self::RdfsScoTrans,
+        Self::EqSym,
+        Self::EqTrans,
+        Self::EqRepS,
+        Self::EqRepP,
+        Self::EqRepO,
+        Self::ClsInt1,
+        Self::ClsInt2,
+        Self::ClsUni,
+        Self::RdfsContainer,
+        Self::ScmSpo,
+        Self::ScmEqp1,
+        Self::ScmEqp2,
+        Self::ClsOo,
+        Self::PrpFp,
+        Self::PrpIfp,
+        Self::PrpIrp,
+        Self::PrpAsyp,
+        Self::PrpPdw,
+        Self::ClsCom,
+    ];
+
+    pub fn from_kernel_tag(tag: u8) -> Option<Self> {
+        Self::ALL.get(tag as usize).copied()
+    }
+
     pub fn as_str(&self) -> &'static str {
         match self {
             Self::PrpDom => "prp-dom",
@@ -528,6 +619,16 @@ impl Owl2RlRuleId {
             Self::ClsInt2 => "cls-int2",
             Self::ClsUni => "cls-uni",
             Self::RdfsContainer => "rdfs-container-membership",
+            Self::ScmSpo => "scm-spo",
+            Self::ScmEqp1 => "scm-eqp1",
+            Self::ScmEqp2 => "scm-eqp2",
+            Self::ClsOo => "cls-oo",
+            Self::PrpFp => "prp-fp",
+            Self::PrpIfp => "prp-ifp",
+            Self::PrpIrp => "prp-irp",
+            Self::PrpAsyp => "prp-asyp",
+            Self::PrpPdw => "prp-pdw",
+            Self::ClsCom => "cls-com",
         }
     }
 
@@ -536,11 +637,13 @@ impl Owl2RlRuleId {
     pub fn min_premise_count(&self) -> usize {
         match self {
             Self::OwlUniverse => 0,
-            Self::ScmEqc | Self::EqSym => 1,
-            Self::PrpTrp | Self::PrpSpo2 | Self::ClsHv | Self::ClsSvf => 3,
+            Self::ScmEqc | Self::EqSym | Self::ScmEqp1 | Self::ScmEqp2 => 1,
+            Self::PrpTrp | Self::PrpSpo2 | Self::ClsHv | Self::ClsSvf | Self::ClsOo => 3,
             Self::CaxDwViolation => 3,
             Self::ClsAvf | Self::ClsInt1 | Self::ClsInt2 | Self::ClsUni => 4,
             Self::RdfsContainer => 1,
+            Self::PrpFp | Self::PrpIfp | Self::PrpAsyp | Self::PrpPdw | Self::ClsCom => 3,
+            Self::PrpIrp => 2,
             _ => 2,
         }
     }
@@ -574,6 +677,16 @@ impl Owl2RlRuleId {
             Self::ClsInt2 => 23,
             Self::ClsUni => 24,
             Self::RdfsContainer => 25,
+            Self::ScmSpo => 26,
+            Self::ScmEqp1 => 27,
+            Self::ScmEqp2 => 28,
+            Self::ClsOo => 29,
+            Self::PrpFp => 30,
+            Self::PrpIfp => 31,
+            Self::PrpIrp => 32,
+            Self::PrpAsyp => 33,
+            Self::PrpPdw => 34,
+            Self::ClsCom => 35,
         }
     }
 }
@@ -654,15 +767,22 @@ pub struct MaterializationCertificate {
     /// `<< s p o >> ns:derivedByRule "rule" .` and
     /// `<< s p o >> ns:certificateHash "sha256" .`
     pub rdf_star_annotations: Vec<String>,
+    /// True when a bounded post-pass stopped early because the inferred budget
+    /// was exhausted. The returned triples are in-budget and certified, but the
+    /// closure is incomplete and must not be presented as a full closure.
+    pub truncated: bool,
 }
 
 impl MaterializationCertificate {
-    /// Operator-facing summary. The `profile` label never restricts the
-    /// closure: materialization is always full OWL 2 RL (I10).
+    /// Operator-facing summary. The profile is honest: RDFS restricts the
+    /// closure to the RDFS allowlist, OWL RL materializes the full closure.
     pub fn materialization_summary(&self) -> String {
+        let restricts = matches!(self.certificate.profile, ReasoningProfile::Rdfs);
         format!(
-            "profile={} materialization=owl-rl profile_restricts_closure=false inferred={} verified=true",
+            "profile={} materialization={} profile_restricts_closure={} inferred={} verified=true",
             self.certificate.profile.as_str(),
+            if restricts { "rdfs" } else { "owl-rl" },
+            if restricts { "true" } else { "false" },
             self.certificate.inferred_triple_count
         )
     }
@@ -736,6 +856,19 @@ pub fn nt_triple(triple: &oxrdf::Triple) -> String {
         escape_nt(triple.predicate.as_str()),
         nt_term(&triple.object)
     )
+}
+
+fn parse_nt_triple(line: &str) -> Option<oxrdf::Triple> {
+    use oxttl::NTriplesParser;
+    let mut parser = NTriplesParser::new().for_reader(line.as_bytes());
+    match parser.next() {
+        Some(Ok(quad)) => Some(oxrdf::Triple::new(
+            quad.subject,
+            quad.predicate,
+            quad.object,
+        )),
+        _ => None,
+    }
 }
 
 /// Canonical material hashed into `certificate_sha256`. Covers the profile and
@@ -823,11 +956,24 @@ const OWL_CLASS: &str = "http://www.w3.org/2002/07/owl#Class";
 const OWL_SAME_AS: &str = "http://www.w3.org/2002/07/owl#sameAs";
 const OWL_INTERSECTION_OF: &str = "http://www.w3.org/2002/07/owl#intersectionOf";
 const OWL_UNION_OF: &str = "http://www.w3.org/2002/07/owl#unionOf";
+const OWL_ONE_OF: &str = "http://www.w3.org/2002/07/owl#oneOf";
+const OWL_FUNCTIONAL_PROPERTY: &str = "http://www.w3.org/2002/07/owl#FunctionalProperty";
+const OWL_INVERSE_FUNCTIONAL_PROPERTY: &str =
+    "http://www.w3.org/2002/07/owl#InverseFunctionalProperty";
+const OWL_IRREFLEXIVE_PROPERTY: &str = "http://www.w3.org/2002/07/owl#IrreflexiveProperty";
+const OWL_ASYMMETRIC_PROPERTY: &str = "http://www.w3.org/2002/07/owl#AsymmetricProperty";
+const OWL_PROPERTY_DISJOINT_WITH: &str = "http://www.w3.org/2002/07/owl#propertyDisjointWith";
+const OWL_COMPLEMENT_OF: &str = "http://www.w3.org/2002/07/owl#complementOf";
 
 /// Deterministic audit index over `base ∪ inferred`, keyed by predicate IRI.
 struct AuditGraph {
     all: Vec<oxrdf::Triple>,
     by_pred: HashMap<String, Vec<usize>>,
+    /// Subject index: the triples whose subject matches a given node. Lets
+    /// chain-shaped audits (scm-spo) jump straight to the candidate second
+    /// hop instead of rescanning every triple of the relation, keeping a long
+    /// `rdfs:subPropertyOf` chain O(chain) rather than O(chain^2).
+    by_subject: HashMap<oxrdf::NamedOrBlankNode, Vec<usize>>,
     /// Canonical N-Triples of the authoritative base assertions. Used to rank
     /// derivations by grounding: a proof from base facts is preferred over one
     /// that depends on other inferred triples, which breaks equality/subclass
@@ -842,16 +988,19 @@ impl AuditGraph {
 
     fn new_with_base(all: Vec<oxrdf::Triple>, base: Vec<oxrdf::Triple>) -> Self {
         let mut by_pred: HashMap<String, Vec<usize>> = HashMap::new();
+        let mut by_subject: HashMap<oxrdf::NamedOrBlankNode, Vec<usize>> = HashMap::new();
         for (i, t) in all.iter().enumerate() {
             by_pred
                 .entry(t.predicate.as_str().to_string())
                 .or_default()
                 .push(i);
+            by_subject.entry(t.subject.clone()).or_default().push(i);
         }
         let base_nts = base.iter().map(nt_triple).collect();
         Self {
             all,
             by_pred,
+            by_subject,
             base_nts,
         }
     }
@@ -863,6 +1012,16 @@ impl AuditGraph {
     fn triples_with_pred(&self, pred: &str) -> impl Iterator<Item = &oxrdf::Triple> + '_ {
         self.by_pred
             .get(pred)
+            .into_iter()
+            .flat_map(|idxs| idxs.iter().map(|&i| &self.all[i]))
+    }
+
+    fn triples_with_subject(
+        &self,
+        subj: &oxrdf::NamedOrBlankNode,
+    ) -> impl Iterator<Item = &oxrdf::Triple> + '_ {
+        self.by_subject
+            .get(subj)
             .into_iter()
             .flat_map(|idxs| idxs.iter().map(|&i| &self.all[i]))
     }
@@ -1072,10 +1231,7 @@ fn audit_prp_eqp(g: &AuditGraph, t: &oxrdf::Triple) -> Option<DerivationStep> {
 }
 
 fn audit_prp_inv(g: &AuditGraph, t: &oxrdf::Triple) -> Option<DerivationStep> {
-    let t_obj_nb = match term_to_nb(&t.object) {
-        Some(nb) => nb,
-        None => return None,
-    };
+    let t_obj_nb = term_to_nb(&t.object)?;
     let mut cand = Vec::new();
     for ax in g.triples_with_pred(OWL_INVERSE_OF) {
         // t=(y, P, x). Case 1: ax=(q, inverseOf, P); m=(x, q, y).
@@ -1138,9 +1294,8 @@ fn audit_prp_trp(g: &AuditGraph, t: &oxrdf::Triple) -> Option<DerivationStep> {
             if member_nb(m1) != &t.subject {
                 continue;
             }
-            let mid = match term_to_nb(&m1.object) {
-                Some(nb) => nb,
-                None => continue,
+            let Some(mid) = term_to_nb(&m1.object) else {
+                continue;
             };
             for m2 in g.triples_with_pred(p) {
                 if member_nb(m2) == &mid && m2.object == t.object {
@@ -1158,90 +1313,73 @@ fn audit_prp_spo2(g: &AuditGraph, t: &oxrdf::Triple) -> Option<DerivationStep> {
         if nb_iri(&ax.subject) != t.predicate.as_str() {
             continue;
         }
-        // Walk the rdf:List chain from the axiom object.
-        let mut chain: Vec<String> = Vec::new();
-        let mut cells: Vec<oxrdf::Triple> = Vec::new();
-        let mut cur = ax.object.clone();
-        // Finite fuel derived from graph size; a revisit means a cycle, which
-        // is not a valid finite rdf:List.
-        let fuel = g.all.len() + 1;
-        let mut visited: HashSet<oxrdf::Term> = HashSet::new();
-        for _ in 0..fuel {
-            if cur == named_term(RDF_NIL) {
-                break;
-            }
-            if !visited.insert(cur.clone()) {
-                return None;
-            }
-            let cur_nb = term_to_nb(&cur)?;
-            let mut first = None;
-            let mut rest = None;
-            for c in g.triples_with_pred(RDF_FIRST) {
-                if c.subject == cur_nb {
-                    first = Some(c.clone());
-                }
-            }
-            for c in g.triples_with_pred(RDF_REST) {
-                if c.subject == cur_nb {
-                    rest = Some(c.clone());
-                }
-            }
-            let (first, rest) = match (first, rest) {
-                (Some(f), Some(r)) => (f, r),
-                _ => return None, // malformed list – not a usable chain axiom
-            };
-            match term_named(&first.object) {
-                Some(pi) => chain.push(pi.as_str().to_string()),
-                None => return None,
-            }
-            cells.push(first);
-            cells.push(rest.clone());
-            cur = rest.object;
-        }
-        if chain.is_empty() {
+        // Walk the rdf:List chain from the axiom object. Malformed/cyclic
+        // lists are skipped (not a usable chain axiom) rather than aborting
+        // the whole audit, so other valid chain axioms can still be proven.
+        let Some((chain_nodes, cells)) = walk_list(g, &ax.object) else {
+            continue;
+        };
+        if chain_nodes.is_empty() {
             continue;
         }
-        // Chain the member triples from t.subject to t.object.
-        let mut members: Vec<oxrdf::Triple> = Vec::with_capacity(chain.len());
-        let mut cur_nb = t.subject.clone();
-        let mut ok = true;
-        for (i, pi) in chain.iter().enumerate() {
-            let last = i + 1 == chain.len();
-            let mut best: Option<oxrdf::Triple> = None;
-            for m in g.triples_with_pred(pi) {
-                if member_nb(m) != &cur_nb {
+        // Chain N member triples from t.subject to t.object across the full
+        // property list [p1, ..., pk] (supports >2-step chains). Backtrack so a
+        // dead-end lexicographically-first branch at an intermediate hop does not
+        // mask a valid later branch (#602).
+        fn dfs_prp_spo2(
+            g: &AuditGraph,
+            chain: &[oxrdf::NamedNode],
+            hop: usize,
+            cur: &oxrdf::NamedOrBlankNode,
+            target: &oxrdf::Term,
+            path: &mut Vec<oxrdf::Triple>,
+            visited: &mut HashSet<(usize, oxrdf::NamedOrBlankNode)>,
+        ) -> bool {
+            if hop == chain.len() || hop >= MAX_PRP_SPO2_CHAIN_DEPTH {
+                return false;
+            }
+            let last = hop + 1 == chain.len();
+            let mut candidates: Vec<oxrdf::Triple> = g
+                .triples_with_pred(chain[hop].as_str())
+                .filter(|m| member_nb(m) == cur)
+                .filter(|m| !last || &m.object == target)
+                .cloned()
+                .collect();
+            candidates.sort_by(|a, b| nt_triple(a).cmp(&nt_triple(b)));
+            for m in candidates {
+                if last {
+                    path.push(m);
+                    return true;
+                }
+                let Some(next_nb) = term_to_nb(&m.object) else {
+                    continue;
+                };
+                let state = (hop + 1, next_nb.clone());
+                if !visited.insert(state) {
                     continue;
                 }
-                if last && m.object != t.object {
-                    continue;
+                path.push(m.clone());
+                if dfs_prp_spo2(g, chain, hop + 1, &next_nb, target, path, visited) {
+                    return true;
                 }
-                match &best {
-                    Some(b) => {
-                        if nt_triple(m) < nt_triple(b) {
-                            best = Some(m.clone());
-                        }
-                    }
-                    None => best = Some(m.clone()),
-                }
+                path.pop();
+                // keep visited: same (hop,node) suffix is a dead end
             }
-            match best {
-                Some(m) => {
-                    cur_nb = match term_to_nb(&m.object) {
-                        Some(nb) => nb,
-                        None => {
-                            ok = false;
-                            break;
-                        }
-                    };
-                    members.push(m);
-                }
-                None => {
-                    ok = false;
-                    break;
-                }
-            }
+            false
         }
-        if !ok {
+
+        let mut members: Vec<oxrdf::Triple> = Vec::with_capacity(chain_nodes.len());
+        let mut visited: HashSet<(usize, oxrdf::NamedOrBlankNode)> = HashSet::new();
+        visited.insert((0, t.subject.clone()));
+        if !dfs_prp_spo2(
+            g,
+            &chain_nodes,
+            0,
+            &t.subject,
+            &t.object,
+            &mut members,
+            &mut visited,
+        ) {
             continue;
         }
         let mut premises = vec![ax.clone()];
@@ -1283,10 +1421,10 @@ fn audit_cls_hv(g: &AuditGraph, t: &oxrdf::Triple) -> Option<DerivationStep> {
                 if ax1.subject != ax2.subject {
                     continue;
                 }
-                let p1 = match term_named(&ax1.object) {
-                    Some(n) => n.as_str().to_string(),
-                    None => continue,
+                let Some(p1n) = term_named(&ax1.object) else {
+                    continue;
                 };
+                let p1 = p1n.as_str().to_string();
                 for m in g.triples_with_pred(&p1) {
                     if member_nb(m) == &t.subject && m.object == y {
                         cand.push(vec![ax1.clone(), ax2.clone(), m.clone()]);
@@ -1321,9 +1459,8 @@ fn audit_cls_svf(g: &AuditGraph, t: &oxrdf::Triple) -> Option<DerivationStep> {
                 if member_nb(m1) != &t.subject {
                     continue;
                 }
-                let filler = match term_to_nb(&m1.object) {
-                    Some(nb) => nb,
-                    None => continue,
+                let Some(filler) = term_to_nb(&m1.object) else {
+                    continue;
                 };
                 for m2 in g.triples_with_pred(RDF_TYPE) {
                     if member_nb(m2) == &filler && m2.object == c2 {
@@ -1345,10 +1482,10 @@ fn audit_cls_svf(g: &AuditGraph, t: &oxrdf::Triple) -> Option<DerivationStep> {
             if ax1.subject != ax2.subject {
                 continue;
             }
-            let p1 = match term_named(&ax1.object) {
-                Some(n) => n.as_str().to_string(),
-                None => continue,
+            let Some(p1n) = term_named(&ax1.object) else {
+                continue;
             };
+            let p1 = p1n.as_str().to_string();
             for m in g.triples_with_pred(&p1) {
                 if member_nb(m) == &t.subject {
                     cand.push(vec![ax1.clone(), ax2.clone(), m.clone()]);
@@ -1422,10 +1559,8 @@ fn walk_list(
             (Some(f), Some(r)) => (f, r),
             _ => return None,
         };
-        match term_named(&first.object) {
-            Some(pi) => members.push(pi.clone()),
-            None => return None,
-        }
+        let pi = term_named(&first.object)?;
+        members.push(pi.clone());
         cells.push(first);
         cells.push(rest.clone());
         cur = rest.object;
@@ -1454,6 +1589,44 @@ fn audit_scm_eqc(g: &AuditGraph, t: &oxrdf::Triple) -> Option<DerivationStep> {
     pick_minimal_step(Owl2RlRuleId::ScmEqc, cand, t)
 }
 
+/// scm-eqp1/2: EQP(p1,p2) -> SPO(p1,p2) (scm-eqp1, forward) and
+/// SPO(p2,p1) from EQP(p1,p2) (scm-eqp2, reverse link). One premise.
+fn audit_scm_eqp1(g: &AuditGraph, t: &oxrdf::Triple) -> Option<DerivationStep> {
+    if t.predicate.as_str() != RDFS_SUBPROP_OF {
+        return None;
+    }
+    let t_subject_term = nb_to_term(&t.subject);
+    let mut cand_eqp1 = Vec::new();
+    let mut cand_eqp2 = Vec::new();
+    for ax in g.triples_with_pred(OWL_EQUIV_PROP) {
+        // EQP(a,b) -> SPO(a,b): t = (a SPO b)
+        if nb_to_term(&ax.subject) == t_subject_term && ax.object == t.object {
+            cand_eqp1.push(vec![ax.clone()]);
+            continue;
+        }
+        // EQP(b,a) -> SPO(a,b): t = (a SPO b) with premise EQP(b,a) (reverse link)
+        if nb_to_term(&ax.subject) == t.object && ax.object == t_subject_term {
+            cand_eqp2.push(vec![ax.clone()]);
+        }
+    }
+    let s1 = pick_minimal_step(Owl2RlRuleId::ScmEqp1, cand_eqp1, t);
+    let s2 = pick_minimal_step(Owl2RlRuleId::ScmEqp2, cand_eqp2, t);
+    match (s1, s2) {
+        (Some(a), Some(b)) => {
+            let na = a.premises.iter().filter(|p| !g.is_base(p)).count();
+            let nb = b.premises.iter().filter(|p| !g.is_base(p)).count();
+            if na <= nb {
+                Some(a)
+            } else {
+                Some(b)
+            }
+        }
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    }
+}
+
 /// rdfs11-subClassOf: SCO(A,B) ^ SCO(B,C) => SCO(A,C) (A==C allowed).
 fn audit_rdfs11(g: &AuditGraph, t: &oxrdf::Triple) -> Option<DerivationStep> {
     if t.predicate.as_str() != RDFS_SUBCLASS_OF {
@@ -1464,9 +1637,8 @@ fn audit_rdfs11(g: &AuditGraph, t: &oxrdf::Triple) -> Option<DerivationStep> {
         if ax1.subject != t.subject {
             continue;
         }
-        let mid = match term_to_nb(&ax1.object) {
-            Some(nb) => nb,
-            None => continue,
+        let Some(mid) = term_to_nb(&ax1.object) else {
+            continue;
         };
         for ax2 in g.triples_with_pred(RDFS_SUBCLASS_OF) {
             if ax2.subject == mid && ax2.object == t.object {
@@ -1475,6 +1647,104 @@ fn audit_rdfs11(g: &AuditGraph, t: &oxrdf::Triple) -> Option<DerivationStep> {
         }
     }
     pick_minimal_step(Owl2RlRuleId::RdfsScoTrans, cand, t)
+}
+
+/// scm-spo: SPO(p1,p2) ^ SPO(p2,p3) => SPO(p1,p3) (p1==p3 allowed).
+fn audit_scm_spo(g: &AuditGraph, t: &oxrdf::Triple) -> Option<DerivationStep> {
+    if t.predicate.as_str() != RDFS_SUBPROP_OF {
+        return None;
+    }
+    let mut cand = Vec::new();
+    for ax1 in g.triples_with_pred(RDFS_SUBPROP_OF) {
+        if ax1.subject != t.subject {
+            continue;
+        }
+        let Some(mid) = term_to_nb(&ax1.object) else {
+            continue;
+        };
+        // Jump straight to the triples whose subject is the midpoint instead
+        // of rescanning every subPropertyOf triple: a 100-link chain runs
+        // hundreds of millions of scans in the quadratic form.
+        for ax2 in g.triples_with_subject(&mid) {
+            if ax2.predicate.as_str() == RDFS_SUBPROP_OF && ax2.object == t.object {
+                cand.push(vec![ax1.clone(), ax2.clone()]);
+            }
+        }
+    }
+    let concl_nt = nt_triple(t);
+    let well_founded: Vec<_> = cand
+        .into_iter()
+        .filter(|p| !p.iter().any(|x| nt_triple(x) == concl_nt))
+        .collect();
+    // scm-spo witness ranking (#585/#602, J-P2-1/J-P2-4/J-P2-6/J-P2-10):
+    // rank by groundedness preference, not proof of acyclicity. "Grounded"
+    // means each hop lies on a finite base-only rdfs:subPropertyOf path
+    // (s ->* mid and mid ->* o). When any grounded witness exists, discard
+    // ungrounded candidates so re-selection prefers finite/base-anchored
+    // evidence. Tie-break by total grounded path length, then fewest non-base
+    // premises, then lexicographic premise tuple for determinism.
+    fn base_spo_distance(
+        g: &AuditGraph,
+        src: &oxrdf::NamedOrBlankNode,
+        dst: &oxrdf::Term,
+    ) -> Option<usize> {
+        if &nb_to_term(src) == dst {
+            return Some(0);
+        }
+        let mut q: std::collections::VecDeque<(oxrdf::NamedOrBlankNode, usize)> =
+            std::collections::VecDeque::new();
+        let mut seen: HashSet<oxrdf::NamedOrBlankNode> = HashSet::new();
+        q.push_back((src.clone(), 0));
+        seen.insert(src.clone());
+        while let Some((cur, d)) = q.pop_front() {
+            for ax in g.triples_with_subject(&cur) {
+                if ax.predicate.as_str() != RDFS_SUBPROP_OF {
+                    continue;
+                }
+                if !g.is_base(&nt_triple(ax)) {
+                    continue;
+                }
+                if &ax.object == dst {
+                    return Some(d + 1);
+                }
+                let Some(nb) = term_to_nb(&ax.object) else {
+                    continue;
+                };
+                if seen.insert(nb.clone()) {
+                    q.push_back((nb, d + 1));
+                }
+            }
+        }
+        None
+    }
+    // Schwartzian transform: compute distance key once per candidate (J-P2-4).
+    let mut keyed: Vec<(bool, usize, usize, Vec<String>, Vec<oxrdf::Triple>)> = well_founded
+        .into_iter()
+        .map(|p| {
+            let (d1, d2) = if p.len() == 2 {
+                let mid = term_to_nb(&p[0].object);
+                let d1 = base_spo_distance(g, &t.subject, &p[0].object);
+                let d2 = mid
+                    .as_ref()
+                    .and_then(|m| base_spo_distance(g, m, &t.object));
+                (d1, d2)
+            } else {
+                (None, None)
+            };
+            let grounded = d1.is_some() && d2.is_some();
+            let total = d1.unwrap_or(usize::MAX / 2) + d2.unwrap_or(usize::MAX / 2);
+            let non_base = p.iter().filter(|x| !g.is_base(&nt_triple(x))).count();
+            let lex = p.iter().map(nt_triple).collect::<Vec<_>>();
+            (!grounded, total, non_base, lex, p)
+        })
+        .collect();
+    // Grounded candidates already sort before non-grounded by the `!grounded`
+    // key, and we return only the first candidate; no retain needed.
+    keyed.sort_by(|a, b| (&a.0, a.1, a.2, &a.3).cmp(&(&b.0, b.1, b.2, &b.3)));
+    keyed
+        .into_iter()
+        .next()
+        .map(|(_, _, _, _, p)| mk_step(Owl2RlRuleId::ScmSpo, p, t))
 }
 
 /// eq-sym: sameAs(x,y) => sameAs(y,x). One premise.
@@ -1503,13 +1773,21 @@ fn audit_eq_trans(g: &AuditGraph, t: &oxrdf::Triple) -> Option<DerivationStep> {
         if nb_to_term(&ax1.subject) != nb_to_term(&t.subject) {
             continue;
         }
-        let mid = match term_to_nb(&ax1.object) {
-            Some(nb) => nb,
-            None => continue,
+        let Some(mid) = term_to_nb(&ax1.object) else {
+            continue;
         };
         for ax2 in g.triples_with_pred(OWL_SAME_AS) {
             if ax2.subject == mid && ax2.object == t.object {
-                cand.push(vec![ax1.clone(), ax2.clone()]);
+                // A cyclic trans step would leave its premises unavailable in
+                // the certificate order. A chain is safe when it is grounded
+                // in base facts, or when its intermediate sorts strictly
+                // between the endpoints: every premise is then strictly
+                // shorter than the conclusion it proves, so dependencies
+                // cannot loop back.
+                let grounded = g.is_base(&nt_triple(ax1)) && g.is_base(&nt_triple(ax2));
+                if grounded || trans_intermediate_is_between(&t.subject, &ax1.object, &t.object) {
+                    cand.push(vec![ax1.clone(), ax2.clone()]);
+                }
             }
         }
     }
@@ -1528,9 +1806,8 @@ fn audit_eq_rep_s(g: &AuditGraph, t: &oxrdf::Triple) -> Option<DerivationStep> {
         } else {
             continue;
         };
-        let other_nb = match term_to_nb(&other) {
-            Some(nb) => nb,
-            None => continue,
+        let Some(other_nb) = term_to_nb(&other) else {
+            continue;
         };
         for m in g.triples_with_pred(t.predicate.as_str()) {
             if m.subject == other_nb && m.object == t.object {
@@ -1553,10 +1830,10 @@ fn audit_eq_rep_p(g: &AuditGraph, t: &oxrdf::Triple) -> Option<DerivationStep> {
         } else {
             continue;
         };
-        let p1 = match term_named(&other) {
-            Some(p1) => p1.as_str().to_string(),
-            None => continue,
+        let Some(p1n) = term_named(&other) else {
+            continue;
         };
+        let p1 = p1n.as_str().to_string();
         for m in g.triples_with_pred(&p1) {
             if m.subject == t.subject && m.object == t.object {
                 cand.push(vec![ax.clone(), m.clone()]);
@@ -1586,6 +1863,77 @@ fn audit_eq_rep_o(g: &AuditGraph, t: &oxrdf::Triple) -> Option<DerivationStep> {
     pick_minimal_step(Owl2RlRuleId::EqRepO, cand, t)
 }
 
+/// prp-fp: functional property values are the same individual.
+/// (?p rdf:type owl:FunctionalProperty) ^ (?x ?p ?y1) ^ (?x ?p ?y2),
+/// y1 != y2 => (?y1 owl:sameAs ?y2)
+fn audit_prp_fp(g: &AuditGraph, t: &oxrdf::Triple) -> Option<DerivationStep> {
+    if t.predicate.as_str() != OWL_SAME_AS {
+        return None;
+    }
+    let y1 = nb_to_term(&t.subject);
+    if y1 == t.object {
+        return None;
+    }
+    let mut cand = Vec::new();
+    for ax in g.triples_with_pred(RDF_TYPE) {
+        if ax.object != named_term(OWL_FUNCTIONAL_PROPERTY) {
+            continue;
+        }
+        let p = nb_iri(&ax.subject);
+        if p.is_empty() {
+            continue;
+        }
+        for m1 in g.triples_with_pred(p) {
+            if m1.object != y1 {
+                continue;
+            }
+            let x = m1.subject.clone();
+            for m2 in g.triples_with_pred(p) {
+                if m2.subject == x && m2.object == t.object && m2.object != m1.object {
+                    cand.push(vec![ax.clone(), m1.clone(), m2.clone()]);
+                }
+            }
+        }
+    }
+    pick_minimal_step(Owl2RlRuleId::PrpFp, cand, t)
+}
+
+/// prp-ifp: inverse-functional property subjects are the same individual.
+/// (?p rdf:type owl:InverseFunctionalProperty) ^ (?x1 ?p ?y) ^ (?x2 ?p ?y),
+/// x1 != x2 => (?x1 owl:sameAs ?x2)
+fn audit_prp_ifp(g: &AuditGraph, t: &oxrdf::Triple) -> Option<DerivationStep> {
+    if t.predicate.as_str() != OWL_SAME_AS {
+        return None;
+    }
+    let x1 = nb_to_term(&t.subject);
+    if x1 == t.object {
+        return None;
+    }
+    let mut cand = Vec::new();
+    for ax in g.triples_with_pred(RDF_TYPE) {
+        if ax.object != named_term(OWL_INVERSE_FUNCTIONAL_PROPERTY) {
+            continue;
+        }
+        let p = nb_iri(&ax.subject);
+        if p.is_empty() {
+            continue;
+        }
+        for m1 in g.triples_with_pred(p) {
+            if m1.subject != t.subject {
+                continue;
+            }
+            let y = m1.object.clone();
+            for m2 in g.triples_with_pred(p) {
+                if m2.object == y && m2.subject != m1.subject && nb_to_term(&m2.subject) == t.object
+                {
+                    cand.push(vec![ax.clone(), m1.clone(), m2.clone()]);
+                }
+            }
+        }
+    }
+    pick_minimal_step(Owl2RlRuleId::PrpIfp, cand, t)
+}
+
 /// cls-int1: T(x, each part of I) ^ T(I owl:intersectionOf L) => T(x, I).
 fn audit_cls_int1(g: &AuditGraph, t: &oxrdf::Triple) -> Option<DerivationStep> {
     if t.predicate.as_str() != RDF_TYPE {
@@ -1596,7 +1944,11 @@ fn audit_cls_int1(g: &AuditGraph, t: &oxrdf::Triple) -> Option<DerivationStep> {
         if nb_to_term(&ax.subject) != t.object {
             continue;
         }
-        let (members, cells) = walk_list(g, &ax.object)?;
+        // Malformed/cyclic/unterminated intersection lists are skipped (not a
+        // usable axiom) rather than aborting the whole audit.
+        let Some((members, cells)) = walk_list(g, &ax.object) else {
+            continue;
+        };
         if members.is_empty() {
             continue;
         }
@@ -1682,6 +2034,123 @@ fn audit_cls_uni(g: &AuditGraph, t: &oxrdf::Triple) -> Option<DerivationStep> {
         }
     }
     pick_minimal_step(Owl2RlRuleId::ClsUni, cand, t)
+}
+
+/// cls-oo: T(c owl:oneOf L) ^ yi in L => T(yi rdf:type c).
+fn audit_cls_oo(g: &AuditGraph, t: &oxrdf::Triple) -> Option<DerivationStep> {
+    audit_cls_oo_impl(g, t).0
+}
+
+#[cfg(test)]
+fn audit_cls_oo_with_stats(g: &AuditGraph, t: &oxrdf::Triple) -> (Option<DerivationStep>, usize) {
+    audit_cls_oo_impl(g, t)
+}
+
+fn audit_cls_oo_impl(g: &AuditGraph, t: &oxrdf::Triple) -> (Option<DerivationStep>, usize) {
+    if t.predicate.as_str() != RDF_TYPE {
+        return (None, 0);
+    }
+    let t_subject_term = nb_to_term(&t.subject);
+    let mut cand = Vec::new();
+    let mut max_arena: usize = 0;
+    for ax in g.triples_with_pred(OWL_ONE_OF) {
+        if nb_to_term(&ax.subject) != t.object {
+            continue;
+        }
+        // Walk the RDF list, considering all matching rdf:first/rdf:rest arcs
+        // (malformed multi-arcs) and emitting a proof per matching member arc
+        // using only the prefix cells needed to reach that member (#585).
+        // Parent-pointer arena avoids per-node cloning (#602 J-P2-3). Fuel is
+        // charged per (first,rest) expansion pair (#618) so a single multi-arc
+        // list cell cannot push an unbounded number of arena entries. BFS
+        // (FIFO) explores shorter prefixes first. Cycle membership is checked
+        // by walking the parent chain (O(depth), no heap allocation per push).
+        let mut arena: Vec<(oxrdf::Triple, oxrdf::Triple, Option<usize>)> = Vec::new();
+        let mut queue: std::collections::VecDeque<(oxrdf::Term, Option<usize>)> =
+            std::collections::VecDeque::new();
+        queue.push_back((ax.object.clone(), None));
+        let fuel_budget = g.all.len().saturating_mul(4).saturating_add(16);
+        let mut fuel = fuel_budget;
+        'bfs: while let Some((cur, prefix_tail)) = queue.pop_front() {
+            if cur == named_term(RDF_NIL) {
+                continue;
+            }
+            let Some(cur_nb) = term_to_nb(&cur) else {
+                continue;
+            };
+            // Cyclic branch guard: walk ancestor chain for current node.
+            // The immediate parent edge's object is always `cur` (it is how we
+            // arrived), so only the root and strictly earlier ancestors count
+            // as a revisit; a rest self-loop is a cycle too.
+            let mut seen_on_path = false;
+            if let Some(parent_idx) = prefix_tail {
+                let (_, parent_rest, _) = &arena[parent_idx];
+                if cur == ax.object || parent_rest.subject == cur_nb {
+                    seen_on_path = true;
+                }
+                let mut anc = arena[parent_idx].2;
+                while let Some(i) = anc {
+                    if arena[i].1.object == cur {
+                        seen_on_path = true;
+                        break;
+                    }
+                    anc = arena[i].2;
+                }
+            }
+            if seen_on_path {
+                continue;
+            }
+
+            let firsts: Vec<oxrdf::Triple> = g
+                .triples_with_pred(RDF_FIRST)
+                .filter(|c| c.subject == cur_nb)
+                .cloned()
+                .collect();
+            let rests: Vec<oxrdf::Triple> = g
+                .triples_with_pred(RDF_REST)
+                .filter(|c| c.subject == cur_nb)
+                .cloned()
+                .collect();
+            if firsts.is_empty() || rests.is_empty() {
+                continue; // malformed/unterminated branch
+            }
+            for first in &firsts {
+                for rest in &rests {
+                    if fuel == 0 {
+                        break 'bfs;
+                    }
+                    fuel = fuel.saturating_sub(1);
+                    let idx = arena.len();
+                    arena.push((first.clone(), rest.clone(), prefix_tail));
+                    debug_assert!(arena.len() <= fuel_budget);
+                    if first.object == t_subject_term {
+                        let mut pairs: Vec<(oxrdf::Triple, oxrdf::Triple)> = Vec::new();
+                        let mut cur_idx = Some(idx);
+                        while let Some(i) = cur_idx {
+                            let (f, r, parent) = &arena[i];
+                            pairs.push((f.clone(), r.clone()));
+                            cur_idx = *parent;
+                        }
+                        pairs.reverse();
+                        let mut premises = vec![ax.clone()];
+                        for (f, r) in pairs {
+                            premises.push(f);
+                            premises.push(r);
+                        }
+                        cand.push(premises);
+                    }
+                    queue.push_back((rest.object.clone(), Some(idx)));
+                }
+            }
+        }
+        if arena.len() > max_arena {
+            max_arena = arena.len();
+        }
+        // Sound positive witnesses discovered before fuel exhaustion are kept
+        // in `cand`; unexplored branches after fuel exhaustion simply emit no
+        // candidates (fail-closed for unreached members).
+    }
+    (pick_minimal_step(Owl2RlRuleId::ClsOo, cand, t), max_arena)
 }
 
 /// Zero-premise universe axioms emitted by the engine (owl:Thing / owl:Class /
@@ -1779,8 +2248,13 @@ fn audit_step(g: &AuditGraph, t: &oxrdf::Triple) -> Option<DerivationStep> {
     push(21, audit_cls_int2(g, t));
     push(22, audit_cls_uni(g, t));
     push(23, audit_rdfs_container(g, t));
+    push(24, audit_scm_spo(g, t));
+    push(25, audit_scm_eqp1(g, t));
+    push(26, audit_cls_oo(g, t));
+    push(27, audit_prp_fp(g, t));
+    push(28, audit_prp_ifp(g, t));
     // Universe is axiomatically last: a genuine rule derivation wins on ties.
-    push(24, audit_owl_universe(g, t));
+    push(29, audit_owl_universe(g, t));
 
     steps
         .into_iter()
@@ -1800,9 +2274,8 @@ fn audit_disjointness_violations(g: &AuditGraph) -> Vec<DerivationStep> {
     let mut out = Vec::new();
     let mut seen: BTreeSet<String> = BTreeSet::new();
     for ax in g.triples_with_pred(OWL_DISJOINT_WITH) {
-        let c2 = match term_to_nb(&ax.object) {
-            Some(nb) => nb,
-            None => continue,
+        let Some(c2) = term_to_nb(&ax.object) else {
+            continue;
         };
         let c1 = ax.subject.clone();
         let c1_t = nb_to_term(&c1);
@@ -1837,6 +2310,10 @@ fn audit_disjointness_violations(g: &AuditGraph) -> Vec<DerivationStep> {
             }
         }
     }
+    out.extend(audit_irp_violations(g));
+    out.extend(audit_asyp_violations(g));
+    out.extend(audit_pdw_violations(g));
+    out.extend(audit_cls_com_violations(g));
     out.sort_by(|a, b| {
         a.conclusion
             .cmp(&b.conclusion)
@@ -1845,8 +2322,828 @@ fn audit_disjointness_violations(g: &AuditGraph) -> Vec<DerivationStep> {
     out
 }
 
+/// Canonical inconsistency conclusion shared by every OWL inconsistency rule:
+/// `?x rdf:type owl:Nothing` (the exact shape `cax-dw` already emits).
+fn inconsistency_conclusion(subject: &oxrdf::NamedOrBlankNode) -> oxrdf::Triple {
+    oxrdf::Triple::new(subject.clone(), iri(RDF_TYPE), named_term(OWL_NOTHING))
+}
+
+/// Record one deduplicated violation step. Premises are sorted so the stored
+/// proof is canonical regardless of graph iteration order.
+fn push_violation(
+    out: &mut Vec<DerivationStep>,
+    seen: &mut BTreeSet<String>,
+    rule: Owl2RlRuleId,
+    mut premises: Vec<oxrdf::Triple>,
+    subject: &oxrdf::NamedOrBlankNode,
+) {
+    premises.sort_by_key(nt_triple);
+    let conclusion = inconsistency_conclusion(subject);
+    let mut key = format!("{}|{}", rule.as_str(), nt_triple(&conclusion));
+    for p in &premises {
+        key.push('|');
+        key.push_str(&nt_triple(p));
+    }
+    if !seen.insert(key) {
+        return;
+    }
+    out.push(mk_step(rule, premises, &conclusion));
+}
+
+/// prp-irp: (?p rdf:type owl:IrreflexiveProperty) ^ (?x ?p ?x) => inconsistency.
+fn audit_irp_violations(g: &AuditGraph) -> Vec<DerivationStep> {
+    let mut out = Vec::new();
+    let mut seen = BTreeSet::new();
+    for ax in g.triples_with_pred(RDF_TYPE) {
+        if ax.object != named_term(OWL_IRREFLEXIVE_PROPERTY) {
+            continue;
+        }
+        let p = nb_iri(&ax.subject);
+        if p.is_empty() {
+            continue;
+        }
+        for m in g.triples_with_pred(p) {
+            if nb_to_term(&m.subject) != m.object {
+                continue;
+            }
+            push_violation(
+                &mut out,
+                &mut seen,
+                Owl2RlRuleId::PrpIrp,
+                vec![ax.clone(), m.clone()],
+                &m.subject,
+            );
+        }
+    }
+    out
+}
+
+/// prp-asyp: (?p rdf:type owl:AsymmetricProperty) ^ (?x ?p ?y) ^ (?y ?p ?x)
+/// => inconsistency.
+fn audit_asyp_violations(g: &AuditGraph) -> Vec<DerivationStep> {
+    let mut out = Vec::new();
+    let mut seen = BTreeSet::new();
+    for ax in g.triples_with_pred(RDF_TYPE) {
+        if ax.object != named_term(OWL_ASYMMETRIC_PROPERTY) {
+            continue;
+        }
+        let p = nb_iri(&ax.subject);
+        if p.is_empty() {
+            continue;
+        }
+        for m1 in g.triples_with_pred(p) {
+            let Some(y) = term_to_nb(&m1.object) else {
+                continue;
+            };
+            for m2 in g.triples_with_pred(p) {
+                if m2.subject != y || m2.object != nb_to_term(&m1.subject) {
+                    continue;
+                }
+                // Canonical orientation: the conclusion names the smaller
+                // endpoint, so both directions collapse to one violation.
+                let (subject, a, b) = if nt_subject(&m1.subject) <= nt_subject(&y) {
+                    (m1.subject.clone(), m1.clone(), m2.clone())
+                } else {
+                    (y.clone(), m2.clone(), m1.clone())
+                };
+                push_violation(
+                    &mut out,
+                    &mut seen,
+                    Owl2RlRuleId::PrpAsyp,
+                    vec![ax.clone(), a, b],
+                    &subject,
+                );
+            }
+        }
+    }
+    out
+}
+
+/// prp-pdw: (?p1 owl:propertyDisjointWith ?p2) ^ (?x ?p1 ?y) ^ (?x ?p2 ?y)
+/// => inconsistency.
+fn audit_pdw_violations(g: &AuditGraph) -> Vec<DerivationStep> {
+    let mut out = Vec::new();
+    let mut seen = BTreeSet::new();
+    for ax in g.triples_with_pred(OWL_PROPERTY_DISJOINT_WITH) {
+        let p1 = nb_iri(&ax.subject);
+        let Some(p2) = term_named(&ax.object) else {
+            continue;
+        };
+        if p1.is_empty() {
+            continue;
+        }
+        for m1 in g.triples_with_pred(p1) {
+            for m2 in g.triples_with_pred(p2.as_str()) {
+                if m1.subject != m2.subject || m1.object != m2.object {
+                    continue;
+                }
+                push_violation(
+                    &mut out,
+                    &mut seen,
+                    Owl2RlRuleId::PrpPdw,
+                    vec![ax.clone(), m1.clone(), m2.clone()],
+                    &m1.subject,
+                );
+            }
+        }
+    }
+    out
+}
+
+/// cls-com: (?c1 owl:complementOf ?c2) ^ (?x rdf:type ?c1) ^ (?x rdf:type ?c2)
+/// => inconsistency.
+fn audit_cls_com_violations(g: &AuditGraph) -> Vec<DerivationStep> {
+    let mut out = Vec::new();
+    let mut seen = BTreeSet::new();
+    for ax in g.triples_with_pred(OWL_COMPLEMENT_OF) {
+        let Some(c2) = term_to_nb(&ax.object) else {
+            continue;
+        };
+        let c1 = nb_to_term(&ax.subject);
+        for m1 in g.triples_with_pred(RDF_TYPE) {
+            if m1.object != c1 {
+                continue;
+            }
+            for m2 in g.triples_with_pred(RDF_TYPE) {
+                if m2.subject != m1.subject || m2.object != nb_to_term(&c2) {
+                    continue;
+                }
+                push_violation(
+                    &mut out,
+                    &mut seen,
+                    Owl2RlRuleId::ClsCom,
+                    vec![ax.clone(), m1.clone(), m2.clone()],
+                    &m1.subject,
+                );
+            }
+        }
+    }
+    out
+}
+
+/// Locked RDFS-profile allowlist (spec §4.2). `owl-universe`, `scm-eqp*` and
+/// every OWL-only rule are deliberately excluded.
+fn is_rdfs_profile_rule(rule: &Owl2RlRuleId) -> bool {
+    matches!(
+        rule,
+        Owl2RlRuleId::PrpDom
+            | Owl2RlRuleId::PrpRng
+            | Owl2RlRuleId::PrpSpo1
+            | Owl2RlRuleId::CaxSco
+            | Owl2RlRuleId::RdfsScoTrans
+            | Owl2RlRuleId::ScmSpo
+            | Owl2RlRuleId::RdfsContainer
+    )
+}
+
+/// Whether the intermediate of a would-be `eq-trans` step sorts strictly
+/// between its endpoints. Such a step strictly decreases the span it covers,
+/// so chained steps cannot depend on each other in a cycle.
+///
+/// Soundness trace (F14/#687): equality is an equivalence relation, so any
+/// sameAs closure is complete when every pair is connected by some path; this
+/// lexical-betweenness gate admits one canonical path (the intermediate is
+/// always between endpoints in N-Triples term order), which is acyclic and
+/// reaches full closure together with eq-sym/eq-rep without admitting
+/// self/cyclic transitive derivations.
+fn trans_intermediate_is_between(
+    subject: &oxrdf::NamedOrBlankNode,
+    mid: &oxrdf::Term,
+    object: &oxrdf::Term,
+) -> bool {
+    let (Some(mid_nb), Some(object_nb)) = (term_to_nb(mid), term_to_nb(object)) else {
+        return false;
+    };
+    let s = nt_subject(subject);
+    let m = nt_subject(&mid_nb);
+    let o = nt_subject(&object_nb);
+    (s < m && m < o) || (o < m && m < s)
+}
+
+/// Record one candidate inferred triple unless it already exists, truncating
+/// (not failing) as soon as the remaining inferred budget is spent. Returns
+/// `false` when the budget is exhausted so callers keep the in-budget results.
+fn push_bounded_candidate(
+    out: &mut BTreeMap<String, oxrdf::Triple>,
+    existing: &HashSet<String>,
+    triple: oxrdf::Triple,
+    remaining_budget: usize,
+    _max_inferred_triples: usize,
+    _inferred_len: usize,
+) -> bool {
+    let nt = nt_triple(&triple);
+    if existing.contains(&nt) || out.contains_key(&nt) {
+        return true;
+    }
+    if out.len() >= remaining_budget {
+        return false;
+    }
+    out.insert(nt, triple);
+    true
+}
+
+/// Global work/operation budget for sameAs pair generation + equality closure
+/// across ALL fixpoint rounds (including re-paid scans). Bounds time-axis DoS
+/// (#648 P1-2 / #672): pair generation is O(V^2) and eq-rep scans are
+/// O(K^2*N); without a global cap a pathological graph can force many rounds
+/// that each re-pay scan/generation cost even when few triples are emitted.
+/// Local per-pass caps remain (they truncate in-budget results per #686); this
+/// global cap fails closed when total work is exhausted.
+const MAX_SAME_AS_WORK_OPS: usize = 250_000;
+
+fn charge_same_as_work(work: &mut usize) -> Result<(), ReasoningMaterializeError> {
+    *work += 1;
+    if *work > MAX_SAME_AS_WORK_OPS {
+        return Err(ReasoningMaterializeError::InferredLimitExceeded {
+            max: MAX_SAME_AS_WORK_OPS,
+            actual: *work,
+        });
+    }
+    Ok(())
+}
+
+/// Deterministic `owl:sameAs` post-pass for `prp-fp`/`prp-ifp`.
+///
+/// The upstream reasoner's rule coverage is an external dependency, so the
+/// adapter re-derives these entailments itself before the audit fixpoint.
+/// Only resources participate: `term_to_nb` rejects literals, so a
+/// literal-valued clash is deliberately not collapsed into `owl:sameAs`
+/// (#672 P3-9).
+/// Both directions of each equality are emitted: `owl:sameAs` is symmetric,
+/// and emitting only the canonical orientation would leave the reverse fact
+/// uncertifiable. Returns only triples not already present, sorted by
+/// canonical N-Triples. When `remaining_budget` is exhausted the in-budget
+/// prefix is returned together with `truncated=true` so callers never present
+/// a partial closure as complete.
+fn same_as_post_pass(
+    g: &AuditGraph,
+    existing: &HashSet<String>,
+    remaining_budget: usize,
+    max_inferred_triples: usize,
+    inferred_len: usize,
+    work: &mut usize,
+) -> Result<(Vec<oxrdf::Triple>, bool), ReasoningMaterializeError> {
+    let mut out: BTreeMap<String, oxrdf::Triple> = BTreeMap::new();
+    // Time-axis bound: avoid quadratic pair generation on pathological graphs.
+    // The remaining inferred budget still bounds output; this bounds work.
+    let max_group_values: usize = 4096;
+    let max_pairs_per_property: usize = 65_536;
+
+    // prp-fp: a functional property maps one subject to at most one value.
+    for ax in g.triples_with_pred(RDF_TYPE) {
+        charge_same_as_work(work)?;
+        if ax.object != named_term(OWL_FUNCTIONAL_PROPERTY) {
+            continue;
+        }
+        let p = nb_iri(&ax.subject);
+        if p.is_empty() {
+            continue;
+        }
+        let mut by_subject: BTreeMap<
+            String,
+            (oxrdf::NamedOrBlankNode, Vec<oxrdf::NamedOrBlankNode>),
+        > = BTreeMap::new();
+        for t in g.triples_with_pred(p) {
+            charge_same_as_work(work)?;
+            let Some(y) = term_to_nb(&t.object) else {
+                continue;
+            };
+            let key = nt_subject(&t.subject);
+            let entry = by_subject
+                .entry(key)
+                .or_insert_with(|| (t.subject.clone(), Vec::new()));
+            if !entry.1.iter().any(|v| v == &y) {
+                entry.1.push(y);
+            }
+        }
+        for (_k, (_subject, values)) in &by_subject {
+            if values.len() <= 1 {
+                continue;
+            }
+            if values.len() > max_group_values {
+                // Work cap, not a caller budget: stop with the certified prefix
+                // instead of erroring, matching the #686 truncate-not-error
+                // contract for every bound in this pass.
+                return Ok((out.into_values().collect(), true));
+            }
+            let mut pairs: usize = 0;
+            for (i, y1) in values.iter().enumerate() {
+                for y2 in &values[i + 1..] {
+                    pairs += 1;
+                    charge_same_as_work(work)?;
+                    if pairs > max_pairs_per_property {
+                        // Work cap, not a caller budget: truncate, never error.
+                        return Ok((out.into_values().collect(), true));
+                    }
+                    for (s, o) in [(y1, y2), (y2, y1)] {
+                        if !push_bounded_candidate(
+                            &mut out,
+                            existing,
+                            oxrdf::Triple::new(s.clone(), iri(OWL_SAME_AS), nb_to_term(o)),
+                            remaining_budget,
+                            max_inferred_triples,
+                            inferred_len,
+                        ) {
+                            return Ok((out.into_values().collect(), true));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // prp-ifp: an inverse-functional property maps at most one subject to a value.
+    for ax in g.triples_with_pred(RDF_TYPE) {
+        charge_same_as_work(work)?;
+        if ax.object != named_term(OWL_INVERSE_FUNCTIONAL_PROPERTY) {
+            continue;
+        }
+        let p = nb_iri(&ax.subject);
+        if p.is_empty() {
+            continue;
+        }
+        let mut by_object: BTreeMap<String, (oxrdf::Term, Vec<oxrdf::NamedOrBlankNode>)> =
+            BTreeMap::new();
+        for t in g.triples_with_pred(p) {
+            charge_same_as_work(work)?;
+            let key = nt_term(&t.object);
+            let entry = by_object
+                .entry(key)
+                .or_insert_with(|| (t.object.clone(), Vec::new()));
+            if !entry.1.iter().any(|v| v == &t.subject) {
+                entry.1.push(t.subject.clone());
+            }
+        }
+        for (_k, (_object, subjects)) in &by_object {
+            if subjects.len() <= 1 {
+                continue;
+            }
+            if subjects.len() > max_group_values {
+                // Work cap, not a caller budget: truncate, never error.
+                return Ok((out.into_values().collect(), true));
+            }
+            let mut pairs: usize = 0;
+            for (i, s1) in subjects.iter().enumerate() {
+                for s2 in &subjects[i + 1..] {
+                    pairs += 1;
+                    charge_same_as_work(work)?;
+                    if pairs > max_pairs_per_property {
+                        // Work cap, not a caller budget: truncate, never error.
+                        return Ok((out.into_values().collect(), true));
+                    }
+                    for (s, o) in [(s1, s2), (s2, s1)] {
+                        if !push_bounded_candidate(
+                            &mut out,
+                            existing,
+                            oxrdf::Triple::new(s.clone(), iri(OWL_SAME_AS), nb_to_term(o)),
+                            remaining_budget,
+                            max_inferred_triples,
+                            inferred_len,
+                        ) {
+                            return Ok((out.into_values().collect(), true));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    Ok((out.into_values().collect(), false))
+}
+
+/// Union-find helpers for the equality post-pass.
+fn uf_find(parent: &mut [usize], mut i: usize) -> usize {
+    while parent[i] != i {
+        parent[i] = parent[parent[i]];
+        i = parent[i];
+    }
+    i
+}
+
+fn uf_union(parent: &mut [usize], a: usize, b: usize) {
+    let (ra, rb) = (uf_find(parent, a), uf_find(parent, b));
+    if ra != rb {
+        if ra < rb {
+            parent[rb] = ra;
+        } else {
+            parent[ra] = rb;
+        }
+    }
+}
+
+/// Close the generated `owl:sameAs` facts over the OWL 2 RL equality rules
+/// (`eq-sym`, `eq-trans`, `eq-rep-s`, `eq-rep-p`, `eq-rep-o`).
+///
+/// `prp-fp`/`prp-ifp` only conclude `owl:sameAs`; without this pass the
+/// replacement consequences (and the reverse equality) never enter the
+/// closure or the certificate. Only equivalence classes touched by a
+/// non-base equality edge are expanded, keeping the pass proportional to the
+/// generated facts. Equality triples are emitted in one canonical direction
+/// per pair; the audit's symmetric handling of `owl:sameAs` still certifies
+/// replacement in both directions, and the pass stays acyclic by preferring
+/// span-decreasing `eq-trans` chains. Every generated triple is bounded by
+/// `remaining_budget` before it is collected. When the budget is exhausted the
+/// in-budget prefix is returned together with `truncated=true`.
+fn equality_closure_post_pass(
+    g: &AuditGraph,
+    existing: &HashSet<String>,
+    remaining_budget: usize,
+    max_inferred_triples: usize,
+    inferred_len: usize,
+    work: &mut usize,
+) -> Result<(Vec<oxrdf::Triple>, bool), ReasoningMaterializeError> {
+    let mut out: BTreeMap<String, oxrdf::Triple> = BTreeMap::new();
+    // Time-axis bound: sameAs classes can explode quadratically (P1-2).
+    let max_class_size: usize = 256;
+    let max_pairs_per_class: usize = 16_384;
+
+    // Index every owl:sameAs participant deterministically and union the edges.
+    let mut key_index: BTreeMap<String, usize> = BTreeMap::new();
+    let mut terms: Vec<oxrdf::Term> = Vec::new();
+    let mut parent: Vec<usize> = Vec::new();
+    let mut edges: Vec<(usize, usize, bool)> = Vec::new();
+    for t in g.triples_with_pred(OWL_SAME_AS) {
+        charge_same_as_work(work)?;
+        let s_term = nb_to_term(&t.subject);
+        let Some(o_nb) = term_to_nb(&t.object) else {
+            continue;
+        };
+        let o_term = nb_to_term(&o_nb);
+        let mut intern = |term: oxrdf::Term, terms: &mut Vec<oxrdf::Term>| {
+            let key = term.to_string();
+            if let Some(&i) = key_index.get(&key) {
+                return i;
+            }
+            let i = terms.len();
+            terms.push(term);
+            parent.push(i);
+            key_index.insert(key, i);
+            i
+        };
+        let si = intern(s_term, &mut terms);
+        let oi = intern(o_term, &mut terms);
+        edges.push((si, oi, g.is_base(&nt_triple(t))));
+    }
+    for (s, o, _) in &edges {
+        uf_union(&mut parent, *s, *o);
+    }
+
+    // Group members per equivalence class, ordered deterministically.
+    let mut classes: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    for i in 0..terms.len() {
+        let root = uf_find(&mut parent, i);
+        classes.entry(root).or_default().push(i);
+    }
+    // Only classes joined by a generated (non-base) equality edge can gain
+    // new consequences; base classes are already closed by the reasoner.
+    let mut active: BTreeSet<usize> = BTreeSet::new();
+    for (s, _, is_base) in &edges {
+        if !*is_base {
+            active.insert(uf_find(&mut parent, *s));
+        }
+    }
+
+    for root in active {
+        let Some(members) = classes.get(&root) else {
+            continue;
+        };
+        if members.len() < 2 {
+            continue;
+        }
+        let mut members = members.clone();
+        members.sort_by_key(|&i| terms[i].to_string());
+        if members.len() > max_class_size {
+            // Work cap, not a caller budget: stop with the certified prefix
+            // instead of erroring, matching the #686 truncate-not-error
+            // contract for every bound in this pass.
+            return Ok((out.into_values().collect(), true));
+        }
+        let mut class_pairs: usize = 0;
+
+        // Equality closure: one canonical direction per unordered pair.
+        for i in 0..members.len() {
+            for j in i + 1..members.len() {
+                let Some(s) = term_to_nb(&terms[members[i]]) else {
+                    continue;
+                };
+                let o = terms[members[j]].clone();
+                let triple = oxrdf::Triple::new(s, iri(OWL_SAME_AS), o);
+                // Only genuinely new pairs count against the per-class cap:
+                // an already-closed class joined by one member must not be
+                // rejected for pairs that are already present.
+                let nt = nt_triple(&triple);
+                if existing.contains(&nt) || out.contains_key(&nt) {
+                    continue;
+                }
+                class_pairs += 1;
+                charge_same_as_work(work)?;
+                if class_pairs > max_pairs_per_class {
+                    // Work cap, not a caller budget: truncate, never error.
+                    return Ok((out.into_values().collect(), true));
+                }
+                if !push_bounded_candidate(
+                    &mut out,
+                    existing,
+                    triple,
+                    remaining_budget,
+                    max_inferred_triples,
+                    inferred_len,
+                ) {
+                    return Ok((out.into_values().collect(), true));
+                }
+            }
+        }
+
+        // Replacement consequences for every unordered pair, applied in both
+        // directions: the audit accepts either orientation of the equality
+        // premise, so one stored direction certifies both substitutions.
+        let mut rep_pairs: usize = 0;
+        for i in 0..members.len() {
+            for j in i + 1..members.len() {
+                let ti = terms[members[i]].clone();
+                let tj = terms[members[j]].clone();
+                let (Some(ni), Some(nj)) = (term_to_nb(&ti), term_to_nb(&tj)) else {
+                    continue;
+                };
+                let emitted_before = out.len();
+                for (from, to) in [(&ni, &nj), (&nj, &ni)] {
+                    charge_same_as_work(work)?;
+                    let from_term = nb_to_term(from);
+                    let mut emit = |triple: oxrdf::Triple,
+                                    out: &mut BTreeMap<String, oxrdf::Triple>|
+                     -> bool {
+                        // Reflexive sameAs carries no information and only
+                        // feeds cyclic equality proofs.
+                        let reflexive_same_as = triple.predicate.as_str() == OWL_SAME_AS
+                            && nb_to_term(&triple.subject) == triple.object;
+                        if reflexive_same_as {
+                            return true;
+                        }
+                        push_bounded_candidate(
+                            out,
+                            existing,
+                            triple,
+                            remaining_budget,
+                            max_inferred_triples,
+                            inferred_len,
+                        )
+                    };
+                    // eq-rep-s
+                    let subject_triples: Vec<oxrdf::Triple> =
+                        g.triples_with_subject(from).cloned().collect();
+                    for m in subject_triples {
+                        charge_same_as_work(work)?;
+                        if !emit(
+                            oxrdf::Triple::new(to.clone(), m.predicate, m.object),
+                            &mut out,
+                        ) {
+                            return Ok((out.into_values().collect(), true));
+                        }
+                    }
+                    // eq-rep-o
+                    let object_triples: Vec<oxrdf::Triple> = g
+                        .all
+                        .iter()
+                        .filter(|m| m.object == from_term)
+                        .cloned()
+                        .collect();
+                    for m in object_triples {
+                        charge_same_as_work(work)?;
+                        if !emit(
+                            oxrdf::Triple::new(m.subject, m.predicate, nb_to_term(to)),
+                            &mut out,
+                        ) {
+                            return Ok((out.into_values().collect(), true));
+                        }
+                    }
+                    // eq-rep-p
+                    if let (
+                        oxrdf::NamedOrBlankNode::NamedNode(pf),
+                        oxrdf::NamedOrBlankNode::NamedNode(pt),
+                    ) = (from, to)
+                    {
+                        let predicate_triples: Vec<oxrdf::Triple> =
+                            g.triples_with_pred(pf.as_str()).cloned().collect();
+                        for m in predicate_triples {
+                            charge_same_as_work(work)?;
+                            if !emit(
+                                oxrdf::Triple::new(m.subject, pt.clone(), m.object),
+                                &mut out,
+                            ) {
+                                return Ok((out.into_values().collect(), true));
+                            }
+                        }
+                    }
+                }
+                // Only pairs that produced new consequences count against
+                // the per-class cap; a pair whose substitutions are all
+                // already present is not new work.
+                if out.len() > emitted_before {
+                    rep_pairs += 1;
+                    charge_same_as_work(work)?;
+                    if rep_pairs > max_pairs_per_class {
+                        // Work cap, not a caller budget: truncate, never error.
+                        return Ok((out.into_values().collect(), true));
+                    }
+                }
+            }
+        }
+    }
+
+    Ok((out.into_values().collect(), false))
+}
+
+/// Post-filter a full OWL 2 RL closure down to the RDFS profile.
+///
+/// Starts from the full inferred set, keeps only RDFS-allowed rules, rebuilds
+/// the inferred set from their conclusions, and prunes to a fixed point so no
+/// surviving step depends on a filtered-out premise. Every survivor is
+/// re-audited over the restricted graph, so independent verification
+/// reconstructs the exact same certificate.
+fn restrict_to_rdfs_profile(
+    base_triples: &[oxrdf::Triple],
+    full_inferred: &[oxrdf::Triple],
+) -> (Vec<oxrdf::Triple>, Vec<DerivationStep>) {
+    let mut keep: BTreeSet<String> = full_inferred.iter().map(nt_triple).collect();
+    loop {
+        let mut triples = base_triples.to_vec();
+        triples.extend(
+            full_inferred
+                .iter()
+                .filter(|t| keep.contains(&nt_triple(t)))
+                .cloned(),
+        );
+        let graph = AuditGraph::new_with_base(triples, base_triples.to_vec());
+        let mut next = BTreeSet::new();
+        for t in full_inferred {
+            if !keep.contains(&nt_triple(t)) {
+                continue;
+            }
+            let Some(step) = audit_step(&graph, t) else {
+                continue;
+            };
+            if is_rdfs_profile_rule(&step.rule) {
+                next.insert(nt_triple(t));
+            }
+        }
+        if next == keep {
+            break;
+        }
+        keep = next;
+    }
+
+    let mut triples = base_triples.to_vec();
+    triples.extend(
+        full_inferred
+            .iter()
+            .filter(|t| keep.contains(&nt_triple(t)))
+            .cloned(),
+    );
+    let graph = AuditGraph::new_with_base(triples, base_triples.to_vec());
+    let mut inferred = Vec::new();
+    let mut steps = Vec::new();
+    for t in full_inferred {
+        if !keep.contains(&nt_triple(t)) {
+            continue;
+        }
+        if let Some(step) = audit_step(&graph, t) {
+            if is_rdfs_profile_rule(&step.rule) {
+                inferred.push(t.clone());
+                steps.push(step);
+            }
+        }
+    }
+    (inferred, steps)
+}
+
 /// Topologically order derivation steps (Kahn, lexicographic tie-break) so DAG
 /// order matches dependency order and the kernel continuity check is meaningful.
+/// Schematic verifier for a persisted step (J-P2-8): checks the step's own
+/// rule/premises/conclusion shape without re-running producer search.
+///
+/// Contract: this is a coarse schema/shape gate (rule-family predicate/premise
+/// presence + min premise count), not a full per-rule semantic proof. Some
+/// grouped arms intentionally share predicates; full soundness is enforced by
+/// producer-side audit + certificate verification.
+fn verify_step_schema(step: &DerivationStep) -> bool {
+    let concl = match parse_nt_triple(&step.conclusion) {
+        Some(t) => t,
+        None => return false,
+    };
+    let premises: Vec<oxrdf::Triple> = step
+        .premises
+        .iter()
+        .filter_map(|p| parse_nt_triple(p))
+        .collect();
+    if premises.len() != step.premises.len() {
+        return false;
+    }
+    let min = step.rule.min_premise_count();
+    if premises.len() < min {
+        return false;
+    }
+    let pred = concl.predicate.as_str();
+    let has_pred = |p: &str| premises.iter().any(|t| t.predicate.as_str() == p);
+    match step.rule {
+        Owl2RlRuleId::PrpDom => pred == RDF_TYPE && has_pred(RDFS_DOMAIN),
+        Owl2RlRuleId::PrpRng => pred == RDF_TYPE && has_pred(RDFS_RANGE),
+        Owl2RlRuleId::PrpSpo1 => has_pred(RDFS_SUBPROP_OF),
+        Owl2RlRuleId::PrpTrp => {
+            has_pred(RDF_TYPE)
+                && premises.iter().any(|t| {
+                    t.predicate.as_str() == RDF_TYPE && t.object == named_term(OWL_TRANSITIVE)
+                })
+        }
+        Owl2RlRuleId::PrpSymp => has_pred(RDF_TYPE),
+        Owl2RlRuleId::PrpInv => has_pred(OWL_INVERSE_OF),
+        Owl2RlRuleId::PrpSpo2 => has_pred(OWL_CHAIN_AXIOM),
+        Owl2RlRuleId::PrpEqp | Owl2RlRuleId::CaxSco | Owl2RlRuleId::CaxEqc => {
+            has_pred(pred)
+                || has_pred(OWL_EQUIV_PROP)
+                || has_pred(RDFS_SUBCLASS_OF)
+                || has_pred(OWL_EQUIV_CLASS)
+        }
+        Owl2RlRuleId::ClsHv => {
+            pred == RDF_TYPE && has_pred(OWL_HAS_VALUE) && has_pred(OWL_ON_PROPERTY)
+        }
+        Owl2RlRuleId::ClsSvf => {
+            pred == RDF_TYPE && has_pred(OWL_SOME_VALUES) && has_pred(OWL_ON_PROPERTY)
+        }
+        Owl2RlRuleId::ClsAvf => {
+            pred == RDF_TYPE && has_pred(OWL_ALL_VALUES) && has_pred(OWL_ON_PROPERTY)
+        }
+        Owl2RlRuleId::CaxDwViolation => {
+            pred == RDF_TYPE
+                && concl.object == named_term(OWL_NOTHING)
+                && has_pred(OWL_DISJOINT_WITH)
+        }
+        Owl2RlRuleId::OwlUniverse => {
+            pred == RDF_TYPE
+                && (concl.object == named_term(OWL_THING) || concl.object == named_term(OWL_CLASS))
+        }
+        Owl2RlRuleId::ScmEqc => pred == RDFS_SUBCLASS_OF && has_pred(OWL_EQUIV_CLASS),
+        Owl2RlRuleId::RdfsScoTrans | Owl2RlRuleId::ScmSpo => {
+            pred == RDFS_SUBPROP_OF || pred == RDFS_SUBCLASS_OF
+        }
+        Owl2RlRuleId::EqSym | Owl2RlRuleId::EqTrans => pred == OWL_SAME_AS,
+        Owl2RlRuleId::EqRepS | Owl2RlRuleId::EqRepP | Owl2RlRuleId::EqRepO => has_pred(OWL_SAME_AS),
+        Owl2RlRuleId::ClsInt1 | Owl2RlRuleId::ClsInt2 => {
+            pred == RDF_TYPE && has_pred(OWL_INTERSECTION_OF)
+        }
+        Owl2RlRuleId::ClsUni => pred == RDF_TYPE && has_pred(OWL_UNION_OF),
+        Owl2RlRuleId::RdfsContainer => {
+            has_pred(pred)
+                || premises
+                    .iter()
+                    .any(|t| is_container_membership_iri(t.predicate.as_str()))
+        }
+        Owl2RlRuleId::ScmEqp1 | Owl2RlRuleId::ScmEqp2 => {
+            pred == RDFS_SUBPROP_OF && has_pred(OWL_EQUIV_PROP)
+        }
+        Owl2RlRuleId::ClsOo => pred == RDF_TYPE && has_pred(OWL_ONE_OF),
+        Owl2RlRuleId::PrpFp => {
+            pred == OWL_SAME_AS
+                && premises.iter().any(|t| {
+                    t.predicate.as_str() == RDF_TYPE
+                        && t.object == named_term(OWL_FUNCTIONAL_PROPERTY)
+                })
+        }
+        Owl2RlRuleId::PrpIfp => {
+            pred == OWL_SAME_AS
+                && premises.iter().any(|t| {
+                    t.predicate.as_str() == RDF_TYPE
+                        && t.object == named_term(OWL_INVERSE_FUNCTIONAL_PROPERTY)
+                })
+        }
+        Owl2RlRuleId::PrpIrp => {
+            pred == RDF_TYPE
+                && concl.object == named_term(OWL_NOTHING)
+                && premises.iter().any(|t| {
+                    t.predicate.as_str() == RDF_TYPE
+                        && t.object == named_term(OWL_IRREFLEXIVE_PROPERTY)
+                })
+        }
+        Owl2RlRuleId::PrpAsyp => {
+            pred == RDF_TYPE
+                && concl.object == named_term(OWL_NOTHING)
+                && premises.iter().any(|t| {
+                    t.predicate.as_str() == RDF_TYPE
+                        && t.object == named_term(OWL_ASYMMETRIC_PROPERTY)
+                })
+        }
+        Owl2RlRuleId::PrpPdw => {
+            pred == RDF_TYPE
+                && concl.object == named_term(OWL_NOTHING)
+                && has_pred(OWL_PROPERTY_DISJOINT_WITH)
+        }
+        Owl2RlRuleId::ClsCom => {
+            pred == RDF_TYPE
+                && concl.object == named_term(OWL_NOTHING)
+                && has_pred(OWL_COMPLEMENT_OF)
+        }
+    }
+}
+
 fn topo_order_steps(
     steps: Vec<DerivationStep>,
     base_nt: &HashSet<String>,
@@ -1904,13 +3201,26 @@ fn topo_order_steps(
     }
 
     if out.len() != n {
-        // Cycle fallback: no step can make progress; append the unreachable
-        // remainder in original index order. Downstream independent
-        // certificate verification still fails closed on unavailable premises.
-        for (i, st) in steps.into_iter().enumerate() {
-            if !emitted[i] {
-                out.push(st);
-            }
+        // Cycle fallback (J-P2-1): no remaining step can make progress because
+        // the selected witness set contains a dependency cycle. Append the
+        // unreachable remainder deterministically by (grounded premise count,
+        // conclusion, premises) rather than arbitrary/hash order. Downstream
+        // independent certificate verification still fails closed when a
+        // required premise is unavailable in the reconstructed chain.
+        let mut remainder: Vec<(usize, String, Vec<String>, DerivationStep)> = steps
+            .into_iter()
+            .enumerate()
+            .filter(|(i, _)| !emitted[*i])
+            .map(|(_, st)| {
+                let grounded = st.premises.iter().filter(|p| base_nt.contains(*p)).count();
+                let concl = st.conclusion.clone();
+                let prem = st.premises.clone();
+                (grounded, concl, prem, st)
+            })
+            .collect();
+        remainder.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
+        for (_, _, _, st) in remainder {
+            out.push(st);
         }
     }
     Ok(out)
@@ -1967,6 +3277,15 @@ pub fn verify_persisted_certificate(
     audit_triples.extend_from_slice(inferred_triples);
     let graph = AuditGraph::new_with_base(audit_triples, base_triples.to_vec());
     for st in &certificate.steps {
+        if !verify_step_schema(st) {
+            return Err(ReasoningMaterializeError::KernelVerificationFailed {
+                reason: format!(
+                    "step for {} has invalid schematic shape for {}",
+                    st.conclusion,
+                    st.rule.as_str()
+                ),
+            });
+        }
         let conclusion = match inferred_triples
             .iter()
             .find(|t| nt_triple(t) == st.conclusion)
@@ -1997,12 +3316,32 @@ pub fn verify_persisted_certificate(
             });
         }
     }
-    // Disjointness violations carry the same proof obligation: re-derive the
-    // authoritative violation set and require an exact match.
-    let expected_violations: HashSet<_> = audit_disjointness_violations(&graph)
-        .into_iter()
-        .map(|v| (v.rule, v.premises, v.conclusion))
-        .collect();
+    // Disjointness/inconsistency violations carry the same proof obligation:
+    // re-derive the authoritative violation set and require an exact match. The
+    // RDFS profile omits every OWL violation by construction.
+    //
+    // The profile label is attacker-controlled certificate data, so it cannot
+    // by itself excuse the OWL audit: an RDFS certificate whose steps include
+    // any OWL-only rule is rejected instead of silently skipping disjointness
+    // (#672 P2-8).
+    if certificate.profile == ReasoningProfile::Rdfs
+        && certificate
+            .steps
+            .iter()
+            .any(|st| !is_rdfs_profile_rule(&st.rule))
+    {
+        return Err(ReasoningMaterializeError::KernelVerificationFailed {
+            reason: "rdfs certificate contains a non-RDFS rule step".to_string(),
+        });
+    }
+    let expected_violations: HashSet<_> = if certificate.profile == ReasoningProfile::Rdfs {
+        HashSet::new()
+    } else {
+        audit_disjointness_violations(&graph)
+            .into_iter()
+            .map(|v| (v.rule, v.premises, v.conclusion))
+            .collect()
+    };
     let certified_violations: HashSet<_> = certificate
         .disjointness_violations
         .iter()
@@ -2022,20 +3361,20 @@ pub fn verify_persisted_certificate(
     let mut available = base_nt;
     let mut kernel_steps = Vec::with_capacity(certificate.steps.len());
     for st in &certificate.steps {
-        if st.premises.len() > u8::MAX as usize {
+        if st.premises.len() > u16::MAX as usize {
             return Err(ReasoningMaterializeError::KernelVerificationFailed {
                 reason: format!(
                     "step for {} has {} premises (kernel cap {})",
                     st.conclusion,
                     st.premises.len(),
-                    u8::MAX
+                    u16::MAX
                 ),
             });
         }
         let premises_available = st.premises.iter().all(|p| available.contains(p));
         kernel_steps.push(crate::formal_kernel::KernelCertificateStep {
             rule_tag: st.rule.to_kernel_tag(),
-            premise_count: st.premises.len() as u8,
+            premise_count: st.premises.len() as u16,
             premises_available,
         });
         available.insert(st.conclusion.clone());
@@ -2059,6 +3398,9 @@ pub fn verify_persisted_certificate(
 /// Checked before any allocation or reasoning so an oversized input fails
 /// closed immediately instead of driving an unbounded reasoner load.
 pub const MAX_BASE_TRIPLES: usize = 50_000;
+/// Max property-chain hop depth for prp-spo2 (#694). Shared by production
+/// audit/materialization and boundary tests (single source of truth).
+pub const MAX_PRP_SPO2_CHAIN_DEPTH: usize = 256;
 
 impl ReasoningAdapter {
     /// Materialize the DataFrog OWL 2 RL closure over `base_triples` and return
@@ -2114,8 +3456,71 @@ impl ReasoningAdapter {
             .into_iter()
             .filter(|t| !base_nt.contains(&nt_triple(t)))
             .collect();
-        inferred.sort_by(|a, b| nt_triple(a).cmp(&nt_triple(b)));
+        inferred.sort_by_key(nt_triple);
         inferred.dedup();
+
+        // OWL-only owl:sameAs post-pass (prp-fp/prp-ifp). `reasonable` does not
+        // emit these entailments, so inject the missing conclusions at a fixed
+        // point and let the audit certify them. The RDFS profile excludes every
+        // OWL-only rule, so the post-pass runs for OWL RL only.
+        let mut truncated = false;
+        if profile == ReasoningProfile::OwlRl {
+            // The upstream reasoner emits neither `prp-fp`/`prp-ifp` sameAs
+            // conclusions nor the equality consequences of injecting them.
+            // Run both passes to a fixpoint, always bounded by the remaining
+            // inferred budget so combinatorial pair generation stops early.
+            // `same_as_work` is a single global work/operation budget across all
+            // rounds (pair generation + equality closure + re-paid scans) so a
+            // pathological graph cannot pay O(V^2)/O(K^2*N) work every round
+            // (#648 P1-2 / #672).
+            let mut same_as_work: usize = 0;
+            loop {
+                let mut all = base_triples.to_vec();
+                all.extend(inferred.iter().cloned());
+                let graph = AuditGraph::new_with_base(all, base_triples.to_vec());
+                let existing: HashSet<String> = graph.all.iter().map(nt_triple).collect();
+                let remaining = max_inferred_triples.saturating_sub(inferred.len());
+                let (same_as, same_as_truncated) = same_as_post_pass(
+                    &graph,
+                    &existing,
+                    remaining,
+                    max_inferred_triples,
+                    inferred.len(),
+                    &mut same_as_work,
+                )?;
+
+                let mut closure_all = graph.all.clone();
+                closure_all.extend(same_as.iter().cloned());
+                let closure_graph = AuditGraph::new_with_base(closure_all, base_triples.to_vec());
+                let mut closure_existing = existing;
+                closure_existing.extend(same_as.iter().map(nt_triple));
+                let remaining = max_inferred_triples
+                    .saturating_sub(inferred.len())
+                    .saturating_sub(same_as.len());
+                let (equality, equality_truncated) = equality_closure_post_pass(
+                    &closure_graph,
+                    &closure_existing,
+                    remaining,
+                    max_inferred_triples,
+                    inferred.len() + same_as.len(),
+                    &mut same_as_work,
+                )?;
+
+                let mut extra = same_as;
+                extra.extend(equality);
+                if extra.is_empty() {
+                    truncated = same_as_truncated || equality_truncated;
+                    break;
+                }
+                inferred.extend(extra);
+                inferred.sort_by_key(nt_triple);
+                inferred.dedup();
+                if same_as_truncated || equality_truncated {
+                    truncated = true;
+                    break;
+                }
+            }
+        }
 
         let mut audit_graph_triples = base_triples.to_vec();
         audit_graph_triples.extend(inferred.iter().cloned());
@@ -2135,7 +3540,16 @@ impl ReasoningAdapter {
                 }
             }
         }
-        let violations = audit_disjointness_violations(&graph);
+
+        // The RDFS profile is a real restriction: keep only the locked RDFS
+        // allowlist to a fixed point and clear OWL inconsistency violations.
+        // OWL RL keeps the full closure and every audited violation.
+        let (inferred, audited, violations) = if profile == ReasoningProfile::Rdfs {
+            let (inferred, steps) = restrict_to_rdfs_profile(base_triples, &inferred);
+            (inferred, steps, Vec::new())
+        } else {
+            (inferred, audited, audit_disjointness_violations(&graph))
+        };
         let steps = topo_order_steps(audited, &base_nt)?;
 
         // Build the digest from canonical material, then verify the assembled
@@ -2184,6 +3598,7 @@ impl ReasoningAdapter {
             inference_graph,
             inferred_nquads,
             rdf_star_annotations,
+            truncated,
         })
     }
 }
@@ -2388,6 +3803,235 @@ mod tests {
     }
 
     #[test]
+    fn materialize_owl2_rl_property_chain_three_hop() {
+        // p owl:propertyChainAxiom (p1 p2 p3) and s p1 m1, m1 p2 m2, m2 p3 o => s p o
+        let base = vec![
+            ex_tb("http://ex.org/p", EX_CHAIN, "http://ex.org/l1"),
+            ex_tb("http://ex.org/l1", EX_FIRST, "http://ex.org/p1"),
+            ex_tb("http://ex.org/l1", EX_REST, "http://ex.org/l2"),
+            ex_tb("http://ex.org/l2", EX_FIRST, "http://ex.org/p2"),
+            ex_tb("http://ex.org/l2", EX_REST, "http://ex.org/l3"),
+            ex_tb("http://ex.org/l3", EX_FIRST, "http://ex.org/p3"),
+            ex_tb("http://ex.org/l3", EX_REST, EX_NIL),
+            ex_tb("http://ex.org/s", "http://ex.org/p1", "http://ex.org/m1"),
+            ex_tb("http://ex.org/m1", "http://ex.org/p2", "http://ex.org/m2"),
+            ex_tb("http://ex.org/m2", "http://ex.org/p3", "http://ex.org/o"),
+        ];
+        let adapter = ReasoningAdapter::new();
+        let out = adapter
+            .materialize_owl2_rl_with_proofs(&base, "test/ns", 50_000, ReasoningProfile::OwlRl)
+            .expect("materialization must certify");
+        let want = "<http://ex.org/s> <http://ex.org/p> <http://ex.org/o> .";
+        let step = out
+            .certificate
+            .steps
+            .iter()
+            .find(|s| s.conclusion == want)
+            .expect("prp-spo2 3-hop derivation must be present");
+        assert_eq!(step.rule, Owl2RlRuleId::PrpSpo2);
+        assert!(
+            step.premises.len() >= 4,
+            "3-hop chain should include axiom+list cells+3 member premises: {:?}",
+            step.premises
+        );
+        all_inferred_are_certified(&out);
+    }
+
+    #[test]
+    fn prp_spo2_malformed_or_cyclic_list_does_not_panic_or_entail() {
+        // Cyclic list: l1 rest points back to l1.
+        let mut base = vec![
+            ex_tb("http://ex.org/p", EX_CHAIN, "http://ex.org/l1"),
+            ex_tb("http://ex.org/l1", EX_FIRST, "http://ex.org/p1"),
+            ex_tb("http://ex.org/l1", EX_REST, "http://ex.org/l1"),
+            ex_tb("http://ex.org/s", "http://ex.org/p1", "http://ex.org/o"),
+        ];
+        let adapter = ReasoningAdapter::new();
+        let out = adapter
+            .materialize_owl2_rl_with_proofs(&base, "test/ns", 50_000, ReasoningProfile::OwlRl)
+            .expect("malformed cyclic chain list must not panic/fail certification");
+        assert!(
+            !out.inferred_triples.contains(&ex_tb(
+                "http://ex.org/s",
+                "http://ex.org/p",
+                "http://ex.org/o"
+            )),
+            "cyclic property chain must not produce a false entailment"
+        );
+
+        // Unterminated list: missing rdf:rest for l2.
+        base = vec![
+            ex_tb("http://ex.org/p", EX_CHAIN, "http://ex.org/l1"),
+            ex_tb("http://ex.org/l1", EX_FIRST, "http://ex.org/p1"),
+            ex_tb("http://ex.org/l1", EX_REST, "http://ex.org/l2"),
+            ex_tb("http://ex.org/l2", EX_FIRST, "http://ex.org/p2"),
+            // no rdf:rest for l2
+            ex_tb("http://ex.org/s", "http://ex.org/p1", "http://ex.org/m"),
+            ex_tb("http://ex.org/m", "http://ex.org/p2", "http://ex.org/o"),
+        ];
+        let out = adapter
+            .materialize_owl2_rl_with_proofs(&base, "test/ns", 50_000, ReasoningProfile::OwlRl)
+            .expect("unterminated chain list must not panic/fail certification");
+        assert!(
+            !out.inferred_triples.contains(&ex_tb(
+                "http://ex.org/s",
+                "http://ex.org/p",
+                "http://ex.org/o"
+            )),
+            "unterminated property chain must not produce a false entailment"
+        );
+    }
+
+    #[test]
+    fn prp_spo2_backtracks_over_dead_end_intermediate_hop() {
+        // 3-hop chain p1,p2,p3 => p. Hop 0 from :a has b1 (lexicographically
+        // first) and b2. b1 is a dead end for p2->p3, b2 reaches :d via :c.
+        let mut base = list_triples(
+            "http://ex.org/L",
+            &["http://ex.org/p1", "http://ex.org/p2", "http://ex.org/p3"],
+        );
+        base.push(ex_tb("http://ex.org/p", EX_CHAIN, "http://ex.org/L_c0"));
+        // dead-end first branch at hop 1
+        base.push(ex_tb(
+            "http://ex.org/a",
+            "http://ex.org/p1",
+            "http://ex.org/b1",
+        ));
+        // valid branch
+        base.push(ex_tb(
+            "http://ex.org/a",
+            "http://ex.org/p1",
+            "http://ex.org/b2",
+        ));
+        base.push(ex_tb(
+            "http://ex.org/b2",
+            "http://ex.org/p2",
+            "http://ex.org/c",
+        ));
+        base.push(ex_tb(
+            "http://ex.org/c",
+            "http://ex.org/p3",
+            "http://ex.org/d",
+        ));
+
+        let out = ReasoningAdapter::new()
+            .materialize_owl2_rl_with_proofs(&base, "test/ns", 50_000, ReasoningProfile::OwlRl)
+            .expect("dead-end branch must not block valid prp-spo2 certification");
+        let conclusion = ex_tb("http://ex.org/a", "http://ex.org/p", "http://ex.org/d");
+        assert!(
+            out.inferred_triples.contains(&conclusion),
+            "expected prp-spo2 conclusion to be inferred"
+        );
+        let step = out
+            .certificate
+            .steps
+            .iter()
+            .find(|s| s.rule == Owl2RlRuleId::PrpSpo2 && s.conclusion == nt_triple(&conclusion))
+            .expect("expected certified prp-spo2 step");
+        assert!(step.premises.iter().any(|p| p
+            == &nt_triple(&ex_tb(
+                "http://ex.org/a",
+                "http://ex.org/p1",
+                "http://ex.org/b2"
+            ))));
+        assert!(!step.premises.iter().any(|p| p
+            == &nt_triple(&ex_tb(
+                "http://ex.org/a",
+                "http://ex.org/p1",
+                "http://ex.org/b1"
+            ))));
+        all_inferred_are_certified(&out);
+    }
+
+    /// Drive both bounded post-passes over their limit. The upstream reasoner
+    /// already emits the complete sameAs/equality closure, so an end-to-end
+    /// budget window that truncates a post-pass does not exist; this is the
+    /// reachable place to assert the truncation signal and in-budget prefix.
+    fn assert_post_pass_limit_truncates() {
+        let p = "http://ex.org/p";
+        let x = "http://ex.org/x";
+        let y = "http://ex.org/y";
+        let z = "http://ex.org/z";
+        let sa_base = vec![
+            ex_tb(p, RDF_TYPE, OWL_FUNCTIONAL_PROPERTY),
+            ex_tb(x, p, y),
+            ex_tb(x, p, z),
+        ];
+        let sa_graph = AuditGraph::new_with_base(sa_base.clone(), sa_base.clone());
+        let sa_existing: HashSet<String> = sa_base.iter().map(nt_triple).collect();
+        let mut work = 0usize;
+        let (same_as, same_as_truncated) =
+            same_as_post_pass(&sa_graph, &sa_existing, 1, 1, 0, &mut work)
+                .expect("budgeted sameAs post-pass should truncate, not error");
+        assert!(
+            same_as_truncated,
+            "sameAs post-pass must signal a budget hit, not silently overrun"
+        );
+        assert_eq!(
+            same_as.len(),
+            1,
+            "sameAs post-pass must return the in-budget prefix"
+        );
+
+        let (a, b, c) = ("http://ex.org/a", "http://ex.org/b", "http://ex.org/c");
+        let eq_triples = vec![
+            ex_tb(a, OWL_SAME_AS, b),
+            ex_tb(b, OWL_SAME_AS, c),
+            ex_tb(a, "http://ex.org/label", "http://ex.org/v"),
+        ];
+        // Empty base set: every sameAs edge is a generated (non-base) edge, so
+        // the equivalence class is active for the closure.
+        let eq_graph = AuditGraph::new_with_base(eq_triples.clone(), vec![]);
+        let eq_existing: HashSet<String> = eq_triples.iter().map(nt_triple).collect();
+        let mut work = 0usize;
+        let (equality, equality_truncated) =
+            equality_closure_post_pass(&eq_graph, &eq_existing, 1, 1, 0, &mut work)
+                .expect("budgeted equality post-pass should truncate, not error");
+        assert!(
+            equality_truncated,
+            "equality post-pass must signal a budget hit, not silently overrun"
+        );
+        assert_eq!(
+            equality.len(),
+            1,
+            "equality post-pass must return the in-budget prefix"
+        );
+    }
+
+    #[test]
+    fn materialize_owl2_rl_truncated_post_pass_is_explicit() {
+        // prp-fp: functional property forces a owl:sameAs b; both directions emitted.
+        let base = vec![
+            ex_tb(
+                "http://ex.org/p",
+                RDF_TYPE,
+                "http://www.w3.org/2002/07/owl#FunctionalProperty",
+            ),
+            ex_tb("http://ex.org/x", "http://ex.org/p", "http://ex.org/a"),
+            ex_tb("http://ex.org/x", "http://ex.org/p", "http://ex.org/b"),
+        ];
+        let adapter = ReasoningAdapter::new();
+        let full = adapter
+            .materialize_owl2_rl_with_proofs(&base, "test/ns", 50_000, ReasoningProfile::OwlRl)
+            .expect("full materialization must certify");
+        assert!(
+            !full.truncated,
+            "unbounded materialization must not be truncated"
+        );
+        assert!(
+            !full.inferred_triples.is_empty(),
+            "expected inferences to be present"
+        );
+        all_inferred_are_certified(&full);
+
+        // No end-to-end budget window truncates a post-pass: the upstream
+        // reasoner already emits the whole sameAs/equality closure, so any
+        // smaller budget fails closed in the main phase. Assert the truncation
+        // signal where it is reachable instead of silently passing.
+        assert_post_pass_limit_truncates();
+    }
+
+    #[test]
     fn materialize_owl2_rl_disjoint_violation_reported() {
         let base = vec![
             ex_tb("http://ex.org/C1", EX_DW, "http://ex.org/C2"),
@@ -2447,6 +4091,15 @@ mod tests {
             .expect("materialization must certify");
         assert_eq!(out.certificate.profile, ReasoningProfile::Rdfs);
         assert_eq!(out.certificate.profile.as_str(), "rdfs");
+        let summary = out.materialization_summary();
+        assert!(
+            summary.contains("profile_restricts_closure=true"),
+            "materialization summary missing profile restriction marker"
+        );
+        assert!(
+            summary.contains("materialization=rdfs"),
+            "materialization summary missing rdfs marker"
+        );
     }
 
     #[test]
@@ -2661,7 +4314,7 @@ mod tests {
     }
 
     #[test]
-    fn rdfs_profile_still_materializes_full_owl_rl() {
+    fn rdfs_profile_restricts_closure_and_summary_is_honest() {
         let p = "http://ex.org/q";
         let base = vec![
             ex_tb(p, RDF_TYPE, EX_TRP),
@@ -2669,15 +4322,519 @@ mod tests {
             ex_tb("http://ex.org/b", p, "http://ex.org/c"),
             ex_tb("http://ex.org/c", p, "http://ex.org/d"),
         ];
-        let out = ReasoningAdapter::new()
+        let adapter = ReasoningAdapter::new();
+        let rdfs = adapter
             .materialize_owl2_rl_with_proofs(&base, "test/ns", 50_000, ReasoningProfile::Rdfs)
-            .expect("rdfs-labeled call must still materialize full owl-rl");
-        assert!(out
+            .expect("rdfs profile must certify its restricted closure");
+        assert!(
+            !rdfs
+                .inferred_triples
+                .contains(&ex_tb("http://ex.org/a", p, "http://ex.org/d")),
+            "OWL-only transitive entailment must be pruned under RDFS"
+        );
+        assert!(
+            !rdfs
+                .certificate
+                .steps
+                .iter()
+                .any(|s| s.rule == Owl2RlRuleId::PrpTrp),
+            "no OWL-only rule steps survive under RDFS"
+        );
+        assert!(rdfs.certificate.disjointness_violations.is_empty());
+        let summary = rdfs.materialization_summary();
+        assert!(
+            summary.contains("profile=rdfs"),
+            "summary must include profile=rdfs"
+        );
+        assert!(
+            summary.contains("materialization=rdfs"),
+            "summary must include materialization=rdfs"
+        );
+        assert!(
+            summary.contains("profile_restricts_closure=true"),
+            "summary must include profile_restricts_closure=true"
+        );
+        all_inferred_are_certified(&rdfs);
+
+        let owl = adapter
+            .materialize_owl2_rl_with_proofs(&base, "test/ns", 50_000, ReasoningProfile::OwlRl)
+            .expect("owl-rl must certify");
+        assert!(owl
             .inferred_triples
             .contains(&ex_tb("http://ex.org/a", p, "http://ex.org/d")));
-        let summary = out.materialization_summary();
-        assert!(summary.contains("materialization=owl-rl"));
-        assert!(summary.contains("profile_restricts_closure=false"));
+        let summary = owl.materialization_summary();
+        assert!(
+            summary.contains("profile=owl-rl"),
+            "summary must include profile=owl-rl"
+        );
+        assert!(
+            summary.contains("materialization=owl-rl"),
+            "summary must include materialization=owl-rl"
+        );
+        assert!(
+            summary.contains("profile_restricts_closure=false"),
+            "summary must include profile_restricts_closure=false"
+        );
+    }
+
+    #[test]
+    fn rdfs_profile_excludes_owl_only_entailments() {
+        let p = "http://ex.org/p";
+        let x = "http://ex.org/x";
+        let y = "http://ex.org/y";
+        let c = "http://ex.org/C";
+        let base = vec![
+            ex_tb(p, "http://www.w3.org/2000/01/rdf-schema#domain", c),
+            ex_tb(x, p, y),
+            ex_tb(p, RDF_TYPE, OWL_SYMMETRIC),
+        ];
+        let adapter = ReasoningAdapter::new();
+
+        let owl = adapter
+            .materialize_owl2_rl_with_proofs(&base, "test/ns", 50_000, ReasoningProfile::OwlRl)
+            .expect("owl-rl must certify");
+        assert!(
+            owl.inferred_triples.contains(&ex_tb(y, p, x)),
+            "OWL RL must materialize the symmetric entailment"
+        );
+        assert!(owl
+            .certificate
+            .steps
+            .iter()
+            .any(|s| s.rule == Owl2RlRuleId::PrpSymp));
+
+        let rdfs = adapter
+            .materialize_owl2_rl_with_proofs(&base, "test/ns", 50_000, ReasoningProfile::Rdfs)
+            .expect("rdfs profile must certify its restricted closure");
+        assert!(
+            rdfs.inferred_triples.contains(&ex_tb(x, RDF_TYPE, c)),
+            "RDFS must keep the domain/type entailment"
+        );
+        assert!(
+            !rdfs.inferred_triples.contains(&ex_tb(y, p, x)),
+            "RDFS must prune the symmetric entailment"
+        );
+        assert!(
+            !rdfs
+                .certificate
+                .steps
+                .iter()
+                .any(|s| s.rule == Owl2RlRuleId::PrpSymp),
+            "no prp-symp step survives under RDFS"
+        );
+        all_inferred_are_certified(&rdfs);
+    }
+
+    #[test]
+    fn prp_fp_generates_same_as_and_is_certified() {
+        let p = "http://ex.org/p";
+        let base = vec![
+            ex_tb(p, RDF_TYPE, OWL_FUNCTIONAL_PROPERTY),
+            ex_tb("http://ex.org/x", p, "http://ex.org/y1"),
+            ex_tb("http://ex.org/x", p, "http://ex.org/y2"),
+        ];
+        let out = ReasoningAdapter::new()
+            .materialize_owl2_rl_with_proofs(&base, "test/ns", 50_000, ReasoningProfile::OwlRl)
+            .expect("functional property materialization must certify");
+        let want = ex_tb("http://ex.org/y1", OWL_SAME_AS, "http://ex.org/y2");
+        assert!(
+            out.inferred_triples.contains(&want),
+            "prp-fp must entail owl:sameAs between the two values"
+        );
+        assert!(out
+            .certificate
+            .steps
+            .iter()
+            .any(|s| s.rule == Owl2RlRuleId::PrpFp && s.conclusion == nt_triple(&want)));
+        all_inferred_are_certified(&out);
+    }
+
+    #[test]
+    fn prp_ifp_generates_same_as_and_is_certified() {
+        let p = "http://ex.org/p";
+        let base = vec![
+            ex_tb(p, RDF_TYPE, OWL_INVERSE_FUNCTIONAL_PROPERTY),
+            ex_tb("http://ex.org/x1", p, "http://ex.org/y"),
+            ex_tb("http://ex.org/x2", p, "http://ex.org/y"),
+        ];
+        let out = ReasoningAdapter::new()
+            .materialize_owl2_rl_with_proofs(&base, "test/ns", 50_000, ReasoningProfile::OwlRl)
+            .expect("inverse-functional materialization must certify");
+        let want = ex_tb("http://ex.org/x1", OWL_SAME_AS, "http://ex.org/x2");
+        assert!(
+            out.inferred_triples.contains(&want),
+            "prp-ifp must entail owl:sameAs between the two subjects"
+        );
+        assert!(out
+            .certificate
+            .steps
+            .iter()
+            .any(|s| s.rule == Owl2RlRuleId::PrpIfp && s.conclusion == nt_triple(&want)));
+        all_inferred_are_certified(&out);
+    }
+
+    #[test]
+    fn functional_property_same_as_stops_at_max_inferred_triples_limit() {
+        let p = "http://ex.org/p";
+        let mut triples = vec![ex_tb(p, RDF_TYPE, OWL_FUNCTIONAL_PROPERTY)];
+        for i in 0..20 {
+            triples.push(ex_tb(
+                "http://ex.org/x",
+                p,
+                &format!("http://ex.org/v{i:02}"),
+            ));
+        }
+        // 20 values are 190 unordered pairs, i.e. 380 directed owl:sameAs
+        // facts: far past the budget. The pass must stop while generating,
+        // not collect every pair and reject afterwards.
+        let base = triples.clone();
+        let graph = AuditGraph::new_with_base(triples, base);
+        let existing: HashSet<String> = HashSet::new();
+        let mut work = 0usize;
+        let (out, truncated) = same_as_post_pass(&graph, &existing, 10, 10, 0, &mut work)
+            .expect("sameAs post-pass should truncate, not error");
+        assert!(
+            truncated,
+            "sameAs pair generation must signal truncation at the inferred limit"
+        );
+        assert!(
+            out.len() <= 10,
+            "sameAs pair generation must truncate at the inferred limit, got {}",
+            out.len()
+        );
+    }
+
+    #[test]
+    fn functional_property_same_as_closes_over_eq_sym_and_eq_rep() {
+        let p = "http://ex.org/p";
+        let a = "http://ex.org/a";
+        let b = "http://ex.org/b";
+        let label = "http://ex.org/label";
+        let alpha = || oxrdf::Term::Literal(oxrdf::Literal::new_simple_literal("Alpha"));
+        let base = vec![
+            ex_tb(p, RDF_TYPE, OWL_FUNCTIONAL_PROPERTY),
+            ex_tb("http://ex.org/x", p, a),
+            ex_tb("http://ex.org/x", p, b),
+            oxrdf::Triple::new(iri(a), iri(label), alpha()),
+        ];
+        let out = ReasoningAdapter::new()
+            .materialize_owl2_rl_with_proofs(&base, "test/ns", 50_000, ReasoningProfile::OwlRl)
+            .expect("equality closure of prp-fp sameAs must certify");
+        let a_same_b = ex_tb(a, OWL_SAME_AS, b);
+        let b_same_a = ex_tb(b, OWL_SAME_AS, a);
+        let b_label = oxrdf::Triple::new(iri(b), iri(label), alpha());
+        assert!(
+            out.inferred_triples.contains(&a_same_b),
+            "prp-fp must entail owl:sameAs between the two values"
+        );
+        assert!(
+            out.inferred_triples.contains(&b_same_a),
+            "eq-sym must reverse the generated owl:sameAs"
+        );
+        assert!(
+            out.inferred_triples.contains(&b_label),
+            "eq-rep-s must substitute the equal subject"
+        );
+        assert!(out
+            .certificate
+            .steps
+            .iter()
+            .any(|s| s.rule == Owl2RlRuleId::EqRepS && s.conclusion == nt_triple(&b_label)));
+        all_inferred_are_certified(&out);
+
+        // Direct drive of the equality closure: the reverse equality is
+        // already inferred upstream, so the closure must add the missing
+        // forward direction and the subject-substitution consequence.
+        let reverse = ex_tb(b, OWL_SAME_AS, a);
+        let mut triples = base.clone();
+        triples.push(reverse);
+        let graph = AuditGraph::new_with_base(triples.clone(), base.clone());
+        let existing: HashSet<String> = triples.iter().map(nt_triple).collect();
+        let mut work = 0usize;
+        let (closed, truncated) =
+            equality_closure_post_pass(&graph, &existing, 50_000, 50_000, 0, &mut work)
+                .expect("equality closure should not error at generous budget");
+        assert!(
+            !truncated,
+            "bounded equality closure should not truncate at generous budget"
+        );
+        assert!(
+            closed.contains(&a_same_b),
+            "eq-sym must close the reverse owl:sameAs: {closed:?}"
+        );
+        assert!(
+            closed.contains(&b_label),
+            "eq-rep-s must substitute the equal subject: {closed:?}"
+        );
+
+        // Every generated equality consequence must be reconstructible by the
+        // certificate audit, or the whole materialization would fail closed.
+        let mut full = graph.all.clone();
+        full.extend(closed.iter().cloned());
+        let audit = AuditGraph::new_with_base(full, base);
+        for t in &closed {
+            assert!(
+                audit_step(&audit, t).is_some(),
+                "generated equality consequence must be certifiable: {}",
+                nt_triple(t)
+            );
+        }
+    }
+
+    #[test]
+    fn equality_closure_does_not_count_already_closed_pairs_against_class_cap() {
+        // A 181-member class is already fully closed, then one generated
+        // equality edge joins a 182nd member. C(182, 2) = 16_471 exceeds the
+        // 16_384 per-class pair cap, but only the 181 pairs to the new member
+        // are new work, so the closure must stay within the cap.
+        let closed = 181usize;
+        let iri = |i: usize| format!("http://ex.org/m{i:03}");
+
+        let mut triples = Vec::new();
+        // Base chain unions the already-closed members.
+        for i in 0..closed {
+            triples.push(ex_tb(&iri(i), OWL_SAME_AS, &iri(i + 1)));
+        }
+        // Generated (non-base) edge joins the new member.
+        triples.push(ex_tb(&iri(0), OWL_SAME_AS, &iri(closed)));
+        let base = triples[..closed].to_vec();
+        let graph = AuditGraph::new_with_base(triples, base);
+
+        // Every pair among the closed members is already present, in both
+        // directions, exactly as a completed reasoner fixpoint would leave it.
+        let mut existing: HashSet<String> = HashSet::new();
+        for i in 0..closed {
+            for j in i + 1..closed {
+                existing.insert(nt_triple(&ex_tb(&iri(i), OWL_SAME_AS, &iri(j))));
+                existing.insert(nt_triple(&ex_tb(&iri(j), OWL_SAME_AS, &iri(i))));
+            }
+        }
+
+        let mut work = 0usize;
+        let (closed_out, truncated) =
+            equality_closure_post_pass(&graph, &existing, 50_000, 50_000, 0, &mut work)
+                .expect("only the new member's pairs are new work; the cap must not trip");
+        assert!(
+            !truncated,
+            "only the new member's pairs are new work; the cap must not trip"
+        );
+        for i in 0..closed {
+            assert!(
+                closed_out.contains(&ex_tb(&iri(i), OWL_SAME_AS, &iri(closed))),
+                "the new member must be joined to member {i}"
+            );
+        }
+        assert!(
+            closed_out.len() < 1_000,
+            "only a small number of new facts are needed, got {}",
+            closed_out.len()
+        );
+    }
+
+    /// #672 N-C1: the `eq-trans` span guard certifies a chain step only when
+    /// the intermediate sorts strictly between its endpoints; out-of-span and
+    /// literal intermediates are rejected.
+    #[test]
+    fn trans_intermediate_must_sort_between_endpoints() {
+        let s = oxrdf::NamedOrBlankNode::NamedNode(iri("http://ex.org/a"));
+        let o = named_term("http://ex.org/c");
+        assert!(trans_intermediate_is_between(
+            &s,
+            &named_term("http://ex.org/b"),
+            &o
+        ));
+        // Out of span on either side: the chain step is not certifiable.
+        assert!(!trans_intermediate_is_between(
+            &s,
+            &named_term("http://ex.org/z"),
+            &o
+        ));
+        assert!(!trans_intermediate_is_between(
+            &s,
+            &named_term("http://ex.org/a0"),
+            &o
+        ));
+        // Literals are not named-or-blank nodes.
+        assert!(!trans_intermediate_is_between(
+            &s,
+            &oxrdf::Term::Literal(oxrdf::Literal::new_simple_literal("b")),
+            &o
+        ));
+    }
+
+    /// #672 N-Q2: the `prp-ifp` branch stops generating `owl:sameAs` pairs at
+    /// the inferred-triple budget and reports truncation instead of collecting
+    /// every pair and rejecting afterwards.
+    #[test]
+    fn inverse_functional_property_same_as_stops_at_max_inferred_triples_limit() {
+        // 20 subjects sharing one object are 190 unordered pairs, i.e. 380
+        // directed owl:sameAs facts: far past the budget. The ifp branch must
+        // stop while generating, not collect every pair and reject afterwards.
+        let p = "http://ex.org/p";
+        let mut triples = vec![ex_tb(p, RDF_TYPE, OWL_INVERSE_FUNCTIONAL_PROPERTY)];
+        for i in 0..20 {
+            triples.push(ex_tb(
+                &format!("http://ex.org/s{i:02}"),
+                p,
+                "http://ex.org/o",
+            ));
+        }
+        let base = triples.clone();
+        let graph = AuditGraph::new_with_base(triples, base);
+        let existing: HashSet<String> = HashSet::new();
+        let mut work = 0usize;
+        let (out, truncated) = same_as_post_pass(&graph, &existing, 10, 10, 0, &mut work)
+            .expect("ifp post-pass should truncate, not error");
+        assert!(
+            truncated,
+            "ifp pair generation must signal truncation at the inferred limit"
+        );
+        assert!(
+            out.len() <= 10,
+            "ifp pair generation must truncate at the inferred limit, got {}",
+            out.len()
+        );
+    }
+
+    /// #672 N-Q3: a 3-member equality class is transitively joined and
+    /// `eq-rep-s` substitutes every equal subject in an existing triple.
+    #[test]
+    fn equality_closure_joins_transitive_members_and_replaces_subject() {
+        let (a, b, c) = ("http://ex.org/a", "http://ex.org/b", "http://ex.org/c");
+        let p = "http://ex.org/p";
+        let base = vec![
+            ex_tb(a, OWL_SAME_AS, b),
+            ex_tb(b, OWL_SAME_AS, c),
+            ex_tb(a, p, "http://ex.org/v"),
+        ];
+        let mut triples = base.clone();
+        // A generated edge (not in base) activates the class for the post-pass.
+        triples.push(ex_tb(c, OWL_SAME_AS, a));
+        let graph = AuditGraph::new_with_base(triples.clone(), base);
+        let existing: HashSet<String> = triples.iter().map(nt_triple).collect();
+        let mut work = 0usize;
+        let (closed, truncated) =
+            equality_closure_post_pass(&graph, &existing, 50_000, 50_000, 0, &mut work)
+                .expect("closure must not error at a generous budget");
+        assert!(!truncated, "generous budget must not truncate");
+        assert!(
+            closed.contains(&ex_tb(a, OWL_SAME_AS, c)),
+            "transitively joined pair must be materialized: {closed:?}"
+        );
+        for member in [b, c] {
+            assert!(
+                closed.contains(&ex_tb(member, p, "http://ex.org/v")),
+                "eq-rep-s must substitute the equal subject {member}: {closed:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn verify_persisted_certificate_rejects_forged_rdfs_profile() {
+        let p = "http://ex.org/p";
+        let base = vec![
+            ex_tb(p, RDF_TYPE, OWL_SYMMETRIC),
+            ex_tb("http://ex.org/x", p, "http://ex.org/y"),
+        ];
+        let out = ReasoningAdapter::new()
+            .materialize_owl2_rl_with_proofs(&base, "test/ns", 50_000, ReasoningProfile::OwlRl)
+            .expect("symmetric-property materialization must certify");
+        assert!(
+            out.certificate
+                .steps
+                .iter()
+                .any(|s| s.rule == Owl2RlRuleId::PrpSymp),
+            "fixture must contain an OWL-only step"
+        );
+        let mut forged = out.certificate.clone();
+        forged.profile = ReasoningProfile::Rdfs;
+        forged.disjointness_violations.clear();
+        let material = canonical_certificate_material(
+            forged.profile,
+            &forged.steps,
+            &forged.disjointness_violations,
+        );
+        forged.certificate_sha256 = certificate_digest(&material);
+        let err = verify_persisted_certificate(&forged, &out.inferred_triples, &base)
+            .expect_err("a self-declared rdfs profile must not excuse OWL-only steps");
+        assert!(
+            format!("{err:?}").contains("non-RDFS"),
+            "unexpected error: {err:?}"
+        );
+    }
+
+    #[test]
+    fn prp_irp_violation_detected() {
+        let base = vec![
+            ex_tb("http://ex.org/p", RDF_TYPE, OWL_IRREFLEXIVE_PROPERTY),
+            ex_tb("http://ex.org/x", "http://ex.org/p", "http://ex.org/x"),
+        ];
+        let out = ReasoningAdapter::new()
+            .materialize_owl2_rl_with_proofs(&base, "test/ns", 50_000, ReasoningProfile::OwlRl)
+            .expect("irreflexive self-loop is an inconsistency report, not a rejection");
+        assert!(out
+            .certificate
+            .disjointness_violations
+            .iter()
+            .any(|v| v.rule == Owl2RlRuleId::PrpIrp));
+    }
+
+    #[test]
+    fn prp_asyp_violation_detected() {
+        let p = "http://ex.org/p";
+        let base = vec![
+            ex_tb(p, RDF_TYPE, OWL_ASYMMETRIC_PROPERTY),
+            ex_tb("http://ex.org/x", p, "http://ex.org/y"),
+            ex_tb("http://ex.org/y", p, "http://ex.org/x"),
+        ];
+        let out = ReasoningAdapter::new()
+            .materialize_owl2_rl_with_proofs(&base, "test/ns", 50_000, ReasoningProfile::OwlRl)
+            .expect("asymmetric cycle is an inconsistency report, not a rejection");
+        assert!(out
+            .certificate
+            .disjointness_violations
+            .iter()
+            .any(|v| v.rule == Owl2RlRuleId::PrpAsyp));
+    }
+
+    #[test]
+    fn prp_pdw_violation_detected() {
+        let base = vec![
+            ex_tb(
+                "http://ex.org/p1",
+                OWL_PROPERTY_DISJOINT_WITH,
+                "http://ex.org/p2",
+            ),
+            ex_tb("http://ex.org/x", "http://ex.org/p1", "http://ex.org/y"),
+            ex_tb("http://ex.org/x", "http://ex.org/p2", "http://ex.org/y"),
+        ];
+        let out = ReasoningAdapter::new()
+            .materialize_owl2_rl_with_proofs(&base, "test/ns", 50_000, ReasoningProfile::OwlRl)
+            .expect("disjoint properties are an inconsistency report, not a rejection");
+        assert!(out
+            .certificate
+            .disjointness_violations
+            .iter()
+            .any(|v| v.rule == Owl2RlRuleId::PrpPdw));
+    }
+
+    #[test]
+    fn cls_com_violation_detected() {
+        let c1 = "http://ex.org/C1";
+        let c2 = "http://ex.org/C2";
+        let base = vec![
+            ex_tb(c1, OWL_COMPLEMENT_OF, c2),
+            ex_tb("http://ex.org/x", RDF_TYPE, c1),
+            ex_tb("http://ex.org/x", RDF_TYPE, c2),
+        ];
+        let out = ReasoningAdapter::new()
+            .materialize_owl2_rl_with_proofs(&base, "test/ns", 50_000, ReasoningProfile::OwlRl)
+            .expect("complementary classes are an inconsistency report, not a rejection");
+        assert!(out
+            .certificate
+            .disjointness_violations
+            .iter()
+            .any(|v| v.rule == Owl2RlRuleId::ClsCom));
     }
 
     // ---- I2: independent persisted-certificate verification (RED-first) ----
@@ -2800,6 +4957,496 @@ mod tests {
     }
 
     #[test]
+    fn verify_step_schema_shared_arms_accept_cross_rule_shapes() {
+        // #694: shared arms intentionally accept cross-family shapes; this contract
+        // pins that behavior so a refactor doesn't silently split them incorrectly.
+        let mk = |rule, premises: Vec<String>, conclusion: String| DerivationStep {
+            rule,
+            premises,
+            conclusion,
+        };
+        let eqp = nt_triple(&ex_tb(
+            "http://ex.org/p1",
+            OWL_EQUIV_PROP,
+            "http://ex.org/p2",
+        ));
+        let sco = nt_triple(&ex_tb(
+            "http://ex.org/a",
+            RDFS_SUBCLASS_OF,
+            "http://ex.org/b",
+        ));
+        let eqc = nt_triple(&ex_tb(
+            "http://ex.org/a",
+            OWL_EQUIV_CLASS,
+            "http://ex.org/b",
+        ));
+        let same = nt_triple(&ex_tb("http://ex.org/a", OWL_SAME_AS, "http://ex.org/b"));
+        let type_c = nt_triple(&ex_tb("http://ex.org/x", RDF_TYPE, "http://ex.org/c"));
+        let spo = nt_triple(&ex_tb(
+            "http://ex.org/p1",
+            RDFS_SUBPROP_OF,
+            "http://ex.org/p2",
+        ));
+
+        // PrpEqp/CaxSco/CaxEqc share one arm (cross-family premise accepted).
+        assert!(verify_step_schema(&mk(
+            Owl2RlRuleId::PrpEqp,
+            vec![sco.clone(), sco.clone()],
+            sco.clone()
+        )));
+        assert!(verify_step_schema(&mk(
+            Owl2RlRuleId::CaxSco,
+            vec![eqp.clone(), eqp.clone()],
+            eqp.clone()
+        )));
+        assert!(verify_step_schema(&mk(
+            Owl2RlRuleId::CaxEqc,
+            vec![sco.clone(), sco.clone()],
+            sco.clone()
+        )));
+
+        // RdfsScoTrans/ScmSpo share one arm.
+        assert!(verify_step_schema(&mk(
+            Owl2RlRuleId::RdfsScoTrans,
+            vec![spo.clone(), spo.clone()],
+            spo.clone()
+        )));
+        assert!(verify_step_schema(&mk(
+            Owl2RlRuleId::ScmSpo,
+            vec![sco.clone(), sco.clone()],
+            sco.clone()
+        )));
+
+        // EqSym/EqTrans share predicate arm.
+        assert!(verify_step_schema(&mk(
+            Owl2RlRuleId::EqSym,
+            vec![same.clone()],
+            same.clone()
+        )));
+        assert!(verify_step_schema(&mk(
+            Owl2RlRuleId::EqTrans,
+            vec![same.clone(), same.clone()],
+            same.clone()
+        )));
+
+        // EqRepS/P/O share has_pred(OWL_SAME_AS).
+        assert!(verify_step_schema(&mk(
+            Owl2RlRuleId::EqRepS,
+            vec![same.clone(), type_c.clone()],
+            type_c.clone()
+        )));
+        assert!(verify_step_schema(&mk(
+            Owl2RlRuleId::EqRepP,
+            vec![same.clone(), type_c.clone()],
+            type_c.clone()
+        )));
+        assert!(verify_step_schema(&mk(
+            Owl2RlRuleId::EqRepO,
+            vec![same.clone(), type_c.clone()],
+            type_c
+        )));
+    }
+
+    #[test]
+    fn verify_step_schema_rejects_mismatched_rule_shapes() {
+        // #692/#718: every fixture must clear the minimum-premise gate, so the
+        // rejection comes from the rule-arm shape check and not from arity.
+        // Each case names the exact arm condition it violates.
+        #[derive(Debug)]
+        enum ArmBreak {
+            /// Arm requires a premise with this predicate; none is present.
+            MissingPremisePred(&'static str),
+            /// Arm requires a premise with this object; none is present.
+            MissingPremiseObject(&'static str),
+            /// Arm requires the conclusion predicate; it differs.
+            ConclusionPredNot(&'static str),
+            /// Arm requires one of these conclusion predicates; none matches.
+            ConclusionPredNotAny(&'static [&'static str]),
+            /// Arm requires the conclusion object; it differs.
+            ConclusionObjectNot(&'static str),
+            /// Arm requires one of these conclusion objects; none matches.
+            ConclusionObjectNotAny(&'static [&'static str]),
+        }
+
+        fn arm_break_holds(
+            br: &ArmBreak,
+            premises: &[oxrdf::Triple],
+            conclusion: &oxrdf::Triple,
+        ) -> bool {
+            match br {
+                ArmBreak::MissingPremisePred(p) => {
+                    premises.iter().all(|t| t.predicate.as_str() != *p)
+                }
+                ArmBreak::MissingPremiseObject(o) => {
+                    premises.iter().all(|t| t.object != named_term(o))
+                }
+                ArmBreak::ConclusionPredNot(p) => conclusion.predicate.as_str() != *p,
+                ArmBreak::ConclusionPredNotAny(ps) => {
+                    ps.iter().all(|p| conclusion.predicate.as_str() != *p)
+                }
+                ArmBreak::ConclusionObjectNot(o) => conclusion.object != named_term(o),
+                ArmBreak::ConclusionObjectNotAny(os) => {
+                    os.iter().all(|o| conclusion.object != named_term(o))
+                }
+            }
+        }
+
+        let nt = |s: &str, p: &str, o: &str| nt_triple(&ex_tb(s, p, o));
+        // Neutral premise: no rdf:type and no OWL/RDFS vocabulary predicate, so
+        // it never satisfies an arm by accident.
+        let fill = || {
+            nt(
+                "http://ex.org/fill",
+                "http://ex.org/fillp",
+                "http://ex.org/fill",
+            )
+        };
+        let other = "http://ex.org/other";
+        let concl = |p: &str| nt("http://ex.org/x", p, "http://ex.org/C");
+
+        let cases: Vec<(Owl2RlRuleId, Vec<String>, String, ArmBreak)> = vec![
+            // prp-dom / prp-rng: rdf:type conclusion, axiom premise absent.
+            (
+                Owl2RlRuleId::PrpDom,
+                vec![fill(), fill()],
+                concl(RDF_TYPE),
+                ArmBreak::MissingPremisePred(RDFS_DOMAIN),
+            ),
+            (
+                Owl2RlRuleId::PrpRng,
+                vec![fill(), fill()],
+                concl(RDF_TYPE),
+                ArmBreak::MissingPremisePred(RDFS_RANGE),
+            ),
+            // prp-spo1: requires a subPropertyOf premise.
+            (
+                Owl2RlRuleId::PrpSpo1,
+                vec![fill(), fill()],
+                nt("http://ex.org/x", other, "http://ex.org/y"),
+                ArmBreak::MissingPremisePred(RDFS_SUBPROP_OF),
+            ),
+            // prp-trp: rdf:type premise present but the wrong property class.
+            (
+                Owl2RlRuleId::PrpTrp,
+                vec![
+                    nt("http://ex.org/p", RDF_TYPE, OWL_SYMMETRIC),
+                    fill(),
+                    fill(),
+                ],
+                nt("http://ex.org/x", other, "http://ex.org/y"),
+                ArmBreak::MissingPremiseObject(OWL_TRANSITIVE),
+            ),
+            // prp-symp: requires an rdf:type premise.
+            (
+                Owl2RlRuleId::PrpSymp,
+                vec![fill(), fill()],
+                nt("http://ex.org/x", other, "http://ex.org/y"),
+                ArmBreak::MissingPremisePred(RDF_TYPE),
+            ),
+            // prp-inv: requires an inverseOf premise.
+            (
+                Owl2RlRuleId::PrpInv,
+                vec![fill(), fill()],
+                nt("http://ex.org/x", other, "http://ex.org/y"),
+                ArmBreak::MissingPremisePred(OWL_INVERSE_OF),
+            ),
+            // prp-spo2: requires a propertyChainAxiom premise.
+            (
+                Owl2RlRuleId::PrpSpo2,
+                vec![fill(), fill(), fill()],
+                nt("http://ex.org/x", other, "http://ex.org/y"),
+                ArmBreak::MissingPremisePred(OWL_CHAIN_AXIOM),
+            ),
+            // prp-eqp / cax-sco / cax-eqc share one arm: the conclusion
+            // predicate is absent and no equivalence/subclass premise helps.
+            (
+                Owl2RlRuleId::PrpEqp,
+                vec![fill(), fill()],
+                concl(other),
+                ArmBreak::MissingPremisePred(other),
+            ),
+            (
+                Owl2RlRuleId::CaxSco,
+                vec![fill(), fill()],
+                concl(other),
+                ArmBreak::MissingPremisePred(other),
+            ),
+            (
+                Owl2RlRuleId::CaxEqc,
+                vec![fill(), fill()],
+                concl(other),
+                ArmBreak::MissingPremisePred(other),
+            ),
+            // cls-hv / cls-svf / cls-avf: onProperty present, the restriction
+            // predicate the arm also requires is absent.
+            (
+                Owl2RlRuleId::ClsHv,
+                vec![
+                    nt("http://ex.org/r", OWL_ON_PROPERTY, "http://ex.org/p"),
+                    fill(),
+                    fill(),
+                ],
+                concl(RDF_TYPE),
+                ArmBreak::MissingPremisePred(OWL_HAS_VALUE),
+            ),
+            (
+                Owl2RlRuleId::ClsSvf,
+                vec![
+                    nt("http://ex.org/r", OWL_ON_PROPERTY, "http://ex.org/p"),
+                    fill(),
+                    fill(),
+                ],
+                concl(RDF_TYPE),
+                ArmBreak::MissingPremisePred(OWL_SOME_VALUES),
+            ),
+            (
+                Owl2RlRuleId::ClsAvf,
+                vec![
+                    nt("http://ex.org/r", OWL_ON_PROPERTY, "http://ex.org/p"),
+                    fill(),
+                    fill(),
+                    fill(),
+                ],
+                concl(RDF_TYPE),
+                ArmBreak::MissingPremisePred(OWL_ALL_VALUES),
+            ),
+            // cax-dw: disjointWith present but the conclusion is not owl:Nothing.
+            (
+                Owl2RlRuleId::CaxDwViolation,
+                vec![
+                    nt("http://ex.org/A", OWL_DISJOINT_WITH, "http://ex.org/B"),
+                    fill(),
+                    fill(),
+                ],
+                concl(RDF_TYPE),
+                ArmBreak::ConclusionObjectNot(OWL_NOTHING),
+            ),
+            // owl-universe: rdf:type conclusion whose object is neither
+            // owl:Thing nor owl:Class.
+            (
+                Owl2RlRuleId::OwlUniverse,
+                vec![],
+                concl(RDF_TYPE),
+                ArmBreak::ConclusionObjectNotAny(&[OWL_THING, OWL_CLASS]),
+            ),
+            // scm-eqc: subClassOf conclusion, no equivalentClass premise.
+            (
+                Owl2RlRuleId::ScmEqc,
+                vec![fill()],
+                nt("http://ex.org/a", RDFS_SUBCLASS_OF, "http://ex.org/b"),
+                ArmBreak::MissingPremisePred(OWL_EQUIV_CLASS),
+            ),
+            // rdfs11 / scm-spo share one arm: conclusion predicate is neither
+            // subPropertyOf nor subClassOf.
+            (
+                Owl2RlRuleId::RdfsScoTrans,
+                vec![fill(), fill()],
+                concl(other),
+                ArmBreak::ConclusionPredNotAny(&[RDFS_SUBPROP_OF, RDFS_SUBCLASS_OF]),
+            ),
+            (
+                Owl2RlRuleId::ScmSpo,
+                vec![fill(), fill()],
+                concl(other),
+                ArmBreak::ConclusionPredNotAny(&[RDFS_SUBPROP_OF, RDFS_SUBCLASS_OF]),
+            ),
+            // eq-sym / eq-trans: conclusion predicate is not owl:sameAs.
+            (
+                Owl2RlRuleId::EqSym,
+                vec![fill()],
+                concl(other),
+                ArmBreak::ConclusionPredNot(OWL_SAME_AS),
+            ),
+            (
+                Owl2RlRuleId::EqTrans,
+                vec![fill(), fill()],
+                concl(other),
+                ArmBreak::ConclusionPredNot(OWL_SAME_AS),
+            ),
+            // eq-rep-s/p/o: no owl:sameAs premise.
+            (
+                Owl2RlRuleId::EqRepS,
+                vec![fill(), fill()],
+                nt("http://ex.org/x", other, "http://ex.org/y"),
+                ArmBreak::MissingPremisePred(OWL_SAME_AS),
+            ),
+            (
+                Owl2RlRuleId::EqRepP,
+                vec![fill(), fill()],
+                nt("http://ex.org/x", other, "http://ex.org/y"),
+                ArmBreak::MissingPremisePred(OWL_SAME_AS),
+            ),
+            (
+                Owl2RlRuleId::EqRepO,
+                vec![fill(), fill()],
+                nt("http://ex.org/x", other, "http://ex.org/y"),
+                ArmBreak::MissingPremisePred(OWL_SAME_AS),
+            ),
+            // cls-int1 / cls-int2 / cls-uni: rdf:type conclusion, the list
+            // predicate is absent.
+            (
+                Owl2RlRuleId::ClsInt1,
+                vec![fill(), fill(), fill(), fill()],
+                concl(RDF_TYPE),
+                ArmBreak::MissingPremisePred(OWL_INTERSECTION_OF),
+            ),
+            (
+                Owl2RlRuleId::ClsInt2,
+                vec![fill(), fill(), fill(), fill()],
+                concl(RDF_TYPE),
+                ArmBreak::MissingPremisePred(OWL_INTERSECTION_OF),
+            ),
+            (
+                Owl2RlRuleId::ClsUni,
+                vec![fill(), fill(), fill(), fill()],
+                concl(RDF_TYPE),
+                ArmBreak::MissingPremisePred(OWL_UNION_OF),
+            ),
+            // rdfs-container-membership: conclusion predicate is not a premise
+            // predicate and no premise is a container membership property.
+            (
+                Owl2RlRuleId::RdfsContainer,
+                vec![fill()],
+                concl(other),
+                ArmBreak::MissingPremisePred(other),
+            ),
+            // scm-eqp1/2: subPropertyOf conclusion, no equivalentProperty.
+            (
+                Owl2RlRuleId::ScmEqp1,
+                vec![fill()],
+                nt("http://ex.org/p1", RDFS_SUBPROP_OF, "http://ex.org/p2"),
+                ArmBreak::MissingPremisePred(OWL_EQUIV_PROP),
+            ),
+            (
+                Owl2RlRuleId::ScmEqp2,
+                vec![fill()],
+                nt("http://ex.org/p1", RDFS_SUBPROP_OF, "http://ex.org/p2"),
+                ArmBreak::MissingPremisePred(OWL_EQUIV_PROP),
+            ),
+            // cls-oo: rdf:type conclusion, no oneOf premise.
+            (
+                Owl2RlRuleId::ClsOo,
+                vec![fill(), fill(), fill()],
+                concl(RDF_TYPE),
+                ArmBreak::MissingPremisePred(OWL_ONE_OF),
+            ),
+            // prp-fp / prp-ifp: functional axiom present, conclusion is not
+            // owl:sameAs.
+            (
+                Owl2RlRuleId::PrpFp,
+                vec![
+                    nt("http://ex.org/p", RDF_TYPE, OWL_FUNCTIONAL_PROPERTY),
+                    fill(),
+                    fill(),
+                ],
+                concl(other),
+                ArmBreak::ConclusionPredNot(OWL_SAME_AS),
+            ),
+            (
+                Owl2RlRuleId::PrpIfp,
+                vec![
+                    nt("http://ex.org/p", RDF_TYPE, OWL_INVERSE_FUNCTIONAL_PROPERTY),
+                    fill(),
+                    fill(),
+                ],
+                concl(other),
+                ArmBreak::ConclusionPredNot(OWL_SAME_AS),
+            ),
+            // prp-irp / prp-asyp: rdf:type + owl:Nothing conclusion present, the
+            // axiom names the wrong property class.
+            (
+                Owl2RlRuleId::PrpIrp,
+                vec![
+                    nt("http://ex.org/p", RDF_TYPE, OWL_ASYMMETRIC_PROPERTY),
+                    fill(),
+                ],
+                nt("http://ex.org/x", RDF_TYPE, OWL_NOTHING),
+                ArmBreak::MissingPremiseObject(OWL_IRREFLEXIVE_PROPERTY),
+            ),
+            (
+                Owl2RlRuleId::PrpAsyp,
+                vec![
+                    nt("http://ex.org/p", RDF_TYPE, OWL_IRREFLEXIVE_PROPERTY),
+                    fill(),
+                    fill(),
+                ],
+                nt("http://ex.org/x", RDF_TYPE, OWL_NOTHING),
+                ArmBreak::MissingPremiseObject(OWL_ASYMMETRIC_PROPERTY),
+            ),
+            // prp-pdw / cls-com: axiom premise present but the conclusion is not
+            // owl:Nothing.
+            (
+                Owl2RlRuleId::PrpPdw,
+                vec![
+                    nt(
+                        "http://ex.org/p",
+                        OWL_PROPERTY_DISJOINT_WITH,
+                        "http://ex.org/q",
+                    ),
+                    fill(),
+                    fill(),
+                ],
+                concl(RDF_TYPE),
+                ArmBreak::ConclusionObjectNot(OWL_NOTHING),
+            ),
+            (
+                Owl2RlRuleId::ClsCom,
+                vec![
+                    nt("http://ex.org/A", OWL_COMPLEMENT_OF, "http://ex.org/B"),
+                    fill(),
+                    fill(),
+                ],
+                concl(RDF_TYPE),
+                ArmBreak::ConclusionObjectNot(OWL_NOTHING),
+            ),
+        ];
+
+        let mut covered: std::collections::BTreeSet<&'static str> = Default::default();
+        for (rule, premises, conclusion, arm_break) in cases {
+            assert!(
+                covered.insert(rule.as_str()),
+                "duplicate fixture for {}",
+                rule.as_str()
+            );
+            let parsed: Vec<oxrdf::Triple> = premises
+                .iter()
+                .map(|p| parse_nt_triple(p).expect("fixture premise must parse"))
+                .collect();
+            let parsed_concl = parse_nt_triple(&conclusion).expect("fixture conclusion must parse");
+            assert!(
+                parsed.len() >= rule.min_premise_count(),
+                "{}: fixture has {} premises but the gate needs {}; the arm would never run",
+                rule.as_str(),
+                parsed.len(),
+                rule.min_premise_count()
+            );
+            assert!(
+                arm_break_holds(&arm_break, &parsed, &parsed_concl),
+                "{}: fixture does not violate the intended arm condition {arm_break:?}",
+                rule.as_str()
+            );
+            let step = DerivationStep {
+                rule,
+                premises,
+                conclusion,
+            };
+            assert!(
+                !verify_step_schema(&step),
+                "schema gate must reject mismatched shape for {}",
+                step.rule.as_str()
+            );
+        }
+        // No rule arm is left uncovered.
+        for rule in Owl2RlRuleId::ALL {
+            assert!(
+                covered.contains(rule.as_str()),
+                "missing fixture for {}",
+                rule.as_str()
+            );
+        }
+    }
+
+    #[test]
     fn verify_persisted_certificate_rejects_wrong_rule_with_valid_digest() {
         // P1: genuine premise set + genuine conclusion, but the rule tag is a
         // different (valid) OWL-RL rule whose premise pattern does not match.
@@ -2820,6 +5467,126 @@ mod tests {
             verify_persisted_certificate(&out.certificate, &out.inferred_triples, &base).is_err(),
             "a step whose rule does not entail its conclusion must be rejected"
         );
+    }
+
+    #[test]
+    fn same_as_global_work_budget_fails_closed_across_fixpoint_rounds() {
+        // #648 P1-2 / #672: one post-pass call is under the global work budget,
+        // but a second call that re-pays the same scans/pair generation on the
+        // same shared counter (as the fixpoint does across rounds) must fail
+        // closed (InferredLimitExceeded), never loop unboundedly.
+        let mut base: Vec<oxrdf::Triple> = Vec::new();
+        for i in 0..35_000usize {
+            let p = format!("http://ex.org/p{i}");
+            let x = format!("http://ex.org/x{i}");
+            let a = format!("http://ex.org/a{i}");
+            let b = format!("http://ex.org/b{i}");
+            base.push(ex_tb(&p, RDF_TYPE, OWL_FUNCTIONAL_PROPERTY));
+            base.push(ex_tb(&x, &p, &a));
+            base.push(ex_tb(&x, &p, &b));
+        }
+        let graph = AuditGraph::new_with_base(base.clone(), base.clone());
+        let existing: HashSet<String> = base.iter().map(nt_triple).collect();
+        let mut work = 0usize;
+        let (_out, _truncated) =
+            same_as_post_pass(&graph, &existing, 500_000, 500_000, 0, &mut work)
+                .expect("first pass is under global work budget");
+        assert!(
+            work > 0 && work <= MAX_SAME_AS_WORK_OPS,
+            "first round should consume work but stay under budget: {work}"
+        );
+        let err = same_as_post_pass(&graph, &existing, 500_000, 500_000, 0, &mut work)
+            .expect_err("second pass must fail closed when shared global budget is exhausted");
+        match err {
+            ReasoningMaterializeError::InferredLimitExceeded { max, actual } => {
+                assert_eq!(max, MAX_SAME_AS_WORK_OPS);
+                assert!(actual > MAX_SAME_AS_WORK_OPS);
+            }
+            other => panic!("expected InferredLimitExceeded, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn same_as_global_work_budget_allows_in_budget_graph() {
+        // In-budget graph still fully materializes (no false positive).
+        let base = vec![
+            ex_tb("http://ex.org/p", RDF_TYPE, OWL_FUNCTIONAL_PROPERTY),
+            ex_tb("http://ex.org/x", "http://ex.org/p", "http://ex.org/a"),
+            ex_tb("http://ex.org/x", "http://ex.org/p", "http://ex.org/b"),
+        ];
+        let out = ReasoningAdapter::new()
+            .materialize_owl2_rl_with_proofs(&base, "test/ns", 50_000, ReasoningProfile::OwlRl)
+            .expect("in-budget graph must materialize");
+        assert!(!out.truncated);
+        assert!(out.inferred_triples.contains(&ex_tb(
+            "http://ex.org/a",
+            OWL_SAME_AS,
+            "http://ex.org/b"
+        )));
+        all_inferred_are_certified(&out);
+    }
+    fn post_pass_limit_truncates_instead_of_error() {
+        // #686/#718: a post-pass limit hit must truncate to the in-budget
+        // certified prefix, not fail the whole materialization and not silently
+        // return a partial closure as complete.
+        let p = "http://ex.org/p";
+        let base = vec![
+            ex_tb(
+                p,
+                RDF_TYPE,
+                "http://www.w3.org/2002/07/owl#FunctionalProperty",
+            ),
+            ex_tb("http://ex.org/x", p, "http://ex.org/y"),
+            ex_tb("http://ex.org/x", p, "http://ex.org/z"),
+        ];
+        let adapter = ReasoningAdapter::new();
+        let full = adapter
+            .materialize_owl2_rl_with_proofs(&base, "test/ns", 50_000, ReasoningProfile::OwlRl)
+            .expect("full materialization must succeed");
+        assert!(
+            !full.truncated,
+            "unbounded materialization must not be truncated"
+        );
+        let full_len = full.inferred_triples.len();
+        assert!(
+            full_len >= 2,
+            "fixture must generate post-pass sameAs inferences"
+        );
+
+        // Cap at the full closure: everything fits and nothing is truncated.
+        let exact = adapter
+            .materialize_owl2_rl_with_proofs(&base, "test/ns", full_len, ReasoningProfile::OwlRl)
+            .expect("cap at the full closure must succeed");
+        assert!(!exact.truncated);
+        assert_eq!(exact.inferred_triples.len(), full_len);
+
+        // One below the full closure: the upstream reasoner already emits the
+        // whole closure, so this fails closed in the main phase instead of
+        // returning a partial closure. If a future dependency leaves post-pass
+        // work, the bounded result must instead be an explicit in-budget
+        // truncation.
+        match adapter.materialize_owl2_rl_with_proofs(
+            &base,
+            "test/ns",
+            full_len - 1,
+            ReasoningProfile::OwlRl,
+        ) {
+            Err(ReasoningMaterializeError::InferredLimitExceeded { max, actual }) => {
+                assert_eq!(max, full_len - 1);
+                assert_eq!(actual, full_len);
+            }
+            Ok(out) => {
+                assert!(out.truncated, "a short cap must never look complete");
+                assert!(out.inferred_triples.len() <= full_len - 1);
+                all_inferred_are_certified(&out);
+            }
+            Err(other) => panic!("unexpected error below the full closure: {other:?}"),
+        }
+
+        // The post-pass limit itself is unreachable end-to-end above, so drive
+        // both bounded passes over budget directly and require the in-budget
+        // prefix plus the truncation signal.
+        assert_post_pass_limit_truncates();
     }
 
     #[test]
@@ -2930,18 +5697,17 @@ mod tests {
     }
 
     #[test]
-    fn i4_rdfs5_emits_no_subproperty_transitivity() {
-        assert_no_characteristic_entailment(
-            "rdfs5",
-            vec![
-                ex_tb("http://ex.org/p1", RDFS_SUBPROP_OF, "http://ex.org/p2"),
-                ex_tb("http://ex.org/p2", RDFS_SUBPROP_OF, "http://ex.org/p3"),
-            ],
-            vec![ex_tb(
-                "http://ex.org/p1",
-                RDFS_SUBPROP_OF,
-                "http://ex.org/p3",
-            )],
+    fn i4_rdfs5_subproperty_transitivity_is_certified() {
+        // reasonable 0.5.0-a2 (scm-spo) entails transitive subPropertyOf; the
+        // derived schema link must be certified, not rejected as unavailable.
+        let base = vec![
+            ex_tb("http://ex.org/p1", RDFS_SUBPROP_OF, "http://ex.org/p2"),
+            ex_tb("http://ex.org/p2", RDFS_SUBPROP_OF, "http://ex.org/p3"),
+        ];
+        assert_certified_rule(
+            &base,
+            &ex_tb("http://ex.org/p1", RDFS_SUBPROP_OF, "http://ex.org/p3"),
+            Owl2RlRuleId::ScmSpo,
         );
     }
 
@@ -3014,6 +5780,26 @@ mod tests {
             &base,
             &ex_tb("http://ex.org/B", EX_SCO, "http://ex.org/A"),
             Owl2RlRuleId::ScmEqc,
+        );
+    }
+
+    #[test]
+    fn i5_scm_eqp1_certifies_bidirectional_subproperty() {
+        let base = vec![ex_tb(
+            "http://ex.org/p1",
+            OWL_EQUIV_PROP,
+            "http://ex.org/p2",
+        )];
+        assert_certified_rule(
+            &base,
+            &ex_tb("http://ex.org/p1", RDFS_SUBPROP_OF, "http://ex.org/p2"),
+            Owl2RlRuleId::ScmEqp1,
+        );
+        // Reverse link is OWL 2 RL scm-eqp2 (#585).
+        assert_certified_rule(
+            &base,
+            &ex_tb("http://ex.org/p2", RDFS_SUBPROP_OF, "http://ex.org/p1"),
+            Owl2RlRuleId::ScmEqp2,
         );
     }
 
@@ -3144,6 +5930,99 @@ mod tests {
     }
 
     #[test]
+    fn i5_cls_oo_certifies_one_of_membership() {
+        let mut base = list_triples("http://ex.org/L", &["http://ex.org/a", "http://ex.org/b"]);
+        base.push(ex_tb("http://ex.org/C", OWL_ONE_OF, "http://ex.org/L_c0"));
+        assert_certified_rule(
+            &base,
+            &ex_tb("http://ex.org/a", RDF_TYPE, "http://ex.org/C"),
+            Owl2RlRuleId::ClsOo,
+        );
+        assert_certified_rule(
+            &base,
+            &ex_tb("http://ex.org/b", RDF_TYPE, "http://ex.org/C"),
+            Owl2RlRuleId::ClsOo,
+        );
+    }
+
+    #[test]
+    fn cls_oo_prefix_proof_omits_tail_cells() {
+        // 10-member list; proving membership of 2nd element must not require all tail cells.
+        let members: Vec<String> = (0..10).map(|i| format!("http://ex.org/m{i}")).collect();
+        let member_refs: Vec<&str> = members.iter().map(|s| s.as_str()).collect();
+        let mut base = list_triples("http://ex.org/L", &member_refs);
+        base.push(ex_tb("http://ex.org/C", OWL_ONE_OF, "http://ex.org/L_c0"));
+        let target = ex_tb("http://ex.org/m1", RDF_TYPE, "http://ex.org/C");
+        let out = ReasoningAdapter::new()
+            .materialize_owl2_rl_with_proofs(&base, "test/ns", 50_000, ReasoningProfile::OwlRl)
+            .expect("cls_oo prefix proof must certify");
+        let nt = nt_triple(&target);
+        let step = out
+            .certificate
+            .steps
+            .iter()
+            .find(|st| st.conclusion == nt)
+            .expect("membership proof present");
+        assert_eq!(step.rule, Owl2RlRuleId::ClsOo);
+        // axiom + 2 cells for m0 + 2 cells for m1 = 5 premises (no tail).
+        assert!(
+            step.premises.len() <= 6,
+            "expected prefix-only premises, got {}: {:?}",
+            step.premises.len(),
+            step.premises
+        );
+    }
+
+    #[test]
+    fn cls_oo_multi_first_arc_still_certifies_member() {
+        // Malformed list node with two rdf:first arcs; member reachable via non-selected arc.
+        let base = vec![
+            ex_tb("http://ex.org/C", OWL_ONE_OF, "http://ex.org/L0"),
+            ex_tb("http://ex.org/L0", EX_FIRST, "http://ex.org/wrong"),
+            ex_tb("http://ex.org/L0", EX_FIRST, "http://ex.org/right"),
+            ex_tb("http://ex.org/L0", EX_REST, RDF_NIL),
+        ];
+        assert_certified_rule(
+            &base,
+            &ex_tb("http://ex.org/right", RDF_TYPE, "http://ex.org/C"),
+            Owl2RlRuleId::ClsOo,
+        );
+    }
+
+    #[test]
+    fn scm_spo_cycle_with_grounded_alternative_certifies() {
+        // Cycle p1->p2->p1 but grounded base path p1->p3->p2 exists for p1->p2.
+        let base = vec![
+            ex_tb("http://ex.org/p1", RDFS_SUBPROP_OF, "http://ex.org/p2"),
+            ex_tb("http://ex.org/p2", RDFS_SUBPROP_OF, "http://ex.org/p1"),
+            ex_tb("http://ex.org/p1", RDFS_SUBPROP_OF, "http://ex.org/p3"),
+            ex_tb("http://ex.org/p3", RDFS_SUBPROP_OF, "http://ex.org/p2"),
+        ];
+        let out = ReasoningAdapter::new()
+            .materialize_owl2_rl_with_proofs(&base, "test/ns", 50_000, ReasoningProfile::OwlRl)
+            .expect("grounded alternative should avoid cyclic proof rejection");
+        all_inferred_are_certified(&out);
+    }
+
+    #[test]
+    fn scm_spo_prefers_grounded_base_path_over_cyclic_codex_case() {
+        // Codex #602: C lexically before D. Base: A->C, C->A, A->D, D->E, E->B.
+        // Witness via C (A->C base, C->B inferred through C->A + A->B cycle) must not
+        // be chosen over grounded witness via D (A->D base, D->B grounded via D->E,E->B).
+        let base = vec![
+            ex_tb("http://ex.org/A", RDFS_SUBPROP_OF, "http://ex.org/C"),
+            ex_tb("http://ex.org/C", RDFS_SUBPROP_OF, "http://ex.org/A"),
+            ex_tb("http://ex.org/A", RDFS_SUBPROP_OF, "http://ex.org/D"),
+            ex_tb("http://ex.org/D", RDFS_SUBPROP_OF, "http://ex.org/E"),
+            ex_tb("http://ex.org/E", RDFS_SUBPROP_OF, "http://ex.org/B"),
+        ];
+        let out = ReasoningAdapter::new()
+            .materialize_owl2_rl_with_proofs(&base, "test/ns", 50_000, ReasoningProfile::OwlRl)
+            .expect("grounded base-path witness must avoid cyclic scm-spo proof");
+        all_inferred_are_certified(&out);
+    }
+
+    #[test]
     fn i5_owl_universe_certifies_universal_membership() {
         let base = vec![ex_tb(
             "http://ex.org/x",
@@ -3174,5 +6053,262 @@ mod tests {
             RDF_TYPE,
             "http://ex.org/I"
         )));
+    }
+
+    #[test]
+    fn cls_int1_malformed_or_cyclic_list_does_not_panic_or_entail() {
+        let adapter = ReasoningAdapter::new();
+        let want = ex_tb("http://ex.org/x", RDF_TYPE, "http://ex.org/I");
+
+        let assert_no_false_entailment = |base: Vec<oxrdf::Triple>, case: &str| {
+            // No panic. If the forward reasoner infers from malformed list data,
+            // certification must fail closed (no uncertified output returned).
+            let res = adapter.materialize_owl2_rl_with_proofs(
+                &base,
+                "test/ns",
+                50_000,
+                ReasoningProfile::OwlRl,
+            );
+            match res {
+                Ok(out) => assert!(
+                    !out.inferred_triples.contains(&want),
+                    "{case}: malformed intersection list must not produce a false entailment"
+                ),
+                Err(ReasoningMaterializeError::ProofUnavailable { triple, .. }) => {
+                    assert_eq!(
+                        triple,
+                        nt_triple(&want),
+                        "{case}: fail-closed proof miss must reject the malformed cls-int1 entailment itself"
+                    );
+                }
+                Err(e) => panic!("{case}: unexpected error (not fail-closed proof miss): {e:?}"),
+            }
+        };
+
+        // Cyclic intersection list: l1 rest points back to l1.
+        assert_no_false_entailment(
+            vec![
+                ex_tb("http://ex.org/I", OWL_INTERSECTION_OF, "http://ex.org/l1"),
+                ex_tb("http://ex.org/l1", EX_FIRST, "http://ex.org/A"),
+                ex_tb("http://ex.org/l1", EX_REST, "http://ex.org/l1"),
+                ex_tb("http://ex.org/x", RDF_TYPE, "http://ex.org/A"),
+            ],
+            "cyclic",
+        );
+
+        // Unterminated list: missing rdf:rest for the last cell.
+        assert_no_false_entailment(
+            vec![
+                ex_tb("http://ex.org/I", OWL_INTERSECTION_OF, "http://ex.org/l1"),
+                ex_tb("http://ex.org/l1", EX_FIRST, "http://ex.org/A"),
+                ex_tb("http://ex.org/l1", EX_REST, "http://ex.org/l2"),
+                ex_tb("http://ex.org/l2", EX_FIRST, "http://ex.org/B"),
+                // no rdf:rest for l2
+                ex_tb("http://ex.org/x", RDF_TYPE, "http://ex.org/A"),
+                ex_tb("http://ex.org/x", RDF_TYPE, "http://ex.org/B"),
+            ],
+            "unterminated",
+        );
+
+        // Missing rdf:first: list cell has rest but no first.
+        assert_no_false_entailment(
+            vec![
+                ex_tb("http://ex.org/I", OWL_INTERSECTION_OF, "http://ex.org/l1"),
+                ex_tb("http://ex.org/l1", EX_REST, EX_NIL),
+                ex_tb("http://ex.org/x", RDF_TYPE, "http://ex.org/A"),
+            ],
+            "missing-first",
+        );
+    }
+
+    #[test]
+    fn audit_cls_oo_charges_fuel_per_expansion_pair_on_multi_arc_cell() {
+        // Single list node with 20 rdf:first and 20 rdf:rest arcs => 400 pairs.
+        // Fuel budget is g.all.len()*4+16; with ~42 triples this is < 200.
+        // The walk must stop at fuel budget, not after visiting the node once.
+        let mut base = vec![ex_tb("http://ex.org/C", OWL_ONE_OF, "http://ex.org/L0")];
+        for i in 0..20 {
+            base.push(ex_tb(
+                "http://ex.org/L0",
+                EX_FIRST,
+                &format!("http://ex.org/m{i}"),
+            ));
+            base.push(ex_tb(
+                "http://ex.org/L0",
+                EX_REST,
+                &format!("http://ex.org/n{i}"),
+            ));
+        }
+        let target = ex_tb("http://ex.org/m0", RDF_TYPE, "http://ex.org/C");
+        let g = AuditGraph::new(base.clone());
+        let fuel_budget = base.len().saturating_mul(4).saturating_add(16);
+        // Direct audit: should not loop/panic and should be bounded by fuel.
+        // With fuel < 400, the walk is truncated (fail-closed) for unexplored
+        // branches.
+        let (step, max_arena) = audit_cls_oo_with_stats(&g, &target);
+        assert!(fuel_budget < 20 * 20);
+        assert!(
+            max_arena <= fuel_budget,
+            "arena entries {} exceeded fuel budget {} (fuel must be charged per expansion pair)",
+            max_arena,
+            fuel_budget
+        );
+        // A proof found before exhaustion is still a sound positive witness
+        // (truncation only hides alternatives, it cannot invalidate one): every
+        // premise must be a real graph triple and the conclusion must be `target`.
+        let step = step.expect(
+            "early valid witness must be retained even when later expansion pairs exhaust fuel",
+        );
+        assert_eq!(step.rule, Owl2RlRuleId::ClsOo);
+        assert_eq!(step.conclusion, nt_triple(&target));
+        let base_nt: HashSet<String> = base.iter().map(nt_triple).collect();
+        assert!(
+            step.premises.iter().all(|p| base_nt.contains(p)),
+            "certified cls-oo proof must be grounded in graph triples"
+        );
+        // Fail-closed on truncation: a member the walk cannot reach within the
+        // fuel budget yields no proof. m19 is the last of 20 firsts, i.e. pair
+        // 381+, beyond the 180-pair budget.
+        let unreachable = ex_tb("http://ex.org/m19", RDF_TYPE, "http://ex.org/C");
+        let (late_step, _) = audit_cls_oo_with_stats(&g, &unreachable);
+        assert!(
+            late_step.is_none(),
+            "fuel-exhausted search must not claim a proof it never reached"
+        );
+    }
+
+    #[test]
+    fn owl2rl_rule_tag_round_trip_matches_kernel() {
+        // The rule set is a hand-duplicated table (Rust enum, kernel tags, Lean
+        // mirror): pin its cardinality and name uniqueness so an insertion or
+        // copy/paste can never drift silently (#672 P2-9).
+        assert_eq!(Owl2RlRuleId::ALL.len(), 36, "W3C OWL 2 RL rule cardinality");
+        let mut names: Vec<&str> = Owl2RlRuleId::ALL.iter().map(|r| r.as_str()).collect();
+        names.sort_unstable();
+        names.dedup();
+        assert_eq!(names.len(), 36, "rule names must be unique");
+        for (idx, rule) in Owl2RlRuleId::ALL.iter().enumerate() {
+            let tag = rule.to_kernel_tag() as usize;
+            assert_eq!(tag, idx, "tag index drift for {}", rule.as_str());
+            let round = Owl2RlRuleId::from_kernel_tag(tag as u8).expect("round trip");
+            assert_eq!(&round, rule);
+            let k = crate::formal_kernel::kernel_rule_from_tag(tag as u8).expect("kernel tag");
+            assert_eq!(k.as_str(), rule.as_str(), "kernel/rust name drift");
+            assert!(
+                rule.min_premise_count() >= 1 || matches!(rule, Owl2RlRuleId::OwlUniverse),
+                "only owl-universe may have zero premises: {}",
+                rule.as_str()
+            );
+        }
+    }
+
+    #[test]
+    fn prp_spo2_chain_depth_boundary_256_ok_257_capped() {
+        // #694: boundary at MAX_PRP_SPO2_CHAIN_DEPTH (256).
+        fn build_chain(n: usize) -> (Vec<oxrdf::Triple>, oxrdf::Triple) {
+            let props: Vec<String> = (0..n).map(|i| format!("http://ex.org/p{i}")).collect();
+            let prop_refs: Vec<&str> = props.iter().map(|s| s.as_str()).collect();
+            let mut base = list_triples("http://ex.org/L", &prop_refs);
+            base.push(ex_tb(
+                "http://ex.org/super",
+                OWL_CHAIN_AXIOM,
+                "http://ex.org/L_c0",
+            ));
+            // chain instance: x -p0-> n0 -p1-> n1 ... -p{n-1}-> y
+            let mut cur = "http://ex.org/x".to_string();
+            for i in 0..n {
+                let next = if i + 1 == n {
+                    "http://ex.org/y".to_string()
+                } else {
+                    format!("http://ex.org/n{i}")
+                };
+                base.push(ex_tb(&cur, &props[i], &next));
+                cur = next;
+            }
+            let conclusion = ex_tb("http://ex.org/x", "http://ex.org/super", "http://ex.org/y");
+            (base, conclusion)
+        }
+
+        let (base256, concl256) = build_chain(MAX_PRP_SPO2_CHAIN_DEPTH);
+        let out256 = ReasoningAdapter::new()
+            .materialize_owl2_rl_with_proofs(&base256, "test/ns", 200_000, ReasoningProfile::OwlRl)
+            .expect("256-hop chain should materialize");
+        let nt256 = nt_triple(&concl256);
+        assert!(
+            out256
+                .inferred_triples
+                .iter()
+                .any(|t| nt_triple(t) == nt256),
+            "256-hop prp-spo2 conclusion must be inferred"
+        );
+
+        let (base257, concl257) = build_chain(MAX_PRP_SPO2_CHAIN_DEPTH + 1);
+        let err257 = ReasoningAdapter::new()
+            .materialize_owl2_rl_with_proofs(&base257, "test/ns", 200_000, ReasoningProfile::OwlRl)
+            .expect_err("257-hop chain exceeds audit depth cap and must fail closed");
+        let nt257 = nt_triple(&concl257);
+        match err257 {
+            ReasoningMaterializeError::ProofUnavailable { triple, .. } => {
+                assert_eq!(
+                    triple, nt257,
+                    "capped proof gap must name the 257-hop conclusion"
+                );
+            }
+            other => panic!("expected ProofUnavailable for 257-hop cap, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn topo_order_steps_cycle_fallback_is_deterministic() {
+        // #694: cycle fallback appends unreachable remainder deterministically.
+        let base_nt: HashSet<String> = HashSet::new();
+        let mk = |conclusion: &str, premises: &[&str]| DerivationStep {
+            rule: Owl2RlRuleId::EqTrans,
+            premises: premises.iter().map(|s| s.to_string()).collect(),
+            conclusion: conclusion.to_string(),
+        };
+        // 2-cycle plus a dependent step: no step is ready, so fallback ordering applies.
+        let steps = vec![
+            mk("http://ex.org/c", &["http://ex.org/a"]),
+            mk("http://ex.org/a", &["http://ex.org/b"]),
+            mk("http://ex.org/b", &["http://ex.org/a"]),
+        ];
+        let ordered = topo_order_steps(steps, &base_nt).expect("cycle fallback must not error");
+        let conclusions: Vec<&str> = ordered.iter().map(|s| s.conclusion.as_str()).collect();
+        // grounded=0 for all; deterministic fallback: grounded desc, conclusion, premises.
+        assert_eq!(
+            conclusions,
+            vec!["http://ex.org/a", "http://ex.org/b", "http://ex.org/c"]
+        );
+    }
+
+    #[test]
+    fn certify_owl_one_of_enumeration_with_130_members() {
+        // Regression #622: >u8::MAX premises (130 members => 1 axiom + 2*130 list triples = 261 premises)
+        // must be certifiable with u16 premise_count.
+        let members: Vec<String> = (0..130).map(|i| format!("http://ex.org/m{i}")).collect();
+        let member_refs: Vec<&str> = members.iter().map(|s| s.as_str()).collect();
+        let mut base = list_triples("http://ex.org/L", &member_refs);
+        base.push(ex_tb("http://ex.org/C", OWL_ONE_OF, "http://ex.org/L_c0"));
+        let target = ex_tb("http://ex.org/m129", RDF_TYPE, "http://ex.org/C");
+        let out = ReasoningAdapter::new()
+            .materialize_owl2_rl_with_proofs(&base, "test/ns", 200_000, ReasoningProfile::OwlRl)
+            .expect("130-member oneOf must certify with widened premise_count");
+        let nt = nt_triple(&target);
+        let step = out
+            .certificate
+            .steps
+            .iter()
+            .find(|st| st.conclusion == nt)
+            .expect("membership proof present");
+        assert_eq!(step.rule, Owl2RlRuleId::ClsOo);
+        assert!(
+            step.premises.len() > u8::MAX as usize,
+            "regression requires >255 premises, got {}",
+            step.premises.len()
+        );
+        // Persisted certificate must verify independently.
+        verify_persisted_certificate(&out.certificate, &out.inferred_triples, &base)
+            .expect("persisted cert must verify for 130-member oneOf");
     }
 }

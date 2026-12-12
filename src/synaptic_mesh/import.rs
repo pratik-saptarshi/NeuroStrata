@@ -51,7 +51,7 @@ use super::manifest::Trust;
 use super::record::{
     Lifecycle, LifecycleState, MeshRecord, RdfBlock, Relationship, MESH_RECORD_SCHEMA_VERSION,
 };
-use super::storage::MeshStorage;
+use super::storage::{run, run_ok, MeshStorage};
 use crate::traits::{Embedder, MemoryPayload, VectorStore};
 
 /// The on-disk schema version of the accepted-head cursor file.
@@ -140,6 +140,10 @@ pub struct ApplyReport {
     /// full-record verification and are counted apart from
     /// `verified_signed`.
     pub rdf_only_verified: usize,
+    /// Records whose Ed25519 signature verified over the v1 canonical-JSON
+    /// payload, which excludes the ordering metadata and the scheme stamp.
+    /// Their ordering fields were disregarded before apply.
+    pub legacy_v1_verified: usize,
     /// Records accepted without a signature (warn-first Phase 1).
     pub unsigned_accepted: usize,
     /// Records rejected due to an invalid Ed25519 signature or DID/pubkey mismatch.
@@ -170,6 +174,12 @@ pub async fn handle_mesh_pull(
     store: std::sync::Arc<dyn VectorStore>,
     emb: std::sync::Arc<dyn Embedder>,
 ) -> String {
+    // Caller-declared namespaces are argument syntax, not mesh state: they are
+    // checked before the pointer is read, the mesh is opened or `git pull`
+    // runs, so a refused name costs no I/O and no catalog read.
+    if let Err(e) = validate_caller_namespaces(arguments) {
+        return e;
+    }
     // The same per-request resolution the other mesh tools apply (Task 2 /
     // J6): canonicalize the caller's root; never consume the verbatim string.
     let project_root = match super::mesh_service::resolve_mesh_project_root(arguments) {
@@ -225,7 +235,10 @@ pub async fn handle_mesh_pull(
         return format!("error: pull failed — {:#}", e);
     }
 
-    let served = served_namespaces(arguments, &mesh, &store).await;
+    let served = match served_namespaces(arguments, &mesh, &store).await {
+        Ok(served) => served,
+        Err(e) => return format!("error: pull failed — {e}"),
+    };
     if served.is_empty() {
         return format!(
             "error: pull failed — mesh {mesh_id} has no joined namespace to serve records into"
@@ -238,6 +251,55 @@ pub async fn handle_mesh_pull(
     }
 }
 
+/// Parse and validate a caller's `namespace` argument, shared by the mesh
+/// pull and init surfaces. Absent means "no declaration" (the caller falls
+/// back to its documented default); a present string or a non-empty array of
+/// strings is returned exactly as supplied, after every raw string passes
+/// DR-1. Any other shape -- a scalar number/object/null, an array holding a
+/// non-string, or an empty array -- is a typed `ERROR [NAMESPACE]` refusal.
+/// Validation happens before any resolution, catalog read or `git pull`.
+pub(crate) fn parse_caller_namespaces(value: Option<&Value>) -> Result<Vec<String>, String> {
+    match value {
+        None => Ok(Vec::new()),
+        Some(Value::String(s)) => {
+            crate::domain::validate_namespace(s).map_err(|e| e.to_string())?;
+            Ok(vec![s.clone()])
+        }
+        Some(Value::Array(items)) => {
+            if items.is_empty() {
+                return Err("ERROR [NAMESPACE]: 'namespace' must not be an empty array".to_string());
+            }
+            let mut declared = Vec::with_capacity(items.len());
+            for item in items {
+                let Some(raw) = item.as_str() else {
+                    return Err(
+                        "ERROR [NAMESPACE]: every 'namespace' array element must be a string"
+                            .to_string(),
+                    );
+                };
+                crate::domain::validate_namespace(raw).map_err(|e| e.to_string())?;
+                declared.push(raw.to_string());
+            }
+            Ok(declared)
+        }
+        Some(other) => Err(format!(
+            "ERROR [NAMESPACE]: 'namespace' must be a string or an array of strings, got {}",
+            match other {
+                Value::Null => "null",
+                Value::Bool(_) => "a boolean",
+                Value::Number(_) => "a number",
+                Value::Object(_) => "an object",
+                Value::String(_) | Value::Array(_) => "an invalid shape",
+            }
+        )),
+    }
+}
+
+/// Validate a caller declaration without consulting the catalog.
+fn validate_caller_namespaces(arguments: &Value) -> Result<(), String> {
+    parse_caller_namespaces(arguments.get("namespace")).map(|_| ())
+}
+
 /// Which namespaces this pull serves records into: the explicit
 /// `namespace` argument (resolved through the same case-folding the rest of
 /// the tool surface uses), or every namespace the mesh manifest joined.
@@ -245,27 +307,23 @@ async fn served_namespaces(
     arguments: &Value,
     mesh: &MeshStorage,
     store: &std::sync::Arc<dyn VectorStore>,
-) -> Vec<String> {
+) -> Result<Vec<String>, String> {
     let mut served: Vec<String> = vec![];
-    match arguments.get("namespace") {
-        Some(Value::String(s)) if !s.trim().is_empty() => {
-            served.push(crate::server::resolve_namespace(store, s).await);
+    // `handle_mesh_pull` already refused malformed declarations before any
+    // I/O; this repeats the check so a direct caller cannot skip it. One
+    // parser owns the shape rules, so a non-string element or an empty array
+    // cannot become a silent manifest fallback here.
+    if arguments.get("namespace").is_some() {
+        for declared in parse_caller_namespaces(arguments.get("namespace"))? {
+            served.push(crate::server::resolve_namespace(store, &declared).await);
         }
-        Some(Value::Array(items)) => {
-            for item in items {
-                if let Some(s) = item.as_str() {
-                    if !s.trim().is_empty() {
-                        served.push(crate::server::resolve_namespace(store, s).await);
-                    }
-                }
-            }
-        }
-        _ => served.extend(mesh.manifest().namespaces.iter().cloned()),
+    } else {
+        served.extend(mesh.manifest().namespaces.iter().cloned());
     }
     served.retain(|s| !s.is_empty());
     served.sort();
     served.dedup();
-    served
+    Ok(served)
 }
 
 /// One pull/apply summary in the mesh surface's prose.
@@ -292,6 +350,7 @@ fn format_apply_report(mesh_id: &str, report: &ApplyReport) -> String {
     }
     if report.verified_signed > 0
         || report.rdf_only_verified > 0
+        || report.legacy_v1_verified > 0
         || report.signature_rejected > 0
         || report.unauthorized_signer > 0
     {
@@ -301,6 +360,9 @@ fn format_apply_report(mesh_id: &str, report: &ApplyReport) -> String {
         ));
         if report.rdf_only_verified > 0 {
             out.push_str(&format!(", rdf-only-signed {}", report.rdf_only_verified));
+        }
+        if report.legacy_v1_verified > 0 {
+            out.push_str(&format!(", legacy-v1-signed {}", report.legacy_v1_verified));
         }
     }
     let head_len = report.head.len().min(7);
@@ -328,14 +390,10 @@ fn format_apply_report(mesh_id: &str, report: &ApplyReport) -> String {
 /// EMPTY (a normal "team inbox not yet filled" state, answered with a
 /// courtesy instead of a merge error); `Some(true)`/`None` = pull will do
 /// real work or will fail loudly. Mirrors mesh_service's private probe; the
-/// behavior cannot drift because both feeds `storage.pull()`.
+/// behavior cannot drift because both feed `storage.pull()` through the one
+/// bounded funnel.
 fn remote_refs_present(root: &Path) -> Option<bool> {
-    let out = std::process::Command::new("git")
-        .args(["ls-remote", "--refs", "origin", "HEAD"])
-        .current_dir(root)
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .output()
-        .ok()?;
+    let out = run(root, &["ls-remote", "--refs", "origin", "HEAD"]).ok()?;
     if !out.status.success() {
         return None;
     }
@@ -389,6 +447,7 @@ pub async fn apply_changed(
         combinations: Vec::new(),
         verified_signed: 0,
         rdf_only_verified: 0,
+        legacy_v1_verified: 0,
         unsigned_accepted: 0,
         signature_rejected: 0,
         unauthorized_signer: 0,
@@ -427,11 +486,16 @@ pub async fn apply_changed(
 
     // Bundle/RDF-patch artifacts are scanned before the candidate loop so a
     // compressed drain bundle or an rdfpatch sidecar is accounted for on
-    // every replay pass (fail-soft; see `scan_bundles_and_patches`). The
-    // decoded bundle records are RETAINED: a record carried only inside a
+    // every replay pass (see `scan_bundles_and_patches`: the decode of an
+    // individual artifact is fail-soft, but a failed `git ls-files` listing
+    // aborts the pass here, before the cursor can advance past records the
+    // scan could not see). Alternative considered (#482): withhold/advance the
+    // cursor anyway and rely on a later full rescan; rejected because it would
+    // permanently skip bundle-only records the failed listing could not see.
+    // The decoded bundle records are RETAINED: a record carried only inside a
     // `.bundle.zst` is a replay candidate like any other, verified and
     // applied below.
-    let bundled_records = scan_bundles_and_patches(root);
+    let bundled_records = scan_bundles_and_patches(root)?;
 
     for rel in paths {
         let candidate = match classify_path(&rel, served) {
@@ -665,7 +729,7 @@ pub fn write_cursor(mesh_root: &Path, mesh_id: &str, head: &str) -> anyhow::Resu
 
 /// HEAD of the checkout, `Ok(None)` while the branch is unborn.
 pub fn current_head(mesh_root: &Path) -> anyhow::Result<Option<String>> {
-    let out = git(mesh_root, &["rev-parse", "--verify", "-q", "HEAD"])?;
+    let out = run(mesh_root, &["rev-parse", "--verify", "-q", "HEAD"])?;
     if out.status.success() {
         Ok(Some(
             String::from_utf8_lossy(&out.stdout).trim().to_string(),
@@ -872,6 +936,17 @@ fn validate_parsed_record(
             record.schema_version, MESH_RECORD_SCHEMA_VERSION
         ));
     }
+    // DR-1 first: a malformed namespace is refused even when the caller lists
+    // it as served, so parity can never launder an illegal address.
+    crate::domain::validate_namespace(&record.namespace).map_err(|e| e.to_string())?;
+    // The apply path reads (namespace, id) before its eventual upsert, so a
+    // peer record's id is checked here, at the import boundary, not later.
+    crate::domain::validate_id(&record.id.to_string()).map_err(|e| e.to_string())?;
+    // A qualified id names its owning namespace. Mesh record ids are typed
+    // UUIDs today (so this is a no-op for valid wire records), but the check
+    // stays at the boundary so a future id shape cannot import across strata.
+    crate::domain::validate_id_for_namespace(&record.id.to_string(), &record.namespace)
+        .map_err(|e| e.to_string())?;
     if !served.iter().any(|s| s == &record.namespace) {
         return Err(format!(
             "record namespace {} is not served (served: {})",
@@ -1043,8 +1118,34 @@ fn pre_apply_gate(
             report.rdf_only_verified += 1;
             SignatureDisposition::VerifiedRdfOnly
         }
+        SignatureDisposition::VerifiedLegacyV1 => {
+            report.legacy_v1_verified += 1;
+            // The v1 payload never covered these fields, so they are hints at
+            // best: disregard them before apply rather than letting an
+            // unauthenticated generation or watermark steer ordering.
+            record.bus_generation = None;
+            record.bus_seq = None;
+            record.applied_origins.clear();
+            if let Some(existing_rdf) = record.rdf.clone() {
+                if let Some(new_rdf) = super::worker::rebuild_rdf_block(&record, &existing_rdf) {
+                    record.rdf = Some(new_rdf);
+                }
+            }
+            SignatureDisposition::VerifiedLegacyV1
+        }
         SignatureDisposition::Unsigned => {
             report.unsigned_accepted += 1;
+            // Unsigned records carry no authenticated ordering metadata either:
+            // strip the same fields as legacy-v1 so unauthenticated generation/
+            // watermark hints cannot steer ordering decisions.
+            record.bus_generation = None;
+            record.bus_seq = None;
+            record.applied_origins.clear();
+            if let Some(existing_rdf) = record.rdf.clone() {
+                if let Some(new_rdf) = super::worker::rebuild_rdf_block(&record, &existing_rdf) {
+                    record.rdf = Some(new_rdf);
+                }
+            }
             SignatureDisposition::Unsigned
         }
         SignatureDisposition::Invalid(reason) => {
@@ -1276,11 +1377,15 @@ pub fn classify_merge_parity_tag(
         rdf: None,
         relationships: vec![],
         update_id: Uuid::new_v4(),
+        bus_seq: None,
+        bus_generation: None,
+        applied_origins: Default::default(),
         origin_mesh_epoch: 1,
         trust: Trust::Untrusted,
         signature: None,
         signer_did: None,
         public_key: None,
+        signature_scheme: None,
         patch: None,
     };
     let local_superseded_by = if local_state == LifecycleState::Superseded {
@@ -2315,6 +2420,9 @@ fn preserved_edit_record(
         None,
         None,
         None,
+        None,
+        None,
+        &Default::default(),
     );
     MeshRecord {
         schema_version: MESH_RECORD_SCHEMA_VERSION.to_string(),
@@ -2338,12 +2446,16 @@ fn preserved_edit_record(
             quads: nquads_text,
         }),
         relationships: rels,
+        bus_seq: None,
+        bus_generation: None,
+        applied_origins: Default::default(),
         update_id,
         origin_mesh_epoch,
         trust: import_trust,
         signature: None,
         signer_did: None,
         public_key: None,
+        signature_scheme: None,
         patch: None,
     }
 }
@@ -2354,6 +2466,12 @@ pub enum SignatureDisposition {
     /// The signature verified over the canonical-JSON payload, which
     /// covers the whole record.
     Verified,
+    /// The signature verified over the v1 canonical-JSON payload, which
+    /// excludes the ordering metadata (`bus_generation`, `applied_origins`)
+    /// and the scheme stamp. Legacy records only: the excluded fields are
+    /// unauthenticated hints and are disregarded before apply, so they can
+    /// never override a v2-authenticated watermark.
+    VerifiedLegacyV1,
     /// The signature verified ONLY over the RDF payload (the legacy
     /// signing scheme): it covers the stored quads plus `update_id` and
     /// epoch, and nothing else — the RDF block is a lossy projection of
@@ -2411,7 +2529,7 @@ pub fn verify_record_signature(
             record.origin_mesh_epoch,
         )
     });
-    let payload_json = match serde_json::to_value(record) {
+    let payload_json = match super::worker::signing_value(record) {
         Ok(v) => match crate::did::canonical_signing_bytes(&v) {
             Ok(bytes) => Some(bytes),
             Err(e) => {
@@ -2430,23 +2548,63 @@ pub fn verify_record_signature(
             None
         }
     };
+    // A v1 signature covers the payload without the ordering metadata and
+    // without the scheme stamp. Offer that stripped payload only for records
+    // NOT stamped v2: on a v2 record the stripped payload is exactly what a
+    // downgrade attack would present, so it is never accepted (J2). The
+    // outcome is labelled VerifiedLegacyV1: the fields v1 never covered are
+    // unauthenticated hints, not verified data. Unknown schemes are rejected
+    // (J4) instead of falling through to the legacy path.
+    let is_v2 = record.signature_scheme
+        == Some(crate::synaptic_mesh::record::SIGNATURE_SCHEME_WHOLE_RECORD_V2);
+    if let Some(scheme) = record.signature_scheme {
+        if scheme != crate::synaptic_mesh::record::SIGNATURE_SCHEME_WHOLE_RECORD_V2
+            && scheme != crate::synaptic_mesh::record::SIGNATURE_SCHEME_LEGACY_V1
+        {
+            return SignatureDisposition::Invalid(format!("unknown signature_scheme {scheme}"));
+        }
+    }
+    let payload_json_legacy = if is_v2 {
+        None
+    } else {
+        match super::worker::legacy_signing_value(record)
+            .and_then(|v| crate::did::canonical_signing_bytes(&v))
+        {
+            Ok(bytes) => Some(bytes),
+            Err(e) => {
+                tracing::warn!(
+                    "[neurostrata:mesh] legacy signing bytes unavailable for {}: {e}",
+                    record.id
+                );
+                None
+            }
+        }
+    };
 
-    // The two payload branches are tracked separately: they do not cover
+    // The payload branches are tracked separately: they do not cover
     // the same bytes. The canonical-JSON payload covers the whole record
     // (the RDF block included, as one of its fields); the RDF payload
     // covers only the stored quads plus `update_id` and epoch — a lossy
     // projection. OR-ing them into one outcome would let an RDF-only
     // signature earn full-record trust for JSON fields it never covered.
-    let verified_rdf = payload_rdf
-        .as_ref()
-        .map(|p| crate::did::verify(p, &pub_bytes, &sig_bytes))
-        .unwrap_or(false);
+    // A v2-stamped record accepts ONLY the full canonical-JSON payload:
+    // neither the stripped v1 payload nor the RDF payload authenticates the
+    // ordering metadata a v2 signature promises.
+    let verified_rdf = !is_v2
+        && payload_rdf
+            .as_ref()
+            .map(|p| crate::did::verify(p, &pub_bytes, &sig_bytes))
+            .unwrap_or(false);
     let verified_json = payload_json
         .as_ref()
         .map(|p| crate::did::verify(p, &pub_bytes, &sig_bytes))
         .unwrap_or(false);
+    let verified_json_legacy = payload_json_legacy
+        .as_ref()
+        .map(|p| crate::did::verify(p, &pub_bytes, &sig_bytes))
+        .unwrap_or(false);
 
-    if !verified_rdf && !verified_json {
+    if !verified_rdf && !verified_json && !verified_json_legacy {
         return SignatureDisposition::Invalid("Ed25519 signature verification failed".to_string());
     }
 
@@ -2460,11 +2618,34 @@ pub fn verify_record_signature(
         ));
     }
 
-    // If both branches somehow verify, the JSON branch wins: it is the
-    // one that covers the full record.
+    // Full-record JSON wins; then the legacy v1 JSON payload; only then the
+    // lossy RDF projection.
     if verified_json {
         SignatureDisposition::Verified
+    } else if verified_json_legacy {
+        SignatureDisposition::VerifiedLegacyV1
     } else {
+        // An RDF-only signature covers the stored quads and nothing else.
+        // Ordering metadata is only trustworthy when those quads actually
+        // contain the ordering triples derived from the record: otherwise the
+        // tampered generation/watermark would ride along under a valid
+        // signature, so the record is refused instead of applied.
+        let ordering_authenticated = record
+            .rdf
+            .as_ref()
+            .map(|rdf| {
+                crate::rdf::dataset_canonical::rdf_authenticates_ordering(record, &rdf.quads)
+            })
+            .unwrap_or_else(|| {
+                record.bus_generation.is_none() && record.applied_origins.is_empty()
+            });
+        if !ordering_authenticated {
+            return SignatureDisposition::Invalid(
+                "RDF-only signature does not authenticate the record's ordering metadata \
+                 (bus_generation/applied_origins)"
+                    .to_string(),
+            );
+        }
         SignatureDisposition::VerifiedRdfOnly
     }
 }
@@ -2504,11 +2685,14 @@ pub fn read_compressed_bundle(bundle_path: &Path) -> Result<Vec<MeshRecord>, Str
 /// bundles are exactly that (storage installs `/bundles/*.bundle.zst`) —
 /// and is invisible to the import dirty gate, so replaying it would let a
 /// stale local file silently roll a live row back on a quiet pass. If the
-/// `git ls-files` probe itself fails, NO bundle is decoded: the dirty
-/// gate and `tracked_paths` both refuse to trust the disk when git
-/// errors, and this fail-soft scan's analogue of that refusal is to
-/// decode nothing from `bundles/` (the `.json` replay is unaffected).
-fn scan_bundles_and_patches(mesh_root: &Path) -> Vec<(PathBuf, MeshRecord)> {
+/// `git ls-files` probe itself fails, the failure PROPAGATES and the
+/// caller aborts the pass: treating the failed listing as an empty bundle
+/// list would let `apply_changed` advance the accepted-head cursor past
+/// bundle-only records the scan never saw, and a later commit removing
+/// the bundle would make those records unrecoverable. Decoding an
+/// individual bundle or patch stays fail-soft (logged, skipped) — only
+/// the listing is load-bearing.
+fn scan_bundles_and_patches(mesh_root: &Path) -> anyhow::Result<Vec<(PathBuf, MeshRecord)>> {
     let mut bundled_records: Vec<(PathBuf, MeshRecord)> = Vec::new();
     let bundles_dir = mesh_root.join("bundles");
     if bundles_dir.is_dir() {
@@ -2521,43 +2705,44 @@ fn scan_bundles_and_patches(mesh_root: &Path) -> Vec<(PathBuf, MeshRecord)> {
                     .map(PathBuf::from)
                     .collect(),
                 Err(e) => {
-                    tracing::warn!(
-                        "mesh bundle scan at {}: git ls-files failed ({e:#}) — \
-                         decoding no bundles this pass (fail-closed)",
-                        bundles_dir.display()
-                    );
-                    std::collections::HashSet::new()
+                    return Err(e).with_context(|| {
+                        format!(
+                            "mesh bundle scan at {}: git ls-files failed — \
+                             aborting the pass without advancing the accepted-head cursor",
+                            bundles_dir.display()
+                        )
+                    });
                 }
             };
         if let Ok(entries) = std::fs::read_dir(&bundles_dir) {
             for entry in entries.flatten() {
                 let path = entry.path();
-                if path.extension().and_then(|e| e.to_str()) == Some("zst") {
-                    if path.to_string_lossy().ends_with(".bundle.zst") {
-                        // Local-only (git-ignored or untracked) bundles
-                        // never replay; tracked bundles are the transport.
-                        let rel = path.strip_prefix(mesh_root).unwrap_or(&path);
-                        if !tracked_bundles.contains(rel) {
+                if path.extension().and_then(|e| e.to_str()) == Some("zst")
+                    && path.to_string_lossy().ends_with(".bundle.zst")
+                {
+                    // Local-only (git-ignored or untracked) bundles
+                    // never replay; tracked bundles are the transport.
+                    let rel = path.strip_prefix(mesh_root).unwrap_or(&path);
+                    if !tracked_bundles.contains(rel) {
+                        tracing::debug!(
+                            "mesh bundle {} is local-only (not tracked) — skipped",
+                            path.display()
+                        );
+                        continue;
+                    }
+                    match read_compressed_bundle(&path) {
+                        Ok(records) => {
                             tracing::debug!(
-                                "mesh bundle {} is local-only (not tracked) — skipped",
-                                path.display()
+                                "mesh bundle {} decoded: {} record(s)",
+                                path.display(),
+                                records.len()
                             );
-                            continue;
+                            for record in records {
+                                bundled_records.push((path.clone(), record));
+                            }
                         }
-                        match read_compressed_bundle(&path) {
-                            Ok(records) => {
-                                tracing::debug!(
-                                    "mesh bundle {} decoded: {} record(s)",
-                                    path.display(),
-                                    records.len()
-                                );
-                                for record in records {
-                                    bundled_records.push((path.clone(), record));
-                                }
-                            }
-                            Err(e) => {
-                                tracing::warn!("mesh bundle {} undecodable: {e}", path.display());
-                            }
+                        Err(e) => {
+                            tracing::warn!("mesh bundle {} undecodable: {e}", path.display());
                         }
                     }
                 }
@@ -2614,13 +2799,12 @@ fn scan_bundles_and_patches(mesh_root: &Path) -> Vec<(PathBuf, MeshRecord)> {
         }
     }
 
-    bundled_records
+    Ok(bundled_records)
 }
 
-// --- git plumbing (fail-soft, non-interactive; mirrors storage.rs) --------
+// --- git plumbing (fail-soft, non-interactive; shared storage.rs funnel) ---
 
-/// The checkout's dirty porcelain paths (`git status --porcelain`, run like
-/// storage.rs runs git: non-interactive, std::process::Command). An EMPTY
+/// The checkout's dirty porcelain paths (`git status --porcelain`). An EMPTY
 /// result is the only green light for a replay pass.
 fn dirty_checkout_paths(mesh_root: &Path) -> anyhow::Result<Vec<String>> {
     let out = run_ok(mesh_root, &["status", "--porcelain"])?;
@@ -2630,29 +2814,6 @@ fn dirty_checkout_paths(mesh_root: &Path) -> anyhow::Result<Vec<String>> {
         .filter(|l| !l.is_empty())
         .map(str::to_string)
         .collect())
-}
-
-fn git(root: &Path, args: &[&str]) -> anyhow::Result<std::process::Output> {
-    std::process::Command::new("git")
-        .args(args)
-        .current_dir(root)
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .output()
-        .with_context(|| format!("git {} could not be executed", args.join(" ")))
-}
-
-/// Prefer using `run_ok` from storage.rs / mesh_service.rs where they exist.
-fn run_ok(root: &Path, args: &[&str]) -> anyhow::Result<std::process::Output> {
-    let out = git(root, args)?;
-    if out.status.success() {
-        return Ok(out);
-    }
-    anyhow::bail!(
-        "git {} failed ({}): {}",
-        args.join(" "),
-        out.status,
-        String::from_utf8_lossy(&out.stderr).trim()
-    )
 }
 
 /// Program Task 3 (c): classify procedure rows written before stamping
@@ -2818,6 +2979,75 @@ mod tests {
         (base, mesh)
     }
 
+    #[tokio::test]
+    async fn published_namespace_arguments_are_refused_before_catalog_access() {
+        let (_base, mesh) = mesh_with_commit("served-ns");
+        let mock = std::sync::Arc::new(crate::guard::testkit::MockStore::new());
+        let store: std::sync::Arc<dyn VectorStore> = mock.clone();
+        // The supplied string is validated unchanged: malformed, padded and
+        // blank values are all refusals, never a fallback to the manifest.
+        let refused = [
+            json!("bad/ns"),
+            json!("team:proj"),
+            json!(" probe "),
+            json!(""),
+            json!("   "),
+            json!(["probe", " probe "]),
+            json!([""]),
+            json!(["probe", "bad/ns"]),
+        ];
+        for raw in refused {
+            let err = served_namespaces(&json!({ "namespace": raw }), &mesh, &store)
+                .await
+                .expect_err("an illegal caller namespace must be refused");
+            assert!(err.starts_with("ERROR [NAMESPACE]"), "{raw}: {err}");
+        }
+        assert_eq!(
+            mock.list_namespaces_calls(),
+            0,
+            "a refused namespace must not consult the catalog"
+        );
+    }
+
+    #[test]
+    fn caller_namespace_arguments_are_validated_unchanged() {
+        for refused in ["", "   ", " probe ", "bad/ns", "team:proj"] {
+            let err = validate_caller_namespaces(&json!({ "namespace": refused }))
+                .expect_err("a malformed caller namespace must be refused");
+            assert!(err.starts_with("ERROR [NAMESPACE]"), "{refused:?}: {err}");
+        }
+        for refused in [
+            json!(["probe", " probe "]),
+            json!([""]),
+            json!(["   "]),
+            json!(["probe", "bad/ns"]),
+            // A non-string element is a shape refusal, never skipped.
+            json!(["probe", 42]),
+            json!([42]),
+            json!([null]),
+            json!([{"ns": "probe"}]),
+            // An explicit empty declaration is not "no declaration".
+            json!([]),
+            // Scalars and objects are not namespace declarations.
+            json!(42),
+            json!({}),
+            Value::Null,
+        ] {
+            let err = validate_caller_namespaces(&json!({ "namespace": refused }))
+                .expect_err("a malformed caller declaration must be refused");
+            assert!(err.starts_with("ERROR [NAMESPACE]"), "{refused}: {err}");
+        }
+        assert!(validate_caller_namespaces(&json!({ "namespace": "probe" })).is_ok());
+        assert!(validate_caller_namespaces(&json!({ "namespace": ["probe", "other.ns"] })).is_ok());
+        // No declaration at all still falls back to the mesh manifest.
+        assert!(validate_caller_namespaces(&json!({})).is_ok());
+        assert_eq!(
+            parse_caller_namespaces(Some(&json!(["probe", "other.ns"]))).unwrap(),
+            vec!["probe".to_string(), "other.ns".to_string()],
+            "valid declarations are returned exactly as supplied"
+        );
+    }
+
     fn mesh_id_str(mesh: &MeshStorage) -> String {
         mesh.manifest().mesh_id.to_string()
     }
@@ -2951,7 +3181,14 @@ mod tests {
     /// record tree; the bundle is its only carrier, and it must land in the
     /// store exactly like a committed `.json` record would.
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
     async fn bundle_only_record_is_imported_and_applied_into_the_store() {
+        // Git-spawning fixtures must hold the crate-wide env lock: a
+        // concurrent test may otherwise set a 1s git timeout or a git shim on
+        // PATH for the whole process while this one runs.
+        let _env = crate::daemon::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let (_base, mesh) = mesh_with_commit("bundle-only");
         let id = Uuid::new_v4();
         let value = simple_rule(id, "shares via bundle only");
@@ -3894,6 +4131,25 @@ mod tests {
         );
     }
 
+    /// A record may not smuggle a malformed namespace past the served-list
+    /// parity check: the shared validator runs first and names the rule, so an
+    /// illegal namespace is refused even when the caller lists it as served.
+    #[test]
+    fn site_refuses_illegal_namespace() {
+        let record = bundle_record(record_value(
+            "synaptic-mesh-record/v1",
+            Uuid::new_v4(),
+            "bad/ns",
+            "rule",
+            "active",
+            None,
+            json!({"text": "probe"}),
+        ));
+        let err = validate_bundle_record(record, &["bad/ns".to_string()])
+            .expect_err("an illegal namespace must be refused");
+        assert!(err.starts_with("ERROR [NAMESPACE]"), "{err}");
+    }
+
     /// The per-record byte cap is part of the portable validation
     /// subset: a bundle record whose serialized form exceeds
     /// `MAX_RECORD_BYTES` is refused by the bundle validator with the
@@ -4534,6 +4790,85 @@ mod tests {
         );
     }
 
+    /// #698 F2: the legacy-v1 strip is enforced at the gate, not only in the
+    /// disposition. A record carrying ordering metadata under a v1 signature
+    /// (the payload never covered those fields) must reach apply with both
+    /// fields gone; deleting the two strip lines leaves this test red.
+    #[test]
+    fn pre_apply_gate_strips_unauthenticated_ordering_metadata_from_a_legacy_v1_record() {
+        use crate::synaptic_mesh::record::AppliedOrigin;
+
+        /// The v1 payload as an older peer reconstructed it: the record minus
+        /// the ordering fields (and the scheme stamp, which did not exist
+        /// then). Deliberately local, so the test pins the legacy definition
+        /// instead of trusting the helper that implements it.
+        fn stripped(record: &MeshRecord) -> Value {
+            let mut value = serde_json::to_value(record).unwrap();
+            let object = value.as_object_mut().unwrap();
+            object.remove("bus_generation");
+            object.remove("applied_origins");
+            object.remove("signature_scheme");
+            value
+        }
+
+        let id = Uuid::new_v4();
+        let mut record = bundle_record(simple_rule(id, "legacy v1 rule"));
+        // Ordering metadata a peer could attach: the v1 payload strips it, so
+        // the signature says nothing about it.
+        record.bus_generation = Some(7);
+        record
+            .applied_origins
+            .insert(7, AppliedOrigin::new(42, 1_700_000_000));
+        let key_dir = scratch("legacy-v1-strip-key");
+        let key_path = key_dir.join("signing.key");
+        let (pkey, did, pubkey) = crate::did::load_or_generate_keypair(&key_path).unwrap();
+        record.signer_did = Some(did);
+        record.public_key = Some(hex::encode(&pubkey));
+        let payload = crate::did::canonical_signing_bytes(&stripped(&record)).unwrap();
+        let signature = crate::did::sign(&payload, &pkey).unwrap();
+        record.signature = Some(crate::did::encode_base64(&signature));
+        record.signature_scheme = None;
+        let epoch = record.origin_mesh_epoch;
+        let signers = vec![signer_entry_for(&record)];
+
+        let mut report = ApplyReport {
+            applied: 0,
+            skipped_update_id: 0,
+            ignored: Vec::new(),
+            full_tree: false,
+            head: String::new(),
+            applied_ids: Vec::new(),
+            conflicted: 0,
+            conflicted_ids: Vec::new(),
+            combinations: Vec::new(),
+            verified_signed: 0,
+            rdf_only_verified: 0,
+            legacy_v1_verified: 0,
+            unsigned_accepted: 0,
+            signature_rejected: 0,
+            unauthorized_signer: 0,
+        };
+        let (gated, disposition) = pre_apply_gate(
+            Ok((record, None)),
+            epoch,
+            &signers,
+            "probe/legacy.json",
+            &mut report,
+        )
+        .expect("a legacy v1 record passes the gate");
+
+        assert_eq!(disposition, SignatureDisposition::VerifiedLegacyV1);
+        assert_eq!(report.legacy_v1_verified, 1, "report: {report:?}");
+        assert!(
+            gated.bus_generation.is_none(),
+            "the unauthenticated generation is disregarded"
+        );
+        assert!(
+            gated.applied_origins.is_empty(),
+            "the unauthenticated watermark is disregarded"
+        );
+    }
+
     /// T2 (control): a legacy RDF-signed record whose content is altered
     /// after signing — with its RDF projection altered to match, as a
     /// tampered record on the wire would carry — fails BOTH payload
@@ -5049,6 +5384,7 @@ mod tests {
                 combinations: Vec::new(),
                 verified_signed: 0,
                 rdf_only_verified,
+                legacy_v1_verified: 0,
                 unsigned_accepted: 0,
                 signature_rejected: 0,
                 unauthorized_signer: 0,
@@ -5877,6 +6213,46 @@ mod tests {
         );
     }
 
+    /// A caller namespace is argument syntax, so a malformed one is refused
+    /// before the project pointer is read and before any `git pull` or
+    /// catalog access. The store here would answer the no-mesh path otherwise;
+    /// the typed refusal proves the pull never started.
+    #[tokio::test]
+    async fn wire_pull_refuses_a_malformed_namespace_before_any_mesh_work() {
+        let project = scratch("wire-bad-ns");
+        let mock = std::sync::Arc::new(crate::guard::testkit::MockStore::new());
+        let store: std::sync::Arc<dyn VectorStore> = mock.clone();
+        // Padded and blank strings are supplied values, not "absent": each is
+        // refused before the project pointer, `git pull` or the catalog.
+        let refused = [
+            json!("team:proj"),
+            json!(" probe "),
+            json!(""),
+            json!("   "),
+            json!(["probe", " probe "]),
+            json!([""]),
+        ];
+        for namespace in refused {
+            let out = handle_mesh_pull(
+                &json!({
+                    "project_root": project.display().to_string(),
+                    "namespace": namespace,
+                }),
+                store.clone(),
+                emb(),
+            )
+            .await;
+            assert!(out.starts_with("ERROR [NAMESPACE]"), "{namespace}: {out}");
+        }
+        assert_eq!(
+            mock.list_namespaces_calls(),
+            0,
+            "a refused namespace must not consult the catalog"
+        );
+        assert_eq!(mock.get_calls(), 0, "a refused pull must not read rows");
+        assert_eq!(mock.upsert_calls(), 0, "a refused pull must not write rows");
+    }
+
     // ---- slice 6: lifecycle gate + concurrent merge table ----------------
     //
     // The merge table is `docs/…/2026-10-10-synaptic-mesh-design.md`
@@ -5911,11 +6287,15 @@ mod tests {
 
             relationships: vec![],
             update_id: Uuid::new_v4(),
+            bus_seq: None,
+            bus_generation: None,
+            applied_origins: Default::default(),
             origin_mesh_epoch: 1,
             trust: Trust::Untrusted,
             signature: None,
             signer_did: None,
             public_key: None,
+            signature_scheme: None,
             patch: None,
         }
     }
@@ -6494,11 +6874,15 @@ mod tests {
 
             relationships: vec![],
             update_id: Uuid::new_v4(),
+            bus_seq: None,
+            bus_generation: None,
+            applied_origins: Default::default(),
             origin_mesh_epoch: 1,
             trust: Trust::Untrusted,
             signature: None,
             signer_did: None,
             public_key: None,
+            signature_scheme: None,
             patch: None,
         };
 
@@ -6631,11 +7015,15 @@ mod tests {
 
             relationships: vec![],
             update_id: Uuid::new_v4(),
+            bus_seq: None,
+            bus_generation: None,
+            applied_origins: Default::default(),
             origin_mesh_epoch: 1,
             trust: Trust::Untrusted,
             signature: None,
             signer_did: None,
             public_key: None,
+            signature_scheme: None,
             patch: None,
         };
 
@@ -6734,11 +7122,15 @@ mod tests {
 
             relationships: vec![],
             update_id: Uuid::new_v4(),
+            bus_seq: None,
+            bus_generation: None,
+            applied_origins: Default::default(),
             origin_mesh_epoch: 1,
             trust: Trust::Untrusted,
             signature: None,
             signer_did: None,
             public_key: None,
+            signature_scheme: None,
             patch: None,
         };
 
@@ -7358,6 +7750,201 @@ mod tests {
             (local2, imported2),
             (0, 0),
             "idempotent: nothing left to classify"
+        );
+    }
+
+    /// Import's git plumbing is the shared bounded funnel, not a private
+    /// copy: a hung git must fail here too, fast, naming the bound.
+    #[cfg(unix)]
+    #[test]
+    fn current_head_is_bounded_by_the_shared_git_timeout() {
+        use crate::synaptic_mesh::storage::git_test_support::{
+            assert_reaped, read_pid, EnvRestore, GitShim,
+        };
+        use std::time::{Duration, Instant};
+
+        let _env = crate::daemon::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let root = std::env::temp_dir().join(format!(
+            "neurostrata-mesh-import-hang-{}-{}",
+            std::process::id(),
+            Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let pid_file = root.join("git.pid");
+        let shim = GitShim::install("import-hang", &pid_file);
+        let _path = shim.activate();
+        let _timeout = EnvRestore::set("NEUROSTRATA_GIT_TIMEOUT_SECS", "1");
+        std::fs::write(root.join(".hang-git"), b"").unwrap();
+
+        let started = Instant::now();
+        let err = current_head(&root).expect_err("a hung git must surface as an error");
+        let elapsed = started.elapsed();
+        let msg = format!("{err:#}");
+
+        use crate::synaptic_mesh::storage::GIT_WORST_CASE_OVERHEAD_MS;
+        // Worst legitimate path through the shared funnel: the configured 1s
+        // bound plus `GIT_WORST_CASE_OVERHEAD_MS` (term grace, reap bound,
+        // both streams' EOF wait + rendezvous + probe-quiet). 7s leaves
+        // scheduling margin under load (#4823145909).
+        const INDEPENDENT_TIMEOUT_CEILING_MS: u64 = 8_000;
+        assert!(
+            1_000 + GIT_WORST_CASE_OVERHEAD_MS + 2_000 <= INDEPENDENT_TIMEOUT_CEILING_MS,
+            "derived budget must remain within the independent ceiling (K17)"
+        );
+        assert!(
+            elapsed < Duration::from_millis(INDEPENDENT_TIMEOUT_CEILING_MS),
+            "the bound must fire fast, took {elapsed:?}"
+        );
+        assert!(
+            msg.contains("timed out after 1s"),
+            "the shared funnel's timeout error must surface, got: {msg}"
+        );
+        assert_reaped(read_pid(&pid_file));
+    }
+
+    /// A failed `git ls-files` listing must abort the bundle scan, not be
+    /// treated as an empty bundle list: `apply_changed` advances the
+    /// accepted-head cursor at the end of a pass, so a swallowed listing
+    /// failure would skip bundle-only records permanently once a later
+    /// commit removes the bundle.
+    #[cfg(unix)]
+    #[test]
+    fn bundle_scan_propagates_ls_files_failure() {
+        use crate::synaptic_mesh::storage::git_test_support::{EnvRestore, GitShim};
+
+        let _env = crate::daemon::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let root = std::env::temp_dir().join(format!(
+            "neurostrata-mesh-bundle-scan-hang-{}-{}",
+            std::process::id(),
+            Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(root.join("bundles")).unwrap();
+        std::fs::write(root.join("bundles").join("x.bundle.zst"), b"placeholder").unwrap();
+        let pid_file = root.join("git.pid");
+        let shim = GitShim::install("bundle-scan-hang", &pid_file);
+        let _path = shim.activate();
+        let _timeout = EnvRestore::set("NEUROSTRATA_GIT_TIMEOUT_SECS", "1");
+        std::fs::write(root.join(".hang-git"), b"").unwrap();
+
+        let err = scan_bundles_and_patches(&root)
+            .expect_err("a timed-out ls-files must fail the scan, not empty it");
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("ls-files"),
+            "the error must name the failed listing, got: {msg}"
+        );
+        assert!(
+            msg.contains("timed out after 1s"),
+            "the shared funnel's timeout error must surface, got: {msg}"
+        );
+    }
+
+    /// #482 end-to-end: a failed ls-files listing must fail the apply pass and
+    /// must NOT advance the accepted-head cursor (withhold-cursor alternative
+    /// rejected: would skip bundle-only records permanently).
+    #[cfg(unix)]
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn apply_changed_does_not_advance_cursor_when_bundle_ls_files_fails() {
+        use crate::synaptic_mesh::storage::git_test_support::{EnvRestore, GitShim};
+
+        let _env = crate::daemon::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let (base, mesh) = mesh_with_commit("cursor-pin");
+        let mesh_id = mesh.manifest().mesh_id.to_string();
+        // Create an initial commit so HEAD exists, then pin cursor to it.
+        let base_id = Uuid::new_v4();
+        let base_rec = simple_rule(base_id, "baseline");
+        commit_record_json(
+            &mesh,
+            "probe",
+            "memories",
+            &base_id.to_string(),
+            &serde_json::to_string(&base_rec).unwrap(),
+        );
+        let head = current_head(mesh.root()).unwrap().unwrap();
+        // Pin cursor to current head so changed_paths uses diff (not ls-files).
+        write_cursor(mesh.root(), &mesh_id, &head).unwrap();
+        // Add a new commit after cursor so apply_changed has work to do.
+        // Cover BOTH delivery routes (K16): a committed .json record and a
+        // bundle-only record. The retry below proves neither route loses data
+        // when the cursor is withheld after a failed bundle listing.
+        let id = Uuid::new_v4();
+        let rec: MeshRecord = serde_json::from_value(simple_rule(id, "cursor pin record")).unwrap();
+        commit_record_json(
+            &mesh,
+            "probe",
+            "memories",
+            &id.to_string(),
+            &serde_json::to_string(&rec).unwrap(),
+        );
+        let bundle_id = Uuid::new_v4();
+        let bundle_rec: MeshRecord =
+            serde_json::from_value(simple_rule(bundle_id, "cursor pin bundle record")).unwrap();
+        crate::synaptic_mesh::worker::write_compressed_bundle(
+            &mesh.root().join("bundles"),
+            "pending",
+            &[bundle_rec],
+        )
+        .expect("pending bundle writes");
+        mesh.commit_all("pending bundle+json", "node-peer-1")
+            .unwrap();
+        force_track_bundle(&mesh, "bundles/pending.bundle.zst");
+
+        let pid_file = base.join("git.pid");
+        let shim = GitShim::install("cursor-pin-ls", &pid_file);
+        let _path = shim.activate();
+        let _timeout = EnvRestore::set("NEUROSTRATA_GIT_TIMEOUT_SECS", "1");
+        // `scan_bundles_and_patches` skips its `git ls-files` probe entirely
+        // when `bundles/` is absent, so the hang below would never fire and the
+        // expected failure path would not be exercised. Create the dir so the
+        // ls-files failure is the actual abort reason.
+        std::fs::create_dir_all(mesh.root().join("bundles")).unwrap();
+        // Only hang ls-files (bundle scan); diff/rev-parse still work.
+        std::fs::write(mesh.root().join(".hang-ls-files-git"), b"").unwrap();
+
+        let store = fresh_store("cursor-pin").await;
+        let err = apply_changed(&mesh, &["probe".to_string()], store, emb())
+            .await
+            .expect_err("ls-files failure must abort apply_changed");
+        let msg = format!("{err:#}");
+        assert!(msg.contains("ls-files"), "error must name ls-files: {msg}");
+
+        let cursor_after = load_cursor(mesh.root(), &mesh_id);
+        assert_eq!(
+            cursor_after.as_deref(),
+            Some(head.as_str()),
+            "cursor must not advance past a failed bundle listing (#482)"
+        );
+
+        // #482 recovery: once the bundle listing is healthy again, a retry
+        // must apply the pending record and accept the new head, proving the
+        // withheld cursor lost nothing.
+        std::fs::remove_file(mesh.root().join(".hang-ls-files-git")).unwrap();
+        let new_head = current_head(mesh.root()).unwrap().unwrap();
+        let store = fresh_store("cursor-pin-retry").await;
+        let report = apply_changed(&mesh, &["probe".to_string()], store, emb())
+            .await
+            .expect("a healthy bundle listing must let the retry apply");
+        assert!(
+            report.applied_ids.contains(&id.to_string()),
+            "the committed .json record pending behind the failed listing must be recovered on retry (K16), \
+             report: {report:?}"
+        );
+        assert!(
+            report.applied_ids.contains(&bundle_id.to_string()),
+            "the bundle-only record pending behind the failed listing must be recovered on retry (K16), \
+             report: {report:?}"
+        );
+        assert_eq!(
+            load_cursor(mesh.root(), &mesh_id).as_deref(),
+            Some(new_head.as_str()),
+            "cursor must advance once the retry succeeds (#482)"
         );
     }
 }

@@ -2001,7 +2001,17 @@ pub async fn stage_action(
                     effect_idx,
                     now_ts,
                 )[..12];
-                let after_row_id = format!("twin-{twin_id}-v{after_version}-{hash_suffix}");
+                let after_version_token = after_version.to_string();
+                let after_row_id = crate::domain::generated_id(
+                    &format!("twin-{twin_id}-v{after_version}-{hash_suffix}"),
+                    &[
+                        "twin",
+                        &eval.namespace,
+                        &twin_id,
+                        &after_version_token,
+                        hash_suffix,
+                    ],
+                );
                 seen_expected_rows.insert(after_row_id.clone());
                 expected_heads.push(ExpectedHead::AbsentOrInactive {
                     row_id: after_row_id.clone(),
@@ -2369,6 +2379,25 @@ pub async fn stage_action(
                     });
                     continue;
                 };
+                // A staged follow-up is parked state owned by its parent's
+                // completion. An action that reopened it could be deleted by a
+                // parent rollback while its receipt stayed live, and an older
+                // daemon could claim the child before the parent committed.
+                let staged = target_rec
+                    .payload
+                    .metadata
+                    .get("task")
+                    .and_then(|t| t.get("follow_up_staged"))
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(false);
+                if staged {
+                    submission_failures.push(ActionSubmissionFailure {
+                        code: "staged_follow_up".to_string(),
+                        target: effect_target.clone(),
+                        message: "a staged follow-up cannot be transitioned until its parent completion commits".to_string(),
+                    });
+                    continue;
+                }
                 record_expected_active_row(
                     &mut expected_heads,
                     &mut seen_expected_rows,
@@ -2641,11 +2670,52 @@ pub async fn validate_action(
     }
 }
 
+/// Test-only signal: incremented immediately before apply_action takes the
+/// per-task locks, so a regression can prove it actually reached the lock
+/// rather than merely being slow during evaluation.
+#[cfg(test)]
+static TASK_LOCK_REACHED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 pub async fn apply_action(
     store: &crate::store::ladybug::LadybugStore,
     invocation: &ActionInvocation,
     embedder: &dyn crate::traits::Embedder,
 ) -> Result<ActionApplyOutcome, ActionError> {
+    // Handlers hold the per-task lock across their load -> save sequence. Take
+    // the same locks here, in id order, across evaluate -> stage -> commit so
+    // a handler cannot save a stale payload over a committed action's status
+    // or history. The target ids are known from the caller's named parameters
+    // before the read-only evaluation, so the lock is held for the whole
+    // window in which a stale load could race the commit.
+    let mut task_ids = std::collections::BTreeSet::new();
+    {
+        let mut ont = store.get_ontology(&invocation.namespace);
+        if !ont.action_types.contains_key(&invocation.slug) {
+            store.refresh_ontology(&invocation.namespace).await;
+            ont = store.get_ontology(&invocation.namespace);
+        }
+        if let Some(definition) = ont.action_types.get(&invocation.slug) {
+            for effect in &definition.effects {
+                if let ActionEffectTemplate::TransitionTask { target_param, .. } = effect {
+                    if let Some(serde_json::Value::String(id)) = invocation.params.get(target_param)
+                    {
+                        task_ids.insert(id.clone());
+                    }
+                }
+            }
+        }
+    }
+    let mut locks = Vec::new();
+    for id in &task_ids {
+        locks.push(crate::task::claim_lock(id));
+    }
+    #[cfg(test)]
+    TASK_LOCK_REACHED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let mut _held = Vec::with_capacity(locks.len());
+    for lock in &locks {
+        _held.push(lock.lock().await);
+    }
+
     let eval = evaluate_action(store, invocation).await?;
     if !eval.submission_failures.is_empty() {
         return Ok(ActionApplyOutcome::Rejected {
@@ -2779,6 +2849,22 @@ pub async fn revert_action(
 
     let active_receipt = ActionReceiptPayload::from_payload(&active_receipt_payload)
         .map_err(ActionError::Storage)?;
+
+    // Task handlers hold the per-task lock across load -> save. Revert takes
+    // the same locks across its read -> stage -> commit sequence, so a handler
+    // cannot save a stale payload over the restored status and history.
+    let mut task_ids = std::collections::BTreeSet::new();
+    for delta in &active_receipt.task_deltas {
+        task_ids.insert(delta.task_id.clone());
+    }
+    let mut locks = Vec::with_capacity(task_ids.len());
+    for id in &task_ids {
+        locks.push(crate::task::claim_lock(id));
+    }
+    let mut _held = Vec::with_capacity(locks.len());
+    for lock in &locks {
+        _held.push(lock.lock().await);
+    }
 
     let receipt_state = if active_receipt.reverted_by_receipt_id.is_some()
         || active_receipt.reverted_at.is_some()
@@ -3102,8 +3188,18 @@ pub async fn revert_action(
                 })?;
 
                 let next_version = head_version + 1;
-                let restored_row_id =
-                    format!("twin-{twin_id}-v{next_version}-rev-{}", &step_hash[..12]);
+                let step_suffix = format!("rev-{}", &step_hash[..12]);
+                let next_version_token = next_version.to_string();
+                let restored_row_id = crate::domain::generated_id(
+                    &format!("twin-{twin_id}-v{next_version}-{step_suffix}"),
+                    &[
+                        "twin",
+                        &invocation.namespace,
+                        &twin_id,
+                        &next_version_token,
+                        &step_suffix,
+                    ],
+                );
                 if seen_expected_rows.insert(restored_row_id.clone()) {
                     expected_heads.push(ExpectedHead::AbsentOrInactive {
                         row_id: restored_row_id.clone(),
@@ -3955,7 +4051,21 @@ pub async fn define_action(
         .embed(&content)
         .await
         .map_err(|e| ActionError::Storage(format!("embedding failed: {e}")))?;
-    let row_id = format!("action-type-{}-{}", definition.slug, uuid::Uuid::new_v4());
+    // A valid 80-character kebab slug pushes the readable spelling past DR-2's
+    // 128-character cap, so compose the id through `generated_id`: a raw id
+    // that is already a legal bare id stays byte-identical (existing rows keep
+    // their identity), while an overlong one is hashed from the logical tuple.
+    let suffix = uuid::Uuid::new_v4().to_string();
+    let raw_row_id = format!("action-type-{}-{}", definition.slug, suffix);
+    let row_id = crate::domain::generated_id(
+        &raw_row_id,
+        &[
+            "action_type",
+            namespace,
+            definition.slug.as_str(),
+            suffix.as_str(),
+        ],
+    );
 
     store
         .init(namespace)
@@ -5266,6 +5376,165 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn twin_id_with_a_space_stages_and_reverts_dr2_valid_physical_ids() {
+        let tmp = std::env::temp_dir().join(format!("ns-action-twin-space-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let store = crate::store::ladybug::LadybugStore::for_testing(&tmp, 4).expect("store");
+        let ns = "ns-twin-space";
+        store.init(ns).await.unwrap();
+
+        store
+            .upsert(
+                ns,
+                "twin-row-1",
+                vec![0.1; 4],
+                MemoryPayload {
+                    content: "Digital twin 'boiler room' v1".to_string(),
+                    user_id: "alice".to_string(),
+                    memory_type: "digital_twin".to_string(),
+                    agent_name: None,
+                    location: "".to_string(),
+                    location_lines: "".to_string(),
+                    metadata: json!({
+                        "twin": {
+                            "id": "boiler room",
+                            "version": 1,
+                            "schema_id": "boiler-schema",
+                            "variables": { "temperature": 65.0 }
+                        }
+                    }),
+                },
+            )
+            .await
+            .unwrap();
+
+        store
+            .upsert(
+                ns,
+                "act-set-temp",
+                vec![0.1; 4],
+                MemoryPayload {
+                    content: "Action: set-temp".to_string(),
+                    user_id: "alice".to_string(),
+                    memory_type: "action_type".to_string(),
+                    agent_name: None,
+                    location: "".to_string(),
+                    location_lines: "".to_string(),
+                    metadata: json!({
+                        "action_type": {
+                            "slug": "set-temp",
+                            "title": "Set Temp",
+                            "description": "Sets twin temperature",
+                            "required_role": "editor",
+                            "parameters": {
+                                "twin_id": {
+                                    "param_type": "twin_id",
+                                    "required": true,
+                                    "target_memory_type": "digital_twin",
+                                    "target_schema_id": "boiler-schema"
+                                },
+                                "temp": { "param_type": "f64", "required": true }
+                            },
+                            "submission_criteria": [],
+                            "effects": [
+                                {
+                                    "op": "set_twin_state",
+                                    "twin_param": "twin_id",
+                                    "merge": true,
+                                    "variables_from_params": { "temperature": "temp" }
+                                }
+                            ]
+                        }
+                    }),
+                },
+            )
+            .await
+            .unwrap();
+
+        let applied = apply_action(
+            &store,
+            &ActionInvocation {
+                namespace: ns.to_string(),
+                slug: "set-temp".to_string(),
+                security: ActionSecurityContext {
+                    authenticated_principal: "alice".to_string(),
+                    requested_principal: None,
+                },
+                params: BTreeMap::from([
+                    ("twin_id".to_string(), json!("boiler room")),
+                    ("temp".to_string(), json!(55.0)),
+                ]),
+            },
+            &DummyActionEmbedder,
+        )
+        .await
+        .expect("apply");
+        let receipt = applied.receipt().expect("applied receipt").clone();
+        assert_eq!(receipt.twin_deltas.len(), 1);
+        assert_eq!(receipt.twin_deltas[0].twin_id, "boiler room");
+        let after_id = receipt.twin_deltas[0].after_row_id.clone();
+        assert!(
+            crate::domain::validate_id(&after_id).is_ok(),
+            "physical twin id must validate: {after_id}"
+        );
+        assert!(after_id.chars().count() <= crate::domain::MAX_ID_CHARS);
+        assert!(
+            after_id.starts_with(crate::domain::GENERATED_ID_PREFIX),
+            "a spaced twin id must use the hashed fallback: {after_id}"
+        );
+        for id in &receipt.created_ids {
+            assert!(
+                crate::domain::validate_id(id).is_ok(),
+                "created row id must validate: {id}"
+            );
+        }
+        assert!(
+            store.get(ns, &after_id).await.unwrap().is_some(),
+            "applied twin row must be persisted under the valid id"
+        );
+
+        let reverted = revert_action(
+            &store,
+            &RevertInvocation {
+                namespace: ns.to_string(),
+                receipt_id: receipt.receipt_id.clone(),
+                security: ActionSecurityContext {
+                    authenticated_principal: "alice".to_string(),
+                    requested_principal: None,
+                },
+                force: false,
+            },
+            &DummyActionEmbedder,
+        )
+        .await
+        .expect("revert");
+        let restored_id = reverted.revert_receipt.twin_deltas[0].after_row_id.clone();
+        assert_eq!(
+            reverted.revert_receipt.twin_deltas[0].twin_id, "boiler room",
+            "logical twin id must stay unchanged"
+        );
+        assert!(
+            crate::domain::validate_id(&restored_id).is_ok(),
+            "restored twin id must validate: {restored_id}"
+        );
+        assert!(
+            restored_id.starts_with(crate::domain::GENERATED_ID_PREFIX),
+            "a spaced twin id must use the hashed fallback on revert: {restored_id}"
+        );
+        for id in &reverted.revert_receipt.created_ids {
+            assert!(
+                crate::domain::validate_id(id).is_ok(),
+                "revert-created row id must validate: {id}"
+            );
+        }
+        assert!(
+            store.get(ns, &restored_id).await.unwrap().is_some(),
+            "restored twin row must be persisted under the valid id"
+        );
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
     async fn supersede_and_upsert_capture_full_before_images_and_created_ids() {
         let tmp = std::env::temp_dir().join(format!("ns-action-stage-sup-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&tmp);
@@ -5683,6 +5952,408 @@ mod tests {
         assert_eq!(
             history[0]["note"],
             json!("Blocked on upstream valve maintenance")
+        );
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn link_edge_applies_to_a_legacy_bare_path_row_without_minting_a_new_one() {
+        let tmp =
+            std::env::temp_dir().join(format!("ns-action-legacy-edge-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let store = crate::store::ladybug::LadybugStore::for_testing(&tmp, 4).expect("store");
+        let ns = "ns-legacy-edge";
+        store.init(ns).await.unwrap();
+
+        // An earlier release stored this row under a bare file path. `upsert`
+        // refuses that spelling now, so seed it exactly as that release left
+        // it: straight into the engine.
+        let metadata = json!({"domain": "ops"}).to_string();
+        let seed = format!(
+            "CREATE (:Memory {{id: '{}', namespace: '{}', content: '{}', user_id: 'alice', memory_type: 'fact', agent_name: '', location: '{}', location_lines: '', metadata: '{}'}})",
+            crate::store::ladybug::escape_ladybug_string("src/lib.rs"),
+            crate::store::ladybug::escape_ladybug_string(ns),
+            crate::store::ladybug::escape_ladybug_string("Legacy file row"),
+            crate::store::ladybug::escape_ladybug_string("src/lib.rs"),
+            crate::store::ladybug::escape_ladybug_string(&metadata),
+        );
+        store
+            .with_conn(move |conn| {
+                conn.query(&seed)?;
+                Ok(())
+            })
+            .await
+            .expect("seed the legacy bare-path row");
+
+        store
+            .upsert(
+                ns,
+                "rule-1",
+                vec![0.1; 4],
+                MemoryPayload {
+                    content: "Rule 1".to_string(),
+                    user_id: "alice".to_string(),
+                    memory_type: "rule".to_string(),
+                    agent_name: None,
+                    location: "".to_string(),
+                    location_lines: "".to_string(),
+                    metadata: json!({"domain": "ops", "source": "owner 2026-10-01"}),
+                },
+            )
+            .await
+            .unwrap();
+        store
+            .upsert(
+                ns,
+                "act-link-legacy-file",
+                vec![0.1; 4],
+                MemoryPayload {
+                    content: "Action: link-legacy-file".to_string(),
+                    user_id: "alice".to_string(),
+                    memory_type: "action_type".to_string(),
+                    agent_name: None,
+                    location: "".to_string(),
+                    location_lines: "".to_string(),
+                    metadata: json!({
+                        "action_type": {
+                            "slug": "link-legacy-file",
+                            "title": "Link Legacy File",
+                            "description": "Links a row an older release stored bare",
+                            "required_role": "editor",
+                            "parameters": {
+                                "rule_id": { "param_type": "memory_id", "required": true, "target_memory_type": "rule" },
+                                "file_id": { "param_type": "memory_id", "required": true, "target_memory_type": "fact" }
+                            },
+                            "submission_criteria": [],
+                            "effects": [
+                                {
+                                    "op": "link_edge",
+                                    "source_param": "rule_id",
+                                    "relation": "GOVERNS",
+                                    "target_param": "file_id"
+                                }
+                            ]
+                        }
+                    }),
+                },
+            )
+            .await
+            .unwrap();
+
+        // The batch validation sees this row only as an ExpectedHead::ActiveRow,
+        // an EdgeState endpoint and an edge_delta endpoint. Those are reads of an
+        // address that already exists, so the legacy spelling stays usable.
+        let outcome = apply_action(
+            &store,
+            &ActionInvocation {
+                namespace: ns.to_string(),
+                slug: "link-legacy-file".to_string(),
+                security: ActionSecurityContext {
+                    authenticated_principal: "alice".to_string(),
+                    requested_principal: None,
+                },
+                params: BTreeMap::from([
+                    ("rule_id".to_string(), json!("rule-1")),
+                    ("file_id".to_string(), json!("src/lib.rs")),
+                ]),
+            },
+            &DummyActionEmbedder,
+        )
+        .await
+        .expect("linking a legacy bare-path row must apply");
+        assert!(
+            matches!(outcome, ActionApplyOutcome::Applied { .. }),
+            "expected Applied, got {outcome:?}"
+        );
+
+        assert!(
+            store
+                .has_edge(ns, "rule-1", "GOVERNS", "src/lib.rs")
+                .await
+                .unwrap(),
+            "the edge lands on the legacy row"
+        );
+        let (legacy_rows, qualified_rows) = store
+            .with_conn(|conn| {
+                let count = |query: &str| -> anyhow::Result<usize> {
+                    let mut res = conn.query(query)?;
+                    let mut count = 0usize;
+                    while res.next().is_some() {
+                        count += 1;
+                    }
+                    Ok(count)
+                };
+                Ok((
+                    count("MATCH (m:Memory {id: 'src/lib.rs'}) RETURN m.id")?,
+                    count("MATCH (m:Memory {id: 'ns-legacy-edge::src/lib.rs'}) RETURN m.id")?,
+                ))
+            })
+            .await
+            .expect("count legacy spellings");
+        assert_eq!(legacy_rows, 1, "the legacy row was reused, not duplicated");
+        assert_eq!(
+            qualified_rows, 0,
+            "no qualified twin may be minted for a legacy read"
+        );
+        assert_eq!(
+            store
+                .get(ns, "src/lib.rs")
+                .await
+                .unwrap()
+                .expect("the legacy row survives")
+                .1
+                .content,
+            "Legacy file row"
+        );
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn supersede_memory_applies_to_a_legacy_file_path_row() {
+        let tmp = std::env::temp_dir().join(format!("ns-action-legacy-sup-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let store = crate::store::ladybug::LadybugStore::for_testing(&tmp, 4).expect("store");
+        let ns = "ns-legacy-supersede";
+        store.init(ns).await.unwrap();
+
+        // Seed the legacy row straight into the engine, as an earlier
+        // release left it (copying the link-edge test's seed pattern).
+        let metadata = json!({"domain": "ops"}).to_string();
+        let seed = format!(
+            "CREATE (:Memory {{id: '{}', namespace: '{}', content: '{}', user_id: 'alice', memory_type: 'fact', agent_name: '', location: '{}', location_lines: '', metadata: '{}'}})",
+            crate::store::ladybug::escape_ladybug_string("src/lib.rs"),
+            crate::store::ladybug::escape_ladybug_string(ns),
+            crate::store::ladybug::escape_ladybug_string("Legacy file row"),
+            crate::store::ladybug::escape_ladybug_string("src/lib.rs"),
+            crate::store::ladybug::escape_ladybug_string(&metadata),
+        );
+        store
+            .with_conn(move |conn| {
+                conn.query(&seed)?;
+                Ok(())
+            })
+            .await
+            .expect("seed the legacy bare-path row");
+
+        store
+            .upsert(
+                ns,
+                "act-supersede-legacy",
+                vec![0.1; 4],
+                MemoryPayload {
+                    content: "Action: supersede-legacy-file".to_string(),
+                    user_id: "alice".to_string(),
+                    memory_type: "action_type".to_string(),
+                    agent_name: None,
+                    location: "".to_string(),
+                    location_lines: "".to_string(),
+                    metadata: json!({
+                        "action_type": {
+                            "slug": "supersede-legacy-file",
+                            "title": "Supersede Legacy File",
+                            "description": "Supersedes a row an older release stored bare",
+                            "required_role": "editor",
+                            "parameters": {
+                                "file_id": { "param_type": "memory_id", "required": true, "target_memory_type": "fact" }
+                            },
+                            "submission_criteria": [],
+                            "effects": [
+                                {
+                                    "op": "supersede_memory",
+                                    "target_param": "file_id",
+                                    "new_content_template": "Replacement fact",
+                                    "metadata_patch": { "source": "action supersede-legacy-file" }
+                                }
+                            ]
+                        }
+                    }),
+                },
+            )
+            .await
+            .unwrap();
+
+        let outcome = apply_action(
+            &store,
+            &ActionInvocation {
+                namespace: ns.to_string(),
+                slug: "supersede-legacy-file".to_string(),
+                security: ActionSecurityContext {
+                    authenticated_principal: "alice".to_string(),
+                    requested_principal: None,
+                },
+                params: BTreeMap::from([("file_id".to_string(), json!("src/lib.rs"))]),
+            },
+            &DummyActionEmbedder,
+        )
+        .await
+        .expect("superseding a legacy bare-path row must apply");
+        assert!(
+            matches!(outcome, ActionApplyOutcome::Applied { .. }),
+            "expected Applied, got {outcome:?}"
+        );
+        let receipt = outcome.receipt().expect("applied receipt");
+        assert_eq!(receipt.superseded_pairs.len(), 1);
+        assert_eq!(receipt.superseded_pairs[0].before_id, "src/lib.rs");
+        let after_id = receipt.superseded_pairs[0].after_id.clone();
+        assert!(after_id.starts_with("act-sup-"), "after id: {after_id}");
+
+        let (_, retired) = store
+            .get(ns, "src/lib.rs")
+            .await
+            .unwrap()
+            .expect("the legacy row is retired in place");
+        assert_eq!(retired.metadata["superseded_by"], json!(after_id));
+        assert!(
+            retired.metadata.get("valid_to").is_some(),
+            "the legacy row is no longer active: {}",
+            retired.metadata
+        );
+        let (_, after) = store
+            .get(ns, &after_id)
+            .await
+            .unwrap()
+            .expect("the act-sup after-row exists");
+        assert_eq!(after.metadata["supersedes"], json!("src/lib.rs"));
+        let legacy_rows = store
+            .with_conn(|conn| {
+                let mut res = conn.query("MATCH (m:Memory {id: 'src/lib.rs'}) RETURN m.id")?;
+                let mut count = 0usize;
+                while res.next().is_some() {
+                    count += 1;
+                }
+                Ok(count)
+            })
+            .await
+            .expect("count legacy spellings");
+        assert_eq!(legacy_rows, 1, "exactly one row carries the legacy id");
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn transition_task_applies_to_a_legacy_id_task_row() {
+        let tmp =
+            std::env::temp_dir().join(format!("ns-action-legacy-task-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let store = crate::store::ladybug::LadybugStore::for_testing(&tmp, 4).expect("store");
+        let ns = "ns-legacy-transition";
+        store.init(ns).await.unwrap();
+
+        let metadata = json!({
+            "task": {
+                "title": "Legacy task",
+                "status": "open",
+                "priority": 1,
+                "created_at": 1700000000,
+                "updated_at": 1700000000,
+                "history": []
+            }
+        })
+        .to_string();
+        let seed = format!(
+            "CREATE (:Memory {{id: '{}', namespace: '{}', content: '{}', user_id: 'alice', memory_type: 'task', agent_name: '', location: '', location_lines: '', metadata: '{}'}})",
+            crate::store::ladybug::escape_ladybug_string("src/task-1.rs"),
+            crate::store::ladybug::escape_ladybug_string(ns),
+            crate::store::ladybug::escape_ladybug_string("Legacy task row"),
+            crate::store::ladybug::escape_ladybug_string(&metadata),
+        );
+        store
+            .with_conn(move |conn| {
+                conn.query(&seed)?;
+                Ok(())
+            })
+            .await
+            .expect("seed the legacy task row");
+
+        store
+            .upsert(
+                ns,
+                "act-transition-legacy",
+                vec![0.1; 4],
+                MemoryPayload {
+                    content: "Action: transition-legacy-task".to_string(),
+                    user_id: "alice".to_string(),
+                    memory_type: "action_type".to_string(),
+                    agent_name: None,
+                    location: "".to_string(),
+                    location_lines: "".to_string(),
+                    metadata: json!({
+                        "action_type": {
+                            "slug": "transition-legacy-task",
+                            "title": "Transition Legacy Task",
+                            "description": "Transitions a task an older release stored bare",
+                            "required_role": "editor",
+                            "parameters": {
+                                "task_id": { "param_type": "memory_id", "required": true, "target_memory_type": "task" }
+                            },
+                            "submission_criteria": [],
+                            "effects": [
+                                {
+                                    "op": "transition_task",
+                                    "target_param": "task_id",
+                                    "new_status": "in_progress",
+                                    "note_template": "Started work"
+                                }
+                            ]
+                        }
+                    }),
+                },
+            )
+            .await
+            .unwrap();
+
+        let outcome = apply_action(
+            &store,
+            &ActionInvocation {
+                namespace: ns.to_string(),
+                slug: "transition-legacy-task".to_string(),
+                security: ActionSecurityContext {
+                    authenticated_principal: "alice".to_string(),
+                    requested_principal: None,
+                },
+                params: BTreeMap::from([("task_id".to_string(), json!("src/task-1.rs"))]),
+            },
+            &DummyActionEmbedder,
+        )
+        .await
+        .expect("transitioning a legacy task row must apply");
+        assert!(
+            matches!(outcome, ActionApplyOutcome::Applied { .. }),
+            "expected Applied, got {outcome:?}"
+        );
+
+        let (_, task) = store
+            .get(ns, "src/task-1.rs")
+            .await
+            .unwrap()
+            .expect("the task row stays under its legacy id");
+        assert_eq!(task.metadata["task"]["status"], json!("in_progress"));
+        let history = task.metadata["task"]["history"]
+            .as_array()
+            .expect("history array");
+        assert_eq!(history.len(), 1, "one history entry is appended");
+        let (legacy_rows, qualified_rows) = store
+            .with_conn(|conn| {
+                let count = |query: &str| -> anyhow::Result<usize> {
+                    let mut res = conn.query(query)?;
+                    let mut count = 0usize;
+                    while res.next().is_some() {
+                        count += 1;
+                    }
+                    Ok(count)
+                };
+                Ok((
+                    count("MATCH (m:Memory {id: 'src/task-1.rs'}) RETURN m.id")?,
+                    count(
+                        "MATCH (m:Memory {id: 'ns-legacy-transition::src/task-1.rs'}) RETURN m.id",
+                    )?,
+                ))
+            })
+            .await
+            .expect("count legacy spellings");
+        assert_eq!(legacy_rows, 1, "the task row was updated, not duplicated");
+        assert_eq!(
+            qualified_rows, 0,
+            "no row may be minted under another spelling"
         );
         let _ = std::fs::remove_dir_all(&tmp);
     }
@@ -7549,6 +8220,85 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn define_action_bounds_the_stored_id_for_an_eighty_character_slug() {
+        let tmp =
+            std::env::temp_dir().join(format!("ns-action-bounded-slug-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let store = crate::store::ladybug::LadybugStore::for_testing(&tmp, 4).expect("store");
+        store.init("ns-bounded-slug").await.unwrap();
+
+        // 80 kebab characters is still a legal slug, but the readable
+        // "action-type-<slug>-<uuid>" spelling lands at 129 characters, one
+        // past DR-2's cap. The id must be bounded without losing the slug.
+        let slug = "a".repeat(80);
+        assert!(
+            is_canonical_kebab_slug(&slug),
+            "the fixture slug must be legal"
+        );
+        let readable_len = format!("action-type-{slug}-{}", uuid::Uuid::new_v4())
+            .chars()
+            .count();
+        assert!(
+            readable_len > crate::domain::MAX_ID_CHARS,
+            "the fixture must exercise the overlong spelling: {readable_len}"
+        );
+
+        let definition = json!({
+            "slug": slug,
+            "title": "Eighty Character Slug",
+            "description": "Proves the stored id stays inside the DR-2 cap",
+            "required_role": "editor",
+            "parameters": {},
+            "submission_criteria": [],
+            "effects": [
+                {
+                    "op": "upsert_memory",
+                    "memory_type": "fact",
+                    "content_template": "ok",
+                    "metadata_template": { "domain": "ops" }
+                }
+            ]
+        });
+        let outcome = define_action(
+            &store,
+            "ns-bounded-slug",
+            &ActionSecurityContext {
+                authenticated_principal: "alice".to_string(),
+                requested_principal: None,
+            },
+            &definition,
+            &DummyActionEmbedder,
+        )
+        .await
+        .expect("an 80-character slug is a legal definition");
+
+        assert_eq!(outcome.slug, slug, "the logical slug is unchanged");
+        assert!(
+            !outcome.id.contains(&slug),
+            "an overlong readable spelling must be hashed: {}",
+            outcome.id
+        );
+        crate::domain::validate_id(&outcome.id).expect("the stored id is DR-2 valid");
+        assert!(
+            outcome.id.chars().count() <= crate::domain::MAX_ID_CHARS,
+            "the stored id is bounded: {}",
+            outcome.id
+        );
+
+        let (_, payload) = store
+            .get("ns-bounded-slug", &outcome.id)
+            .await
+            .unwrap()
+            .expect("the definition row is stored under the returned id");
+        assert_eq!(
+            payload.metadata["action_type"]["slug"],
+            json!(slug),
+            "the stored row keeps the full slug"
+        );
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
     async fn revert_multi_effect_set_twin_state_on_same_twin_chains_through_staged_state() {
         let tmp = std::env::temp_dir().join(format!(
             "ns-action-multi-twin-revert-{}",
@@ -7845,7 +8595,10 @@ mod tests {
             .iter()
             .map(|d| (d.before_status.as_str(), d.after_status.as_str()))
             .collect();
-        assert_eq!(statuses, vec![("blocked", "in_progress"), ("in_progress", "open")]);
+        assert_eq!(
+            statuses,
+            vec![("blocked", "in_progress"), ("in_progress", "open")]
+        );
 
         let (_, reverted_task) = store.get(ns, "task-1").await.unwrap().unwrap();
         assert_eq!(reverted_task.metadata["task"]["status"], json!("open"));
@@ -7866,7 +8619,10 @@ mod tests {
         )
         .await
         .expect("re-apply two-step-task");
-        let stale_receipt_id = apply_again.receipt_id().expect("applied receipt").to_string();
+        let stale_receipt_id = apply_again
+            .receipt_id()
+            .expect("applied receipt")
+            .to_string();
 
         store
             .upsert(
@@ -8415,6 +9171,139 @@ mod tests {
         .expect("legacy raw row and raw receipt must revert cleanly");
         assert!(!rev.forced);
 
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// A TransitionTask must not commit while a task handler holds the row's
+    /// lock: otherwise a handler's stale load could be saved over the action's
+    /// status and history. Both sides now take the same per-task lock.
+    #[tokio::test]
+    async fn action_transition_shares_the_task_lock_with_handlers() {
+        let tmp = std::env::temp_dir().join(format!("ns-action-lock-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let store = crate::store::ladybug::LadybugStore::for_testing(&tmp, 4).expect("store");
+        let ns = "ns-action-lock";
+        store.init(ns).await.unwrap();
+
+        store
+            .upsert(
+                ns,
+                "task-1",
+                vec![0.1; 4],
+                MemoryPayload {
+                    content: "Task 1".to_string(),
+                    user_id: "alice".to_string(),
+                    memory_type: "task".to_string(),
+                    agent_name: None,
+                    location: String::new(),
+                    location_lines: String::new(),
+                    metadata: json!({
+                        "task": {
+                            "title": "Task 1",
+                            "status": "open",
+                            "priority": 1,
+                            "created_at": 1700000000,
+                            "updated_at": 1700000000,
+                            "history": []
+                        }
+                    }),
+                },
+            )
+            .await
+            .unwrap();
+        store
+            .upsert(
+                ns,
+                "act-lock",
+                vec![0.1; 4],
+                MemoryPayload {
+                    content: "Action: lock-transition".to_string(),
+                    user_id: "alice".to_string(),
+                    memory_type: "action_type".to_string(),
+                    agent_name: None,
+                    location: String::new(),
+                    location_lines: String::new(),
+                    metadata: json!({
+                        "action_type": {
+                            "slug": "lock-transition",
+                            "title": "Lock Transition",
+                            "description": "Transitions a task for the lock regression",
+                            "required_role": "editor",
+                            "parameters": {
+                                "task_id": {
+                                    "param_type": "memory_id",
+                                    "required": true,
+                                    "target_memory_type": "task"
+                                },
+                                "reason": { "param_type": "string", "required": true }
+                            },
+                            "submission_criteria": [],
+                            "effects": [{
+                                "op": "transition_task",
+                                "target_param": "task_id",
+                                "new_status": "blocked",
+                                "note_template": "Blocked on {{reason}}"
+                            }]
+                        }
+                    }),
+                },
+            )
+            .await
+            .unwrap();
+
+        let inv = ActionInvocation {
+            namespace: ns.to_string(),
+            slug: "lock-transition".to_string(),
+            security: ActionSecurityContext {
+                authenticated_principal: "alice".to_string(),
+                requested_principal: None,
+            },
+            params: BTreeMap::from([
+                ("task_id".to_string(), json!("task-1")),
+                ("reason".to_string(), json!("upstream valve maintenance")),
+            ]),
+        };
+
+        // A handler holds the row lock across its load -> save window. The
+        // test waits for apply_action to signal that it reached the lock
+        // before checking it is blocked, so a slow evaluation cannot make a
+        // broken (unlocked) implementation look correct by timing out.
+        let task_lock = crate::task::claim_lock("task-1");
+        let guard = task_lock.lock().await;
+        let before = super::TASK_LOCK_REACHED.load(std::sync::atomic::Ordering::SeqCst);
+        let future = apply_action(&store, &inv, &DummyActionEmbedder);
+        tokio::pin!(future);
+        // The pinned future advances only when polled, so the wait has to
+        // drive it: select on the future while watching for the signal.
+        // (Yielding in a loop without polling it can never observe the
+        // signal -- it could only arrive from an unrelated test's
+        // apply_action call, which is how this test timed out in CI.)
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while super::TASK_LOCK_REACHED.load(std::sync::atomic::Ordering::SeqCst) <= before {
+                tokio::select! {
+                    _ = &mut future => {
+                        panic!("apply_action finished before reaching the task lock")
+                    }
+                    _ = tokio::time::sleep(std::time::Duration::from_millis(1)) => {}
+                }
+            }
+        })
+        .await
+        .expect("apply_action reached the shared task lock");
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(50), &mut future)
+                .await
+                .is_err(),
+            "the action is still blocked on the held task lock"
+        );
+        drop(guard);
+
+        let outcome = future
+            .await
+            .expect("the action commits once the handler releases the lock");
+        assert!(outcome.is_applied(), "{outcome:?}");
+        let (_, payload) = store.get(ns, "task-1").await.unwrap().unwrap();
+        assert_eq!(payload.metadata["task"]["status"], json!("blocked"));
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }
