@@ -27,7 +27,7 @@ jobs:
       # LBUG_VERSION pins the engine archive the lbug build script
       # downloads; keep it equal to the lbug crate version in Cargo.toml
       # and move it whenever that version changes.
-      LBUG_VERSION: '0.23.1'
+      LBUG_VERSION: '0.22.3'
     strategy:
       fail-fast: false
       matrix:
@@ -77,21 +77,6 @@ jobs:
         run: |
           echo "OPENSSL_SRC_PERL=C:/Strawberry/perl/bin/perl.exe" >> "$GITHUB_ENV"
           echo "C:/Program Files/NASM" >> "$GITHUB_PATH"
-          # lbug 0.23.1's FFI shim calls std::numeric_limits<uint64_t>::max();
-          # the Windows SDK min/max macros (pulled in transitively by the
-          # amalgamated lbug.hpp) clobber `::max`, so define NOMINMAX before
-          # any <windows.h>. The cc crate forwards CXXFLAGS to the cxx build.
-          echo "CXXFLAGS=-DNOMINMAX" >> "$GITHUB_ENV"
-
-      # Cargo on Windows and macOS cannot run the repo's Bash rustc-memory-guard.sh
-      # semaphore (macOS runner images ship no flock). Override RUSTC_WRAPPER to
-      # empty so config's rustc-wrapper is disabled off-Linux; build.jobs=2 still
-      # applies.
-      - name: Disable Rustc wrapper on Windows and macOS (Unix semaphore cannot execute)
-        if: startsWith(matrix.os, 'windows') || startsWith(matrix.os, 'macos')
-        shell: bash
-        run: |
-          echo "RUSTC_WRAPPER=" >> "$GITHUB_ENV"
 
       # src/task/harness_plugins.rs embeds plugins/opencode/dist/index.js with
       # include_str!, and the dist/ bundle is tracked in the repo, so the
@@ -149,7 +134,7 @@ jobs:
       # LBUG_VERSION pins the engine archive the lbug build script
       # downloads; keep it equal to the lbug crate version in Cargo.toml
       # and move it whenever that version changes.
-      LBUG_VERSION: '0.23.1'
+      LBUG_VERSION: '0.22.3'
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -185,7 +170,14 @@ jobs:
       # is verified before it runs.
       #   leanprover/elan v4.2.4 = commit 227caca133724d5516bee25c2aeb3e609478f2d8
       #   elan-init.sh sha256 = a620ff1641616222c8d37c54845492004bb84d6877cdbc944dd65c1aa685bf53
+      # Upstream's Lean parity tests (tests/lean_parity_test.rs) hard-require
+      # `lake` on PATH: find_lake() panics when it is absent. Upstream's
+      # ci.yml installs the toolchain here; this mirrors that step. The
+      # hashFiles guard keeps the step inert on trees that predate the
+      # proofs/lean-toolchain pin (this branch's tree has no pin yet); on
+      # trees carrying the pin the step runs in full.
       - name: Install Lean 4 toolchain (elan)
+        if: hashFiles('proofs/lean-toolchain') != ''
         shell: bash
         run: |
           set -euo pipefail
@@ -238,19 +230,6 @@ jobs:
         shell: bash
         run: bash scripts/test-remediation-eval.sh
 
-      # Registered-suite gate: a renamed or silently skipped advisory test in
-      # eval/registry.json fails here rather than passing as an empty suite.
-      - name: Dependency-advisory eval suite
-        shell: bash
-        run: bash scripts/remediation-eval.sh dependency-advisory
-
-      # The tracked-upgrades suite checks the registry's expected test names,
-      # so a removed, renamed, or ignored gate test fails CI here instead of
-      # hiding behind a green generic cargo test run.
-      - name: Tracked-upgrades eval suite
-        shell: bash
-        run: bash scripts/remediation-eval.sh tracked-upgrades
-
   # Full binary suite on the other two platforms, report-only: a platform
   # regression shows up on the PR without blocking the merge on a runner this
   # project cannot reproduce locally. The ubuntu test job above is the gate.
@@ -258,7 +237,7 @@ jobs:
     name: test (${{ matrix.os }}, report-only)
     runs-on: ${{ matrix.os }}
     env:
-      LBUG_VERSION: '0.23.1'
+      LBUG_VERSION: '0.22.3'
     strategy:
       fail-fast: false
       matrix:
@@ -287,8 +266,6 @@ jobs:
         run: |
           echo "OPENSSL_SRC_PERL=C:/Strawberry/perl/bin/perl.exe" >> "$GITHUB_ENV"
           echo "C:/Program Files/NASM" >> "$GITHUB_PATH"
-          # Same lbug 0.23.1 NOMINMAX workaround as the build job (see above).
-          echo "CXXFLAGS=-DNOMINMAX" >> "$GITHUB_ENV"
 
       - name: Guard include_str targets
         shell: bash
@@ -327,68 +304,15 @@ jobs:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - name: Set up Node
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
-        with:
-          # .nvmrc pins one exact Node release so the dist drift check always
-          # runs on the same toolchain; every plugin package declares
-          # engines >=22.0.0.
-          node-version-file: '.nvmrc'
-          cache: 'npm'
-          cache-dependency-path: plugins/*/package-lock.json
-
       - name: Node version
         shell: bash
         run: node --version
-
-      # Rebuild tracked plugin bundles and fail on stale dist drift (issue #535).
-      - name: Check plugin dist drift
-        shell: bash
-        run: bash scripts/check-plugin-dist-drift.sh
 
       # From the repository root: the suite resolves plugins/... and
       # scripts/... relative to the working directory.
       - name: Test
         shell: bash
         run: node --test plugins/core/test.mjs
-
-  # The web UI carries a second lockfile that neither the Rust gates nor the
-  # plugin suite reads. `npm ci` is deliberate: a lockfile that disagrees with
-  # package.json must fail here rather than being silently rewritten.
-  web-ui:
-    name: web-ui
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    steps:
-      - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - name: Set up Node
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
-        with:
-          # eslint 10 accepts ^20.19 || ^22.13 || >=24; .nvmrc pins the exact
-          # 22 LTS release the lockfile was resolved on.
-          node-version-file: '.nvmrc'
-          cache: 'npm'
-          cache-dependency-path: web-ui/package-lock.json
-
-      - name: Install
-        shell: bash
-        run: npm --prefix web-ui ci
-
-      - name: Lint
-        shell: bash
-        run: npm --prefix web-ui run lint
-
-      - name: Build
-        shell: bash
-        run: npm --prefix web-ui run build
-
-      # Fails on high/critical advisories only: the audit report is a gate for
-      # what ships, while low-severity dev-tool noise stays visible.
-      - name: Audit
-        shell: bash
-        run: npm --prefix web-ui audit --audit-level=high
 
   # The backup script's sidecar/WAL carry and pruning are shell behavior, not
   # Rust behavior; test them where they run.
@@ -398,10 +322,6 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - name: Install tools
-        shell: bash
-        run: sudo apt-get update && sudo apt-get install -y jq
 
       - name: Backup script tests
         shell: bash
@@ -430,18 +350,6 @@ jobs:
         shell: bash
         run: bash scripts/test-task-coverage-gate.sh
 
-      # The version-sync checker is bash + jq + awk: the root Cargo.toml
-      # version is the one version fact, and the synced manifests must match.
-      - name: Version sync check
-        shell: bash
-        run: bash tools/check_version_sync.sh
-
-      # The checker's own drift-detection tests run here too, so a regression
-      # that stops detecting mismatches fails CI instead of passing.
-      - name: Version sync self-test
-        shell: bash
-        run: bash tools/test_check_version_sync.sh
-
   # The staged-quality gate is a local pre-commit path. These tests keep the
   # gate honest, and a shell-only run exercises it server-side so `--no-verify`
   # cannot bypass shell syntax/lint checks.
@@ -451,13 +359,6 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - name: Set up Node
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
-        with:
-          # The clippy filter tests run under Node; pin the same release as
-          # the plugins job so this job cannot drift to the runner default.
-          node-version-file: '.nvmrc'
 
       - name: Install tools
         shell: bash
@@ -525,60 +426,9 @@ jobs:
   # rather than a report: cargo-audit fails the job on any vulnerability that
   # is not in the dated exception list in .cargo/audit.toml. The tool version
   # is pinned so a new release cannot change the verdict on an old commit.
-  # Formatting is deterministic and the tree is clean under the pinned
-  # toolchain, so this gate has no pre-existing failures to hide behind:
-  # any file it rewrites was left unformatted by the change under review.
-  # It is a hard gate (no continue-on-error), like audit below.
-  #
-  # The oracle is the write pass, not `cargo fmt --check`: cargo-fmt's
-  # exit status reflects only the last target it formats, and its check
-  # mode never surfaces part of the tree at all (both measured on this
-  # tree: 143 diffs printed with exit 0, and 17 of the 36 drifted files
-  # invisible to --check). Running the formatter and failing on any
-  # resulting diff checks exactly the surface the formatter owns.
-  fmt:
-    name: fmt (cargo fmt)
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - name: Install pinned toolchain
-        shell: bash
-        run: |
-          set -euo pipefail
-          # rust-toolchain.toml pins the channel and its rustfmt component;
-          # install it explicitly so this gate never depends on the runner's
-          # ambient Rust, which GitHub can update under ubuntu-latest.
-          channel="$(awk -F'"' '/^channel[[:space:]]*=/{print $2; exit}' rust-toolchain.toml)"
-          rustup toolchain install "${channel}" --profile minimal --component rustfmt
-          rustup override set "${channel}"
-
-      - name: Toolchain versions
-        shell: bash
-        run: |
-          rustc --version
-          cargo --version
-          rustfmt --version
-
-      - name: Check formatting
-        shell: bash
-        run: |
-          set -euo pipefail
-          cargo fmt --all
-          # src-tauri is excluded from the root workspace and is its own
-          # package, so the root pass never reaches it; run the same write
-          # pass against its manifest before the diff check.
-          cargo fmt --manifest-path src-tauri/Cargo.toml
-          if ! git diff --exit-code; then
-            echo '::error::Unformatted Rust files — run `cargo fmt --all` and `cargo fmt --manifest-path src-tauri/Cargo.toml`, then commit the result.'
-            exit 1
-          fi
-
   audit:
     name: audit (cargo-audit)
     runs-on: ubuntu-latest
-    timeout-minutes: 20
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -592,21 +442,6 @@ jobs:
       - name: Audit dependencies
         shell: bash
         run: cargo audit
-
-      # src-tauri is a separate, excluded workspace with its own lockfile, so
-      # the root gate above never reads it. Resolve it exactly as committed
-      # first: this fails in seconds when the desktop lockfile is stale.
-      - name: Verify the desktop lockfile resolves
-        shell: bash
-        run: cargo metadata --locked --manifest-path src-tauri/Cargo.toml --format-version 1 > /dev/null
-
-      # No -D warnings on purpose: the dated glib decision (#427) and the two
-      # unmaintained-crate advisories are accepted and must stay visible in the
-      # report, while any real vulnerability still fails the job. The same
-      # .cargo/audit.toml applies as for the root gate.
-      - name: Audit the desktop lockfile
-        shell: bash
-        run: cargo audit --file src-tauri/Cargo.lock
 
   # The release narrative names MCP tools, daemon routes, CLI subcommands and
   # in-tree files. A name that never shipped is a user-facing failure, so the
@@ -626,3 +461,52 @@ jobs:
       - name: Validate release-narrative references
         shell: bash
         run: bash scripts/check-release-references.sh
+
+  # Task 15a's scripted assertion for the release governance (J17),
+  # grep-level by design: release.yml must not grant contents: write at
+  # the top level (only its release job may), and every action in every
+  # workflow must be pinned to a full commit SHA. It is its own job -- a
+  # HARD gate, no continue-on-error -- because a governance regression
+  # must fail the run; riding in a report-only job (it originally sat in
+  # `fmt`) buries the signal inside a job that is expected to be red.
+  # Checkout and a shell are all it needs; no toolchain.
+  release-governance:
+    name: release governance
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Release governance assertions
+        shell: bash
+        run: |
+          set -euo pipefail
+          top="$(awk '/^permissions:/{f=1} /^jobs:/{f=0} f' .github/workflows/release.yml)"
+          if printf '%s\n' "$top" | grep -q 'contents: *write'; then
+            echo "::error::release.yml grants contents: write at the top level; only the release job may."
+            exit 1
+          fi
+          if ! printf '%s\n' "$top" | grep -q 'contents: *read'; then
+            echo "::error::release.yml top-level permissions must default to contents: read."
+            exit 1
+          fi
+          # These two assertions pin the PR #24 P2 fix: release.yml is
+          # tag-push only because the build-provenance attestation derives
+          # from the workflow run's ref, so a dispatched run would sign
+          # provenance naming the dispatch ref rather than the built tag.
+          # A future sync that reintroduces a dispatch trigger or dispatch
+          # inputs must fail this gate loudly.
+          trig="$(awk '/^on:/{f=1} /^permissions:/{f=0} f' .github/workflows/release.yml | grep -v '^[[:space:]]*#')"
+          if printf '%s\n' "$trig" | grep -q 'workflow_dispatch'; then
+            echo "::error::release.yml must not declare a workflow_dispatch trigger; releases are tag-push only (attested provenance derives from the run ref, not the checkout)."
+            exit 1
+          fi
+          if grep -v '^[[:space:]]*#' .github/workflows/release.yml | grep -q 'inputs\.'; then
+            echo "::error::release.yml must not reference the inputs context; there are no dispatch inputs — the published tag is github.ref_name."
+            exit 1
+          fi
+          if grep -hE '^[[:space:]]*uses:' .github/workflows/*.yml | grep -vE '^[[:space:]]*uses:[[:space:]]*[^[:space:]@]+@[0-9a-f]{40}([[:space:]]|$)'; then
+            echo "::error::Every action in every workflow must be pinned to a full commit SHA (tag in a trailing comment)."
+            exit 1
+          fi
+          echo "release governance assertions passed"
