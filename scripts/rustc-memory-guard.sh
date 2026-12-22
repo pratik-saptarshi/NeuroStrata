@@ -62,6 +62,15 @@ trap cleanup INT TERM HUP
 
 [ $# -eq 0 ] && die "no compiler command provided" 1
 
+# macOS cannot run the semaphore even when a flock is on PATH (Homebrew, conda):
+# it ships no setsid and its bash 3.2 cannot hold the slot descriptor. CI and
+# scripts/build.sh already disable this wrapper off-Linux; do the same here so a
+# bare cargo on a Mac still builds instead of failing every `rustc -vV` probe.
+# Any other host without flock keeps failing closed.
+if [ "$(uname -s 2>/dev/null)" = "Darwin" ]; then
+    exec "$@"
+fi
+
 command -v flock >/dev/null 2>&1 || die "flock is required but unavailable; failing closed" 1
 
 if [ -e "$NEUROSTRATA_RUSTC_LOCK_DIR" ] && [ ! -d "$NEUROSTRATA_RUSTC_LOCK_DIR" ]; then

@@ -36,8 +36,12 @@ rustc invocations behind a `flock` semaphore under
 lock directory. The default is 2 slots, which is the measured OOM-safety bound.
 Concurrent `cargo build` and `cargo test` runs across worktrees therefore never
 exceed the configured number of rustc processes at once. The bound is the Linux
-semaphore: it requires `flock`, and an environment without `flock` fails closed
-rather than running an unbounded compiler.
+semaphore: it requires `flock`, and a Linux or other non-macOS environment
+without `flock` fails closed rather than running an unbounded compiler. macOS
+cannot run the semaphore at all (no `setsid`, and Bash 3.2 cannot hold the slot
+descriptor), so the wrapper runs the compiler directly there. `build.jobs = 2`
+still bounds one Cargo invocation, but nothing caps compilers across concurrent
+invocations or worktrees on a Mac.
 
 `NEUROSTRATA_RUSTC_SLOTS` overrides the slot count (default `2`, accepted integer
 `1..=16`). The value is validated fail-closed before invoking the compiler and
@@ -54,7 +58,7 @@ and OOM risk. Example for a larger host:
 NEUROSTRATA_RUSTC_SLOTS=4 CARGO_BUILD_JOBS=8 cargo build --release --locked
 ```
 
-The wrapper creates a missing lock directory. It fails closed when `flock` is
+The wrapper creates a missing lock directory. It fails closed on non-macOS hosts when `flock` is
 unavailable, when an existing path is not a directory, or when the slot files
 cannot be opened and written, so an unusable lock location stops the build
 rather than spawning unbounded compilers. Slot files persist so lock state is
@@ -76,8 +80,8 @@ cannot run Bash; macOS CI runner images ship no `flock`). The CI jobs clear
 disables it; `jobs = 2` still applies. `scripts/build.ps1` passes
 `--config "build.rustc-wrapper=''"` to Cargo instead, because assigning `''` to
 `$env:RUSTC_WRAPPER` deletes the variable in Windows PowerShell 5.1 and Cargo
-then runs the config wrapper. Direct Cargo users on Windows or macOS must
-disable the wrapper too. In PowerShell, remove any inherited `RUSTC_WRAPPER` and
+then runs the config wrapper. Direct Cargo users on Windows must disable the
+wrapper too; on macOS the wrapper passes through on its own, so this is optional. In PowerShell, remove any inherited `RUSTC_WRAPPER` and
 `CARGO_BUILD_RUSTC_WRAPPER` (they outrank `--config`) and pass the override on
 each call:
 
@@ -86,7 +90,7 @@ Remove-Item Env:RUSTC_WRAPPER, Env:CARGO_BUILD_RUSTC_WRAPPER -ErrorAction Silent
 cargo --config "build.rustc-wrapper=''" build --release
 ```
 
-In a macOS shell:
+On macOS, to skip the wrapper entirely:
 
 ```bash
 export RUSTC_WRAPPER=''

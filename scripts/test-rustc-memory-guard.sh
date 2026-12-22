@@ -6,11 +6,19 @@ set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 WRAPPER_PATH="$REPO_ROOT/scripts/rustc-memory-guard.sh"
 
-TESTS_RUN=0; TESTS_PASSED=0; TESTS_FAILED=0
+TESTS_RUN=0; TESTS_PASSED=0; TESTS_FAILED=0; TESTS_SKIPPED=0
 
 fail() { echo "FAIL: $1" >&2; TESTS_FAILED=$((TESTS_FAILED + 1)); }
 pass() { echo "PASS: $1"; TESTS_PASSED=$((TESTS_PASSED + 1)); }
-run_test() { local name="$1"; shift; TESTS_RUN=$((TESTS_RUN + 1)); echo "--- Test: $name ---"; if "$@"; then pass "$name"; else fail "$name"; fi; }
+skip() { echo "SKIP: $1"; TESTS_SKIPPED=$((TESTS_SKIPPED + 1)); }
+# A test returns 77 to report that it cannot run on this host (never a pass).
+run_test() { local name="$1" rc; shift; TESTS_RUN=$((TESTS_RUN + 1)); echo "--- Test: $name ---"; if "$@"; then rc=0; else rc=$?; fi; case "$rc" in 0) pass "$name" ;; 77) skip "$name" ;; *) fail "$name" ;; esac; }
+# The semaphore tests need a real flock. Hosts without one (macOS) take the
+# unguarded path, which tests 5b and 5c cover instead.
+require_flock() {
+    [ "$(uname -s 2>/dev/null)" != "Darwin" ] || { echo "Darwin bypasses the semaphore; semaphore test not applicable"; return 77; }
+    command -v flock >/dev/null 2>&1 || { echo "flock is not installed on this host; semaphore test not applicable"; return 77; }
+}
 
 # Test 1: empty invocation fails and creates no compiler marker
 test_empty_invocation_fails() {
@@ -66,6 +74,7 @@ EOF
 
 # Test 3: three concurrent 2-second fake compilations report maximum active count 2
 test_concurrent_limit_two() {
+    require_flock || return $?
     local tmpdir lockdir fakec active_log max_active current line pid1 pid2 pid3 start_count end_count
     tmpdir=$(mktemp -d -p /var/tmp)
     lockdir="$tmpdir/locks"
@@ -111,6 +120,7 @@ EOF
 
 # Test 4: terminate both wrappers holding slots; prove both slots reacquire cleanly
 test_termination_releases_both_slots() {
+    require_flock || return $?
     local tmpdir lockdir fifo1 fifo2 w1 w2 w3 w4
     tmpdir=$(mktemp -d -p /var/tmp)
     lockdir="$tmpdir/locks"
@@ -201,8 +211,98 @@ EOF
     return 0
 }
 
+# Test 5b: macOS ships no flock, so there is no semaphore to hold. CI and build.sh
+# already disable this wrapper off-Linux; the wrapper itself must then run the
+# compiler directly instead of failing every `rustc -vV` probe. A fake `uname` is
+# the only command on PATH, so flock is absent on any runner.
+test_darwin_without_flock_runs_compiler_unguarded() {
+    local tmpdir lockdir fakec fakebin out exit_code
+    tmpdir=$(mktemp -d -p /var/tmp)
+    lockdir="$tmpdir/locks"
+    fakebin="$tmpdir/bin"
+    mkdir -p "$fakebin"
+    printf '#!/bin/sh\necho Darwin\n' > "$fakebin/uname"
+    chmod +x "$fakebin/uname"
+    fakec="$tmpdir/fake-rustc"
+    cat > "$fakec" <<'EOF'
+#!/bin/sh
+echo "fake compiler invoked: $1"
+exit 42
+EOF
+    chmod +x "$fakec"
+    set +e
+    out=$(PATH="$fakebin" NEUROSTRATA_RUSTC_LOCK_DIR="$lockdir" /bin/bash "$WRAPPER_PATH" "$fakec" "single argument with spaces" 2>&1)
+    exit_code=$?
+    set -e
+    [ "$exit_code" -eq 42 ] || { echo "Expected the compiler's exit 42 on Darwin without flock, got $exit_code"; echo "$out"; rm -rf "$tmpdir"; return 1; }
+    [[ "$out" == *"fake compiler invoked: single argument with spaces"* ]] || { echo "Compiler was not run with its argument intact: $out"; rm -rf "$tmpdir"; return 1; }
+    [ ! -e "$lockdir" ] || { echo "Lock directory created on the unguarded path"; rm -rf "$tmpdir"; return 1; }
+    rm -rf "$tmpdir"
+    return 0
+}
+
+# Test 5d: Darwin never reaches the semaphore, even when some flock is on PATH
+# (Homebrew, conda). Bash 3.2 cannot hold the slot descriptor and macOS has no
+# setsid, so the wrapper must run the compiler directly. The fake compiler prints
+# every argument in brackets so merged, split or dropped arguments change the
+# output; the argument list includes an empty one and shell metacharacters.
+test_darwin_with_flock_still_runs_compiler_unguarded() {
+    local tmpdir lockdir fakec fakebin out exit_code expected
+    tmpdir=$(mktemp -d -p /var/tmp)
+    lockdir="$tmpdir/locks"
+    fakebin="$tmpdir/bin"
+    mkdir -p "$fakebin"
+    printf '#!/bin/sh\necho Darwin\n' > "$fakebin/uname"
+    printf '#!/bin/sh\nexit 0\n' > "$fakebin/flock"
+    chmod +x "$fakebin/uname" "$fakebin/flock"
+    fakec="$tmpdir/fake-rustc"
+    cat > "$fakec" <<'EOF2'
+#!/bin/sh
+for a in "$@"; do printf '<%s>\n' "$a"; done
+exit 42
+EOF2
+    chmod +x "$fakec"
+    expected=$(printf '<%s>\n' "a b" "" "\$HOME;*" "--cfg=x")
+    set +e
+    out=$(PATH="$fakebin" NEUROSTRATA_RUSTC_LOCK_DIR="$lockdir" /bin/bash "$WRAPPER_PATH" "$fakec" "a b" "" "\$HOME;*" "--cfg=x" 2>&1)
+    exit_code=$?
+    set -e
+    [ "$exit_code" -eq 42 ] || { echo "Expected the compiler's exit 42 on Darwin with flock present, got $exit_code"; echo "$out"; rm -rf "$tmpdir"; return 1; }
+    [ "$out" = "$expected" ] || { echo "Arguments were not passed through exactly. Got:"; echo "$out"; echo "Expected:"; echo "$expected"; rm -rf "$tmpdir"; return 1; }
+    [ ! -e "$lockdir" ] || { echo "Lock directory created on the unguarded path"; rm -rf "$tmpdir"; return 1; }
+    rm -rf "$tmpdir"
+    return 0
+}
+
+# Test 5c: only Darwin gets that pass-through; any other host without flock still fails closed.
+test_non_darwin_without_flock_still_fails_closed() {
+    local tmpdir fakec fakebin out exit_code
+    tmpdir=$(mktemp -d -p /var/tmp)
+    fakebin="$tmpdir/bin"
+    mkdir -p "$fakebin"
+    printf '#!/bin/sh\necho Linux\n' > "$fakebin/uname"
+    chmod +x "$fakebin/uname"
+    fakec="$tmpdir/fake-rustc"
+    cat > "$fakec" <<'EOF'
+#!/bin/sh
+echo "fake compiler invoked"
+exit 0
+EOF
+    chmod +x "$fakec"
+    set +e
+    out=$(PATH="$fakebin" NEUROSTRATA_RUSTC_LOCK_DIR="$tmpdir/locks" /bin/bash "$WRAPPER_PATH" "$fakec" 2>&1)
+    exit_code=$?
+    set -e
+    [ "$exit_code" -ne 0 ] || { echo "Expected nonzero exit on Linux without flock, got $exit_code"; echo "$out"; rm -rf "$tmpdir"; return 1; }
+    [[ "$out" == *"flock is required but unavailable"* ]] || { echo "Diagnostic did not name missing flock: $out"; rm -rf "$tmpdir"; return 1; }
+    [[ "$out" != *"fake compiler invoked"* ]] || { echo "Fake compiler was invoked despite missing flock"; rm -rf "$tmpdir"; return 1; }
+    rm -rf "$tmpdir"
+    return 0
+}
+
 # Test 6: an unusable lock directory fails closed rather than invoking the fake compiler
 test_unusable_lock_dir_fails_closed() {
+    require_flock || return $?
     local tmpdir lockdir fakec out exit_code
     tmpdir=$(mktemp -d -p /var/tmp)
     lockdir="$tmpdir/locks"
@@ -241,9 +341,9 @@ test_cargo_config_sets_two_jobs_and_wrapper() {
     ' "$config")
     [ -n "$build_section" ] || { echo "No [build] table in $config"; return 1; }
 
-    printf '%s\n' "$build_section" | grep -Eq '^[[:space:]]*jobs[[:space:]]*=[[:space:]]*2[[:space:]]*(#.*)?$' \
+    grep -Eq '^[[:space:]]*jobs[[:space:]]*=[[:space:]]*2[[:space:]]*(#.*)?$' <<<"$build_section" \
         || { echo "build.jobs is not 2 in $config"; return 1; }
-    printf '%s\n' "$build_section" | grep -Eq '^[[:space:]]*rustc-wrapper[[:space:]]*=[[:space:]]*"scripts/rustc-memory-guard.sh"[[:space:]]*(#.*)?$' \
+    grep -Eq '^[[:space:]]*rustc-wrapper[[:space:]]*=[[:space:]]*"scripts/rustc-memory-guard.sh"[[:space:]]*(#.*)?$' <<<"$build_section" \
         || { echo "build.rustc-wrapper is not scripts/rustc-memory-guard.sh in $config"; return 1; }
 
     # Cargo resolves config-relative paths against the parent of .cargo/, which
@@ -347,6 +447,7 @@ EOF
 
 # Test: configured slots=3 allows three concurrent rustc processes
 test_configured_slots_three_allows_three() {
+    require_flock || return $?
     local tmpdir lockdir fakec active_log max_active current line pid1 pid2 pid3 pid4
     tmpdir=$(mktemp -d -p /var/tmp)
     lockdir="$tmpdir/locks"
@@ -408,6 +509,7 @@ EOF
 # Test 9: terminating the wrapper also reaps the compiler's descendants, so a
 # linker or other child cannot outlive the slot and keep consuming memory.
 test_termination_reaps_descendants() {
+    require_flock || return $?
     local tmpdir lockdir fakec wrapper child_pid desc_pid i
     tmpdir=$(mktemp -d -p /var/tmp)
     lockdir="$tmpdir/locks"
@@ -456,6 +558,9 @@ run_test "Concurrent limit two" test_concurrent_limit_two
 run_test "Termination releases both slots" test_termination_releases_both_slots
 run_test "Termination reaps descendants" test_termination_reaps_descendants
 run_test "Missing flock fails closed" test_missing_flock_fails_closed
+run_test "Darwin without flock runs the compiler unguarded" test_darwin_without_flock_runs_compiler_unguarded
+run_test "Darwin with flock still runs the compiler unguarded" test_darwin_with_flock_still_runs_compiler_unguarded
+run_test "Non-Darwin without flock still fails closed" test_non_darwin_without_flock_still_fails_closed
 run_test "Unusable lock dir fails closed" test_unusable_lock_dir_fails_closed
 run_test "Cargo config sets two jobs and semaphore wrapper" test_cargo_config_sets_two_jobs_and_wrapper
 run_test "Windows override in workflows and build.ps1" test_windows_override_in_workflows_and_buildps1
@@ -465,5 +570,6 @@ echo "=== Summary ==="
 echo "Tests run: $TESTS_RUN"
 echo "Passed: $TESTS_PASSED"
 echo "Failed: $TESTS_FAILED"
+echo "Skipped: $TESTS_SKIPPED"
 
 [ "$TESTS_FAILED" -eq 0 ] || exit 1
