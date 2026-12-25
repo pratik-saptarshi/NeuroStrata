@@ -13166,6 +13166,73 @@ async fn archive_from_cli(
     .await
 }
 
+/// Keep the auto-spawned daemon out of the launcher's process group.
+///
+/// The daemon is shared: every session on the machine talks to one instance.
+/// Left in the launcher's group, it is collateral damage of a session
+/// teardown -- a session host that signals the group it launched at the end of
+/// a session kills the daemon every other session is using, and each of them
+/// then fails with a transport error instead of an answer. A group of the
+/// daemon's own puts it out of that signal's reach.
+///
+/// Unix only: `process_group(0)` makes the child lead a group whose id is its
+/// own pid. A new session (`setsid`) is not needed on top: the group is the
+/// unit a host tears down, and the daemon never used a terminal to be taken
+/// away from. Windows is unchanged and untested: the child shares the
+/// launcher's console and inherits its job object unless the job allows
+/// breakaway, so closing either can still stop the daemon.
+#[cfg_attr(not(unix), allow(unused_variables))]
+fn detach_from_launcher_process_group(command: &mut std::process::Command) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
+}
+
+#[cfg(test)]
+mod daemon_spawn_tests {
+
+    /// The shared daemon must lead a process group of its own. Asserted
+    /// behaviorally, on the process the side effect actually produces: the
+    /// child's group, read from the kernel, is its own pid and not the
+    /// launcher's -- a host that signals the group it launched then reaches
+    /// the launcher alone.
+    #[cfg(unix)]
+    #[test]
+    fn spawned_daemon_leads_its_own_process_group() {
+        let mut command = std::process::Command::new("/bin/sleep");
+        command
+            .arg("30")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        super::detach_from_launcher_process_group(&mut command);
+
+        let mut child = command.spawn().expect("the probe child starts");
+        let child_pid = child.id() as libc::pid_t;
+        // SAFETY: getpgid is a read-only query; the child is live and ours.
+        let child_group = unsafe { libc::getpgid(child_pid) };
+        // SAFETY: getpgid(0) asks for this process's own group, read-only.
+        let own_group = unsafe { libc::getpgid(0) };
+
+        // Clean up before asserting: the group signal only goes to a group the
+        // child leads, so a failing run can never signal the test's own.
+        if child_group == child_pid {
+            // SAFETY: killpg on the group created for this child at spawn;
+            // nothing else is in it.
+            unsafe {
+                libc::killpg(child_group, libc::SIGKILL);
+            }
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+
+        assert_eq!(child_group, child_pid, "the daemon leads its own group");
+        assert_ne!(child_group, own_group, "the daemon left the launcher group");
+    }
+}
+
 async fn run() -> anyhow::Result<()> {
     let cli = Cli::parse();
 
@@ -13427,6 +13494,7 @@ async fn run() -> anyhow::Result<()> {
             // session's claim is refused (or any id passes). Identity travels
             // per call instead (#433 point 1, #517).
             crate::task::strip_host_session_env(&mut daemon);
+            detach_from_launcher_process_group(&mut daemon);
             daemon.spawn()?;
 
             eprintln!(
