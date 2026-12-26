@@ -407,3 +407,118 @@ async fn a_clean_close_after_the_re_enable_leaves_no_write_ahead_log() {
         "the next open must not treat this close as unclean: {preserved:?}"
     );
 }
+
+/// SCRATCH-ONLY diagnostic (never lands on the PR branch): sweeps fixture
+/// sizings and prints the per-attempt composition for each, then panics so
+/// the output surfaces in the CI log.
+#[tokio::test]
+async fn latch_diag_sweep() {
+    use crate::traits::VectorStore;
+    let _guard = counter_lock().await;
+    for (rows, pool_mb) in [
+        (8000u32, 32u64),
+        (16000, 32),
+        (8000, 8),
+        (16000, 16),
+        (16000, 8),
+        (24000, 8),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("ladybug.db");
+        let pool = |mb: u64| {
+            SystemConfig::default()
+                .max_db_size(512 * 1024 * 1024)
+                .buffer_pool_size(mb * 1024 * 1024)
+        };
+        {
+            let store = LadybugStore::with_system_config(&path, 4, pool(256)).unwrap();
+            store
+                .with_conn(move |c| {
+                    c.query(
+                        "CREATE NODE TABLE M (id STRING, content STRING, meta STRING, emb FLOAT[256], PRIMARY KEY (id))",
+                    )?;
+                    for start in (0..rows).step_by(2000) {
+                        c.query(&format!(
+                            "UNWIND range({start}, {}) AS k CREATE (:M {{id: 'id' + string(k), \
+                             content: 'content number ' + string(k) + ' lorem ipsum dolor sit amet', \
+                             meta: '{{\"k\":' + string(k) + '}}', \
+                             emb: cast(list_transform(range(1, 256), x -> to_double(x + k) / 1000.0), 'FLOAT[256]')}})",
+                            start + 1999
+                        ))?;
+                    }
+                    c.query("CHECKPOINT")?;
+                    Ok(())
+                })
+                .await
+                .unwrap();
+        }
+        let store = LadybugStore::with_system_config(&path, 4, pool(pool_mb)).unwrap();
+        store
+            .with_conn(|c| {
+                c.query("CALL auto_checkpoint=false")?;
+                for a in 1..=9 {
+                    for b in 0..=9 {
+                        c.query(&format!(
+                            "MATCH (m:M) WHERE m.id STARTS WITH 'id{a}{b}' SET m.meta = m.meta + 'x', m.content = m.content + 'y', m.emb = m.emb"
+                        ))?;
+                    }
+                }
+                c.query("CALL auto_checkpoint=true")?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let mut listing = String::new();
+        for entry in std::fs::read_dir(root.path()).unwrap() {
+            let entry = entry.unwrap();
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if entry.path().is_file() {
+                listing.push_str(&format!(" {}={}", name, entry.metadata().unwrap().len()));
+            }
+        }
+        eprintln!("diag: config rows={rows} pool_mb={pool_mb} files:{listing}");
+        let size = || std::fs::metadata(&path).unwrap().len();
+        let before = size();
+        let mut failed_writes = 0;
+        for i in 0..8 {
+            let q = format!("MATCH (m:M {{id: 'id{i}'}}) SET m.meta = 'small'");
+            let r = store
+                .with_conn(move |c| c.query(&q).map(|_| ()).map_err(Into::into))
+                .await;
+            match &r {
+                Ok(()) => eprintln!("diag: write {i}: Ok"),
+                Err(e) => {
+                    failed_writes += 1;
+                    eprintln!("diag: write {i}: Err({e})");
+                }
+            }
+        }
+        let mut failed_checkpoints = 0;
+        for i in 0..4 {
+            match store.checkpoint().await {
+                Ok(()) => eprintln!("diag: attempt {i} checkpoint(): Ok"),
+                Err(e) => {
+                    failed_checkpoints += 1;
+                    eprintln!("diag: attempt {i} checkpoint(): Err({e})");
+                }
+            }
+            let export = root.path().join(format!("export{i}"));
+            match store.export_database(export.to_str().unwrap()).await {
+                Ok(()) => eprintln!("diag: attempt {i} export_database(): Ok"),
+                Err(e) => {
+                    failed_checkpoints += 1;
+                    eprintln!("diag: attempt {i} export_database(): Err({e})");
+                }
+            }
+        }
+        let grown = size() - before;
+        eprintln!(
+            "diag: config rows={rows} pool_mb={pool_mb} grew {grown} bytes; {failed_writes} writes and {failed_checkpoints} checkpoints failed"
+        );
+        let at_stop = size();
+        drop(store);
+        let on_close = size() as i64 - at_stop as i64;
+        eprintln!("diag: config rows={rows} pool_mb={pool_mb} on_close {on_close}");
+    }
+    panic!("diag: sweep complete (scratch-only test, always fails)");
+}
