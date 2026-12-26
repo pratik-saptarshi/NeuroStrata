@@ -2340,7 +2340,7 @@ mod buffer_pool_tests {
                     c.query(
                         "CREATE NODE TABLE M (id STRING, content STRING, meta STRING, emb FLOAT[256], PRIMARY KEY (id))",
                     )?;
-                    for start in (0..8000).step_by(2000) {
+                    for start in (0..16000).step_by(2000) {
                         c.query(&format!(
                             "UNWIND range({start}, {}) AS k CREATE (:M {{id: 'id' + string(k), \
                              content: 'content number ' + string(k) + ' lorem ipsum dolor sit amet', \
@@ -2355,7 +2355,7 @@ mod buffer_pool_tests {
                 .await
                 .unwrap();
         }
-        let store = LadybugStore::with_system_config(&path, 4, pool(32)).unwrap();
+        let store = LadybugStore::with_system_config(&path, 4, pool(8)).unwrap();
         store
             .with_conn(|c| {
                 // Many small transactions with no checkpoint between them.
@@ -2411,18 +2411,30 @@ mod buffer_pool_tests {
             failed_writes <= 1,
             "{failed_writes} writes hit a failing post-commit checkpoint"
         );
-        // Growth bound recalibrated to the measured 0.23.x profile:
-        // 4,448,256 B over 8 failed checkpoints = 556,032 B per attempt,
-        // byte-identical on engine 0.23.0 and 0.23.1 and across the base
-        // and branch code. The growth entered at engine 0.23.0 (base code
-        // on 0.23.0 grows identically; 0.22.3 grew 753,664 B total =
-        // 94,208 B per attempt), production already exhibits this
-        // profile, and the 0.23.0 -> 0.23.1 step adds zero bytes. The
-        // bound is per-attempt x the asserted checkpoint count, with
-        // ~41% headroom over the measured per-attempt figure for
-        // environment variance. The latch behaviour this test primarily
-        // guards is asserted separately above and below, unchanged; this
-        // recalibration does not adjudicate the 0.23.x profile itself.
+        // Growth bound recalibrated to the measured 0.24.1 profile:
+        // 0 B over 8 failed checkpoints = 0 B per attempt, measured on
+        // engine 0.24.1 at this recalibrated fixture (16,000 seeded
+        // rows, 8 MB reopen pool; the instrumented runs behind these
+        // figures are cited in the commit body). On 0.24.1 the first
+        // checkpoint attempt fails before it writes anything and the
+        // latch converts every later attempt into a skip, so a failed
+        // checkpoint grows the file by nothing. The 0.23.x profile the
+        // previous bound was derived from (4,448,256 B over 8 counted
+        // failures = 556,032 B per attempt) no longer occurs -- and
+        // was itself polluted: 4 of those 8 counted failures were
+        // export attempts that died in stage provenance before ever
+        // checkpointing, so the honest per-attempt figure for a
+        // genuine checkpoint failure was never 556,032 B. A measured
+        // per-attempt figure of 0 would make the bound `grown < 0`,
+        // which is not a bound at all, so the bound keeps its form
+        // (per-attempt x the asserted checkpoint count, ~41% headroom
+        // over the 0.23.x per-attempt figure = 768 KiB per attempt) as
+        // a pure upper guard: any growth at all is far inside it, and
+        // growth beyond it would mean a retry wrote megabytes the
+        // latch exists to prevent. The latch behaviour this test
+        // primarily guards is asserted separately above and below,
+        // unchanged; this recalibration does not adjudicate the
+        // 0.24.1 profile itself.
         assert!(
             grown < failed_checkpoints as u64 * 768 * 1024,
             "ladybug.db grew {grown} bytes over failed checkpoints"
@@ -4209,8 +4221,9 @@ fn recover_from_wal_failure(
     preserved: &PreservedPair,
 ) -> Result<(Database, OpenProvenance)> {
     use crate::store::wal_accounting::{
-        classify_pair, classify_pair_with_applied, consumed_sides, disposition,
-        emulated_applied_records, Disposition, SideSet, WalAccounting, WalPairBytes,
+        classify_pair, classify_pair_after_failed_lenient_replay, classify_pair_with_applied,
+        consumed_sides, disposition, emulated_applied_records, Disposition, SideSet, WalAccounting,
+        WalPairBytes,
     };
 
     let err_msg = error.to_string();
@@ -4417,12 +4430,19 @@ fn recover_from_wal_failure(
             // The verdict was computed from the pre-replay scan and the sizes
             // measured right after the attempt; a failed lenient open does not
             // make it irrelevant (`#207` C3).
-            return match lenient_failure_action(verdict) {
+            //
+            // The disposition of a *failed* lenient replay is computed with
+            // the failed-replay classification (`#234`): the success-shaped
+            // verdict cannot represent "the replay failed, applied nothing,
+            // and kept a WAL whose scan proves a commit", and classifying
+            // that shape as a replay would discard a proven commit.
+            let failed_verdict = classify_pair_after_failed_lenient_replay(pair, applied);
+            return match lenient_failure_action(failed_verdict) {
                 LenientFailure::Refuse => {
                     let restore = sides_to_restore(pre, post);
                     Err(wal_refusal(
                         local_path,
-                        verdict,
+                        failed_verdict,
                         pre,
                         post,
                         preserved,
@@ -14389,7 +14409,10 @@ impl VectorStore for LadybugStore {
                     safe_namespace
                 )) {
                     Ok(rows) => rows,
-                    Err(error) if error.to_string().contains("does not exist in catalog") => {
+                    Err(error)
+                        if error.to_string().contains("does not exist in catalog")
+                            || error.to_string().contains("Table Memory does not exist") =>
+                    {
                         return Ok(false)
                     }
                     Err(error) => return Err(error.into()),
@@ -18256,6 +18279,42 @@ mod tests {
             .export_database(&out.to_string_lossy())
             .await
             .expect("EXPORT snapshot on a fresh store");
+        assert!(
+            out.join("ladybug.store").exists(),
+            "the store file is in the snapshot"
+        );
+        assert!(
+            out.join("manifest.json").exists(),
+            "the snapshot carries a manifest"
+        );
+    }
+
+    /// Regression: export_database must succeed on a store that was never
+    /// init'd. Such a store has no IngestStage table (that table is created
+    /// only by init), and the stage-provenance read must tolerate its
+    /// absence rather than aborting the snapshot.
+    #[tokio::test]
+    async fn export_database_succeeds_on_a_store_that_was_never_initialized() {
+        let root =
+            std::env::temp_dir().join(format!("lbug-export-never-init-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let db = root.join("never-init.lbug");
+        let store = LadybugStore::for_testing(db.to_string_lossy().to_string(), 4).unwrap();
+        // Raw DDL only — no init() call, so no IngestStage table exists.
+        store
+            .with_conn(|c| {
+                c.query("CREATE NODE TABLE Probe (id STRING, PRIMARY KEY (id))")?;
+                c.query("CREATE (:Probe {id: 'one'})")?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let out = root.join("out");
+        store
+            .export_database(&out.to_string_lossy())
+            .await
+            .expect("EXPORT snapshot on a never-initialized store");
         assert!(
             out.join("ladybug.store").exists(),
             "the store file is in the snapshot"
@@ -42257,6 +42316,165 @@ mod wal_semantic_loss {
 
         let _ = std::fs::remove_dir_all(&root);
     }
+
+    /// A lenient replay that *failed* and kept a WAL whose scan proves a
+    /// commit is a committed loss, not a replay (`#234`).
+    ///
+    /// Under lbug 0.24 the lenient replay of the semantic-loss fixture is
+    /// refused by the engine and the WAL is kept on disk. Survival of the
+    /// bytes after a *failed* replay is not evidence of a replay: the funnel
+    /// must refuse with `committed_lost`, leave the frozen WAL byte-exact,
+    /// and create no `.corrupted.<ts>` quarantine artifact. This drives
+    /// [`recover_from_wal_failure`] directly with the recognized integrity
+    /// error the verified open produced, so the funnel takes the main
+    /// integrity path into the lenient arm against the real engine.
+    #[tokio::test]
+    async fn a_kept_wal_after_a_failed_lenient_replay_is_a_committed_loss() {
+        let root = std::env::temp_dir().join(format!(
+            "lbug-wal-kept-lenient-refusal-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let db = root.join("kept-lenient-refusal.lbug");
+        let previous_model = without_model_env();
+
+        // A store with a checkpointed schema, so the recovery open's
+        // `has_memory_table` is true for reasons unrelated to the WAL.
+        let embed = root.join("embed");
+        std::fs::create_dir_all(&embed).expect("create the embed config dir");
+        std::fs::write(
+            embed.join("embedders.json"),
+            "[{\"model_name\":\"ModelA\",\"dimensions\":8}]",
+        )
+        .expect("write the fixture embedders.json");
+        let creator = LadybugStore::for_testing(&db, 8)
+            .expect("open temp database")
+            .with_embed_config_dir(&embed);
+        creator.init("probe").await.expect("init");
+        drop(creator);
+
+        // A real, checksummed WAL header written by the pinned engine.
+        let cfg = SystemConfig::default()
+            .max_db_size(512 * 1024 * 1024)
+            .buffer_pool_size(64 * 1024 * 1024)
+            .throw_on_wal_replay_failure(true);
+        let raw = Database::new(&db, cfg).expect("raw open to seed the WAL");
+        let conn = Connection::new(&raw).expect("raw connection");
+        conn.query("CREATE (m:Memory {id: 'kept-lenient-0', namespace: 'probe', content: 'row', user_id: '', memory_type: 'fact', agent_name: '', location: '', location_lines: '', metadata: '{}', embedding: [0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8]})")
+            .expect("seed a committed WAL-only row");
+        conn.query("CALL force_checkpoint_on_close=false")
+            .expect("turn off checkpoint on close");
+        drop(conn);
+        drop(raw);
+
+        let seeded = std::fs::read(wal_of(&db)).expect("read the seeded WAL");
+        let header = &seeded[..crate::store::wal_header::WAL_HEADER_CHECKSUMMED_BYTES as usize];
+        let crafted = semantic_loss_wal(header);
+
+        // The scanner's contract on the crafted bytes: a *proven* commit.
+        let scan = scan_wal(&crafted);
+        assert_eq!(scan.commit_evidence(), CommitEvidence::Some);
+        assert!(
+            scan.proved_commit(),
+            "the crafted WAL must prove a committed record"
+        );
+        assert!(
+            !scan.ended_in_checkpoint(),
+            "the crafted WAL must not end in a CHECKPOINT record: that would be \
+             positive evidence of a replay"
+        );
+
+        // The frozen side only: the active WAL is gone.
+        std::fs::remove_file(wal_of(&db)).expect("remove the active WAL");
+        std::fs::write(ckpt_of(&db), &crafted).expect("write the crafted frozen WAL");
+
+        // What the funnel observed before the failed open.
+        let pre = (
+            observe_wal_side(&db, WalSide::Active),
+            observe_wal_side(&db, WalSide::Frozen),
+        );
+        assert!(pre.0.pre == 0, "the active side is empty");
+        assert_eq!(
+            pre.1.pre,
+            crafted.len() as u64,
+            "the frozen side holds the crafted WAL"
+        );
+        assert!(
+            pre.1.scan.map(|s| s.proved_commit()).unwrap_or(false),
+            "the frozen side's own scan must prove the commit"
+        );
+
+        // The mandatory pair preservation the refusing arm takes.
+        let preserved = preserve_wal_pair(&db).expect("preserve the WAL pair");
+        assert!(
+            preserved.frozen.is_some(),
+            "the frozen WAL must have a preserved copy"
+        );
+
+        let _wal_env_serial = WAL_ENV_LOCK.lock().await;
+        let previous_wal = allow_unverified_wal_recovery();
+        let result = recover_from_wal_failure(
+            &db,
+            anyhow::anyhow!(
+                "Corrupted wal file. Owner catalog name length overflows the record boundary."
+            ),
+            &pre,
+            &preserved,
+        );
+        restore_wal_env(previous_wal);
+        drop(_wal_env_serial);
+
+        let err = match result {
+            Ok((_db, provenance)) => panic!(
+                "a failed lenient replay that kept a proven commit must refuse, not open as {provenance:?}"
+            ),
+            Err(e) => e.to_string(),
+        };
+        assert!(
+            err.contains("committed_lost"),
+            "the verdict must be a committed loss: {err}"
+        );
+        assert!(
+            !err.contains("successful replay"),
+            "the refusal must never claim a replay: {err}"
+        );
+        assert!(
+            !err.contains("Recovered by replaying"),
+            "the refusal must never claim a recovery: {err}"
+        );
+
+        // The frozen WAL survives, byte for byte: it was kept, never moved,
+        // and the refusal's restore set is empty for a kept side.
+        assert_eq!(
+            std::fs::read(ckpt_of(&db)).expect("read the frozen WAL"),
+            crafted,
+            "the frozen WAL must be restored with every pre-replay byte (#228)"
+        );
+
+        // No quarantine artifact: a refusal never renames the WAL aside.
+        let corrupted: Vec<std::path::PathBuf> = std::fs::read_dir(&root)
+            .expect("read the fixture dir")
+            .filter_map(|e| e.ok())
+            .map(|e| e.path())
+            .filter(|p| {
+                p.file_name()
+                    .map(|n| n.to_string_lossy().contains(".corrupted."))
+                    .unwrap_or(false)
+            })
+            .collect();
+        assert!(
+            corrupted.is_empty(),
+            "no .corrupted.<ts> quarantine artifact may be created: {corrupted:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+        restore_model_env(previous_model);
+    }
 }
 
 /// `#207` B8/P4: mandatory pair preservation for a refusing arm. Sibling of
@@ -44338,7 +44556,12 @@ fn read_stage_provenance(conn: &Connection) -> Result<Vec<(String, String)>> {
         .query("MATCH (s:IngestStage) RETURN s.namespace, s.generation ORDER BY s.namespace")
     {
         Ok(rows) => rows,
-        Err(error) if error.to_string().contains("does not exist in catalog") => {
+        Err(error)
+            if error.to_string().contains("does not exist in catalog")
+                || error
+                    .to_string()
+                    .contains("Table IngestStage does not exist") =>
+        {
             return Ok(Vec::new())
         }
         Err(error) => return Err(error.into()),
