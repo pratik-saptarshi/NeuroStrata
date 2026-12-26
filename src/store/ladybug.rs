@@ -18274,6 +18274,42 @@ mod tests {
         );
     }
 
+    /// Regression: export_database must succeed on a store that was never
+    /// init'd. Such a store has no IngestStage table (that table is created
+    /// only by init), and the stage-provenance read must tolerate its
+    /// absence rather than aborting the snapshot.
+    #[tokio::test]
+    async fn export_database_succeeds_on_a_store_that_was_never_initialized() {
+        let root =
+            std::env::temp_dir().join(format!("lbug-export-never-init-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let db = root.join("never-init.lbug");
+        let store = LadybugStore::for_testing(db.to_string_lossy().to_string(), 4).unwrap();
+        // Raw DDL only — no init() call, so no IngestStage table exists.
+        store
+            .with_conn(|c| {
+                c.query("CREATE NODE TABLE Probe (id STRING, PRIMARY KEY (id))")?;
+                c.query("CREATE (:Probe {id: 'one'})")?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let out = root.join("out");
+        store
+            .export_database(&out.to_string_lossy())
+            .await
+            .expect("EXPORT snapshot on a never-initialized store");
+        assert!(
+            out.join("ladybug.store").exists(),
+            "the store file is in the snapshot"
+        );
+        assert!(
+            out.join("manifest.json").exists(),
+            "the snapshot carries a manifest"
+        );
+    }
+
     pub(super) static RETENTION_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     #[test]
