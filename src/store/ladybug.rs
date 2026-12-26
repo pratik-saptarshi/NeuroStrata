@@ -14397,7 +14397,10 @@ impl VectorStore for LadybugStore {
                     safe_namespace
                 )) {
                     Ok(rows) => rows,
-                    Err(error) if error.to_string().contains("does not exist in catalog") => {
+                    Err(error)
+                        if error.to_string().contains("does not exist in catalog")
+                            || error.to_string().contains("Table Memory does not exist") =>
+                    {
                         return Ok(false)
                     }
                     Err(error) => return Err(error.into()),
