@@ -2340,7 +2340,7 @@ mod buffer_pool_tests {
                     c.query(
                         "CREATE NODE TABLE M (id STRING, content STRING, meta STRING, emb FLOAT[256], PRIMARY KEY (id))",
                     )?;
-                    for start in (0..8000).step_by(2000) {
+                    for start in (0..16000).step_by(2000) {
                         c.query(&format!(
                             "UNWIND range({start}, {}) AS k CREATE (:M {{id: 'id' + string(k), \
                              content: 'content number ' + string(k) + ' lorem ipsum dolor sit amet', \
@@ -2355,7 +2355,7 @@ mod buffer_pool_tests {
                 .await
                 .unwrap();
         }
-        let store = LadybugStore::with_system_config(&path, 4, pool(32)).unwrap();
+        let store = LadybugStore::with_system_config(&path, 4, pool(8)).unwrap();
         store
             .with_conn(|c| {
                 // Many small transactions with no checkpoint between them.
@@ -2411,18 +2411,30 @@ mod buffer_pool_tests {
             failed_writes <= 1,
             "{failed_writes} writes hit a failing post-commit checkpoint"
         );
-        // Growth bound recalibrated to the measured 0.23.x profile:
-        // 4,448,256 B over 8 failed checkpoints = 556,032 B per attempt,
-        // byte-identical on engine 0.23.0 and 0.23.1 and across the base
-        // and branch code. The growth entered at engine 0.23.0 (base code
-        // on 0.23.0 grows identically; 0.22.3 grew 753,664 B total =
-        // 94,208 B per attempt), production already exhibits this
-        // profile, and the 0.23.0 -> 0.23.1 step adds zero bytes. The
-        // bound is per-attempt x the asserted checkpoint count, with
-        // ~41% headroom over the measured per-attempt figure for
-        // environment variance. The latch behaviour this test primarily
-        // guards is asserted separately above and below, unchanged; this
-        // recalibration does not adjudicate the 0.23.x profile itself.
+        // Growth bound recalibrated to the measured 0.24.1 profile:
+        // 0 B over 8 failed checkpoints = 0 B per attempt, measured on
+        // engine 0.24.1 at this recalibrated fixture (16,000 seeded
+        // rows, 8 MB reopen pool; the instrumented runs behind these
+        // figures are cited in the commit body). On 0.24.1 the first
+        // checkpoint attempt fails before it writes anything and the
+        // latch converts every later attempt into a skip, so a failed
+        // checkpoint grows the file by nothing. The 0.23.x profile the
+        // previous bound was derived from (4,448,256 B over 8 counted
+        // failures = 556,032 B per attempt) no longer occurs -- and
+        // was itself polluted: 4 of those 8 counted failures were
+        // export attempts that died in stage provenance before ever
+        // checkpointing, so the honest per-attempt figure for a
+        // genuine checkpoint failure was never 556,032 B. A measured
+        // per-attempt figure of 0 would make the bound `grown < 0`,
+        // which is not a bound at all, so the bound keeps its form
+        // (per-attempt x the asserted checkpoint count, ~41% headroom
+        // over the 0.23.x per-attempt figure = 768 KiB per attempt) as
+        // a pure upper guard: any growth at all is far inside it, and
+        // growth beyond it would mean a retry wrote megabytes the
+        // latch exists to prevent. The latch behaviour this test
+        // primarily guards is asserted separately above and below,
+        // unchanged; this recalibration does not adjudicate the
+        // 0.24.1 profile itself.
         assert!(
             grown < failed_checkpoints as u64 * 768 * 1024,
             "ladybug.db grew {grown} bytes over failed checkpoints"
