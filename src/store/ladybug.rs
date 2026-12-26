@@ -44541,7 +44541,12 @@ fn read_stage_provenance(conn: &Connection) -> Result<Vec<(String, String)>> {
         .query("MATCH (s:IngestStage) RETURN s.namespace, s.generation ORDER BY s.namespace")
     {
         Ok(rows) => rows,
-        Err(error) if error.to_string().contains("does not exist in catalog") => {
+        Err(error)
+            if error.to_string().contains("does not exist in catalog")
+                || error
+                    .to_string()
+                    .contains("Table IngestStage does not exist") =>
+        {
             return Ok(Vec::new())
         }
         Err(error) => return Err(error.into()),
