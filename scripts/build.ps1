@@ -457,11 +457,36 @@ Step ('cargo ' + ($cargoArgList -join ' '))
 Write-Host '    A cold build compiles lbug''s C++ engine from source. Expect several minutes.' -ForegroundColor DarkGray
 Write-Host ''
 
+# Changed for the build only; restored after so the caller's shell keeps them.
+$savedEnvironment = 'RUSTC_WRAPPER', 'CARGO_BUILD_RUSTC_WRAPPER', 'CXXFLAGS' |
+    ForEach-Object { @{ Name = $_; Value = [Environment]::GetEnvironmentVariable($_) } }
 Push-Location $repoRoot
 try {
-    & $cargo @cargoArgList
+    # .cargo/config.toml names a Bash rustc wrapper that cannot run on
+    # Windows. Override it in Cargo's config: assigning '' to
+    # $env:RUSTC_WRAPPER deletes the variable in Windows PowerShell 5.1,
+    # so Cargo would fall back to the wrapper in the config file. An inherited
+    # RUSTC_WRAPPER still outranks --config, so remove it first.
+    Remove-Item Env:RUSTC_WRAPPER, Env:CARGO_BUILD_RUSTC_WRAPPER -ErrorAction SilentlyContinue
+
+    # lbug 0.23.1's lbug_rs.cpp calls numeric_limits<uint64_t>::max(), and the
+    # max macro from windows.h breaks it (C2589). CI sets the same flag. Keep
+    # the value exactly '-DNOMINMAX' when the caller has no flags: the cc crate
+    # rebuilds the C++ whenever CXXFLAGS changes.
+    if ($env:CXXFLAGS -cnotmatch '(^|\s)[-/]DNOMINMAX(=|\s|$)') {
+        $env:CXXFLAGS = "$env:CXXFLAGS -DNOMINMAX".Trim()
+    }
+    & $cargo --config "build.rustc-wrapper=''" @cargoArgList
     $exitCode = $LASTEXITCODE
 } finally {
+    # Remove what was unset: PowerShell 7.5+ would store $null as an empty variable.
+    foreach ($v in $savedEnvironment) {
+        if ($null -eq $v.Value) {
+            Remove-Item "Env:$($v.Name)" -ErrorAction SilentlyContinue
+        } else {
+            [Environment]::SetEnvironmentVariable($v.Name, $v.Value)
+        }
+    }
     Pop-Location
 }
 

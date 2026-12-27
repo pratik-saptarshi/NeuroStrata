@@ -49,6 +49,66 @@ pub fn check(predicate: &str, user: &str, resource: &str) -> bool {
     predicate == user || predicate == resource || user == "admin"
 }
 
+/// Returns the process/request-authenticated principal for this runtime.
+/// Precedence:
+/// 1. If NEUROSTRATA_STRICT_REBAC is set (non-empty and not "0"/"false"), return
+///    "anonymous": strict mode is fail-closed and overrides every other source,
+///    the NEUROSTRATA_PRINCIPAL env var included (#707 P2-3).
+/// 2. NEUROSTRATA_PRINCIPAL env var, trimmed, non-empty => exact value.
+/// 3. The config file's `default_principal` (~/.config/neurostrata/config.json),
+///    trimmed, non-empty => exact value (fail-soft on missing/invalid file;
+///    re-read on every call so a config rewrite takes effect without restart).
+/// 4. "anonymous" when nothing is configured (no implicit admin bypass).
+///
+/// Note: `src/rebac.rs` is compiled standalone into `tests/shacl_validation_test.rs` via `#[path = "../src/rebac.rs"]`,
+/// so `src/rebac.rs` MUST NOT depend on `crate::config` (which is not included in `tests/shacl_validation_test.rs`).
+pub fn current_authenticated_principal() -> String {
+    let strict = std::env::var("NEUROSTRATA_STRICT_REBAC")
+        .ok()
+        .map(|v| {
+            let t = v.trim();
+            !t.is_empty() && t != "0" && !t.eq_ignore_ascii_case("false")
+        })
+        .unwrap_or(false);
+    if strict {
+        // Never override strict mode silently: an operator who set both must
+        // learn which one won.
+        let overridden = std::env::var("NEUROSTRATA_PRINCIPAL")
+            .map(|v| !v.trim().is_empty())
+            .unwrap_or(false);
+        if overridden {
+            tracing::warn!(
+                "NEUROSTRATA_STRICT_REBAC is set: ignoring the NEUROSTRATA_PRINCIPAL override"
+            );
+        }
+        return "anonymous".to_string();
+    }
+    if let Ok(v) = std::env::var("NEUROSTRATA_PRINCIPAL") {
+        let trimmed = v.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_string();
+        }
+    }
+    if let Some(cfg_principal) = read_default_principal_from_config_json() {
+        return cfg_principal;
+    }
+    "anonymous".to_string()
+}
+
+fn read_default_principal_from_config_json() -> Option<String> {
+    let home = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(std::path::PathBuf::from)?;
+    let path = home.join(".config").join("neurostrata").join("config.json");
+    let raw = std::fs::read_to_string(path).ok()?;
+    let val: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    val.get("default_principal")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
 /// §5.3 — principal resolution; admin honors client claim, others ignored.
 pub fn resolve_principal(
     authenticated_principal: &str,
@@ -56,7 +116,8 @@ pub fn resolve_principal(
 ) -> String {
     if authenticated_principal == "admin" {
         client_requested_principal
-            .filter(|s| !s.trim().is_empty())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
             .unwrap_or("admin")
             .to_string()
     } else {
@@ -66,69 +127,81 @@ pub fn resolve_principal(
 
 /// §5.6 / metadata helper — extract visible_to array as Vec<String>.
 pub fn extract_visible_to(metadata: &Value) -> Vec<String> {
-    metadata
-        .get("visible_to")
-        .and_then(|v| v.as_array())
-        .map(|arr| {
-            let parsed: Vec<String> = arr
-                .iter()
-                .filter_map(|v| {
-                    if let Some(s) = v.as_str() {
-                        Some(s.to_string())
-                    } else if let Some(p) = v.get("principal").and_then(|p| p.as_str()) {
-                        Some(p.to_string())
-                    } else {
-                        None
-                    }
-                })
-                .collect();
-            // A non-empty array that parsed to nothing is malformed data, not
-            // an unrestricted ACL: the empty Vec means public viewer access in
-            // allowed_with_roles, so fail closed instead.
-            if !arr.is_empty() && parsed.is_empty() {
-                tracing::warn!("malformed non-empty visible_to ACL; failing closed");
-                return vec!["__invalid_acl__".to_string()];
+    if is_damaged_metadata(metadata) {
+        return vec![DAMAGED_METADATA_PRINCIPAL.to_string()];
+    }
+    let Some(v) = metadata.get("visible_to") else {
+        return Vec::new(); // absent => unrestricted
+    };
+    let Some(arr) = v.as_array() else {
+        // Present but malformed type (string/object/null/number/bool): fail
+        // closed so a mis-shaped ACL never grants access. ns-748.
+        tracing::warn!("malformed visible_to (not an array); failing closed");
+        return vec!["__invalid_acl__".to_string()];
+    };
+    let parsed: Vec<String> = arr
+        .iter()
+        .filter_map(|v| {
+            if let Some(s) = v.as_str() {
+                Some(s.to_string())
+            } else {
+                v.get("principal")
+                    .and_then(|p| p.as_str())
+                    .map(|p| p.to_string())
             }
-            parsed
         })
-        .unwrap_or_default()
+        .collect();
+    // A non-empty array that parsed to nothing is malformed data, not
+    // an unrestricted ACL: the empty Vec means public viewer access in
+    // allowed_with_roles, so fail closed instead.
+    if !arr.is_empty() && parsed.is_empty() {
+        tracing::warn!("malformed non-empty visible_to ACL; failing closed");
+        return vec!["__invalid_acl__".to_string()];
+    }
+    parsed
 }
 
 /// §5.6 — extract visible_to as (principal, role) pairs. Plain string entries
 /// default to role "viewer"; {principal, role} objects carry their role
 /// (unknown/missing roles coerce to "viewer").
 pub fn extract_acl_with_roles(metadata: &Value) -> Vec<(String, String)> {
-    metadata
-        .get("visible_to")
-        .and_then(|v| v.as_array())
-        .map(|arr| {
-            let parsed: Vec<(String, String)> = arr
-                .iter()
-                .filter_map(|v| {
-                    if let Some(s) = v.as_str() {
-                        Some((s.to_string(), "viewer".to_string()))
-                    } else if let Some(p) = v.get("principal").and_then(|p| p.as_str()) {
-                        let role = v
-                            .get("role")
-                            .and_then(|r| r.as_str())
-                            .filter(|r| matches!(*r, "viewer" | "editor" | "owner"))
-                            .unwrap_or("viewer");
-                        Some((p.to_string(), role.to_string()))
-                    } else {
-                        None
-                    }
-                })
-                .collect();
-            // Same fail-closed rule as extract_visible_to: every element of a
-            // non-empty array being malformed must not look like an
-            // unrestricted ACL.
-            if !arr.is_empty() && parsed.is_empty() {
-                tracing::warn!("malformed non-empty visible_to ACL; failing closed");
-                return vec![("__invalid_acl__".to_string(), "viewer".to_string())];
+    if is_damaged_metadata(metadata) {
+        return vec![(DAMAGED_METADATA_PRINCIPAL.to_string(), "viewer".to_string())];
+    }
+    let Some(v) = metadata.get("visible_to") else {
+        return Vec::new(); // absent => unrestricted
+    };
+    let Some(arr) = v.as_array() else {
+        // Present but malformed type (string/object/null/number/bool): fail
+        // closed so a mis-shaped ACL never grants access. ns-748.
+        tracing::warn!("malformed visible_to (not an array); failing closed");
+        return vec![("__invalid_acl__".to_string(), "viewer".to_string())];
+    };
+    let parsed: Vec<(String, String)> = arr
+        .iter()
+        .filter_map(|v| {
+            if let Some(s) = v.as_str() {
+                Some((s.to_string(), "viewer".to_string()))
+            } else if let Some(p) = v.get("principal").and_then(|p| p.as_str()) {
+                let role = v
+                    .get("role")
+                    .and_then(|r| r.as_str())
+                    .filter(|r| matches!(*r, "viewer" | "editor" | "owner"))
+                    .unwrap_or("viewer");
+                Some((p.to_string(), role.to_string()))
+            } else {
+                None
             }
-            parsed
         })
-        .unwrap_or_default()
+        .collect();
+    // Same fail-closed rule as extract_visible_to: every element of a
+    // non-empty array being malformed must not look like an
+    // unrestricted ACL.
+    if !arr.is_empty() && parsed.is_empty() {
+        tracing::warn!("malformed non-empty visible_to ACL; failing closed");
+        return vec![("__invalid_acl__".to_string(), "viewer".to_string())];
+    }
+    parsed
 }
 
 /// Validate `metadata.visible_to` shape for SHACL (`src/rdf/shacl.rs`).
@@ -234,6 +307,14 @@ pub fn can_write_memory(principal: &str, user_id: &str, metadata: &Value) -> boo
     )
 }
 
+/// True when a row carries an access list: `metadata.visible_to` is present,
+/// even when JSON null. A malformed list (including null or a non-array)
+/// still counts -- callers that gate writes on this must fail closed rather
+/// than fall back to the no-access-list behavior.
+pub fn has_access_list(metadata: &Value) -> bool {
+    metadata.get("visible_to").is_some()
+}
+
 /// §5.4 / §5.6 — namespace write permission via ReBAC.
 ///
 /// The namespace-level write gate:
@@ -282,8 +363,33 @@ pub fn can_execute_action_on_row(
     )
 }
 
+/// Marker key placed on a synthetic metadata object when the stored JSON was
+/// damaged/non-empty but unparseable. This must never be treated as public.
+pub const DAMAGED_METADATA_SENTINEL_KEY: &str = "__ns_damaged_metadata__";
+/// Principal token used in the synthetic ACL for damaged metadata.
+pub const DAMAGED_METADATA_PRINCIPAL: &str = "__damaged_metadata__";
+
+/// A metadata value that fails closed for non-admin visibility checks.
+pub fn damaged_metadata_sentinel() -> Value {
+    serde_json::json!({
+        DAMAGED_METADATA_SENTINEL_KEY: true,
+        "visible_to": [DAMAGED_METADATA_PRINCIPAL]
+    })
+}
+
+/// True when `metadata` is the synthetic fail-closed sentinel for damaged JSON.
+pub fn is_damaged_metadata(metadata: &Value) -> bool {
+    metadata
+        .get(DAMAGED_METADATA_SENTINEL_KEY)
+        .and_then(Value::as_bool)
+        == Some(true)
+}
+
 /// §5.6 — restricted when visible_to non-empty and lacks wildcard.
 pub fn is_restricted(metadata: &Value) -> bool {
+    if is_damaged_metadata(metadata) {
+        return true;
+    }
     let acl = extract_visible_to(metadata);
     !acl.is_empty() && !acl.iter().any(|e| e == "*")
 }
@@ -297,8 +403,14 @@ pub fn can_publish_to_mesh(metadata: &Value, peer_principals: &[String]) -> bool
     acl.iter().any(|e| peer_principals.iter().any(|p| p == e))
 }
 
+/// Shared lock for tests that mutate process-global env vars (`NEUROSTRATA_*`,
+/// `HOME`/`USERPROFILE`). Daemon tests also take this lock so env-mutating
+/// principal tests do not race across modules.
 #[cfg(test)]
-mod tests {
+pub(crate) static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(test)]
+pub(crate) mod tests {
     use super::*;
 
     // §5.2 allowed — owner, stranger, wildcard, admin, empty user, unrestricted, restricted.
@@ -312,6 +424,24 @@ mod tests {
     fn allowed_stranger_restricted() {
         assert!(!allowed("bob", "alice", "viewer", &["alice".into()]));
         assert!(!allowed("bob", "alice", "editor", &["alice".into()]));
+    }
+
+    #[test]
+    fn damaged_metadata_is_fail_closed_but_admin_and_owner_pass() {
+        let damaged = damaged_metadata_sentinel();
+        assert!(is_damaged_metadata(&damaged));
+        assert!(is_restricted(&damaged));
+        assert_eq!(
+            extract_visible_to(&damaged),
+            vec![DAMAGED_METADATA_PRINCIPAL.to_string()]
+        );
+        assert_eq!(
+            extract_acl_with_roles(&damaged),
+            vec![(DAMAGED_METADATA_PRINCIPAL.to_string(), "viewer".to_string())]
+        );
+        assert!(!can_read_memory("stranger", "alice", &damaged));
+        assert!(can_read_memory("admin", "alice", &damaged));
+        assert!(can_read_memory("alice", "alice", &damaged));
     }
 
     #[test]
@@ -385,9 +515,220 @@ mod tests {
     #[test]
     fn resolve_principal_admin_honors() {
         assert_eq!(resolve_principal("admin", Some("eve")), "eve");
-        assert_eq!(resolve_principal("admin", Some("  eve  ")), "  eve  "); // filter trims empty only, not whitespace
+        assert_eq!(resolve_principal("admin", Some("  eve  ")), "eve"); // trimmed
         assert_eq!(resolve_principal("admin", Some("")), "admin");
         assert_eq!(resolve_principal("admin", None), "admin");
+        assert_eq!(resolve_principal("admin", Some("   ")), "admin");
+    }
+
+    pub(crate) struct EnvGuard {
+        key: &'static str,
+        prev: Option<String>,
+    }
+    impl EnvGuard {
+        pub(crate) fn set(key: &'static str, val: &str) -> Self {
+            let prev = std::env::var(key).ok();
+            std::env::set_var(key, val);
+            Self { key, prev }
+        }
+        pub(crate) fn unset(key: &'static str) -> Self {
+            let prev = std::env::var(key).ok();
+            std::env::remove_var(key);
+            Self { key, prev }
+        }
+        /// Change the value while keeping the original snapshot for `Drop`.
+        pub(crate) fn update(&mut self, val: &str) {
+            std::env::set_var(self.key, val);
+        }
+        /// Remove the key while keeping the original snapshot for `Drop`.
+        pub(crate) fn clear(&mut self) {
+            std::env::remove_var(self.key);
+        }
+    }
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            if let Some(v) = &self.prev {
+                std::env::set_var(self.key, v);
+            } else {
+                std::env::remove_var(self.key);
+            }
+        }
+    }
+
+    /// Isolates `HOME`/`USERPROFILE` so tests never read the real user config.
+    /// Lock-free (F0019): callers hold `ENV_LOCK` when the test mutates other
+    /// environment variables; `HomeGuard` only owns the two home variables.
+    pub(crate) struct HomeGuard {
+        _dir: tempfile::TempDir,
+        home: std::path::PathBuf,
+        real_home: Option<std::path::PathBuf>,
+        prev_home: Option<std::ffi::OsString>,
+        prev_userprofile: Option<std::ffi::OsString>,
+    }
+    impl HomeGuard {
+        pub(crate) fn empty() -> Self {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let home = dir.path().to_path_buf();
+            let real_home = crate::util::home_dir();
+            let prev_home = std::env::var_os("HOME");
+            let prev_userprofile = std::env::var_os("USERPROFILE");
+            std::env::set_var("HOME", &home);
+            std::env::set_var("USERPROFILE", &home);
+            let guard = Self {
+                _dir: dir,
+                home,
+                real_home,
+                prev_home,
+                prev_userprofile,
+            };
+            guard.assert_isolated();
+            guard
+        }
+        /// The isolated home path tests build their fixtures under.
+        pub(crate) fn home(&self) -> &std::path::Path {
+            &self.home
+        }
+        /// F0019: prove home resolution reads only the isolated directory, not
+        /// the developer's real `HOME`/`USERPROFILE`.
+        pub(crate) fn assert_isolated(&self) {
+            assert_eq!(
+                std::env::var_os("HOME").map(std::path::PathBuf::from),
+                Some(self.home.clone()),
+                "HOME must resolve to the isolated test home"
+            );
+            assert_eq!(
+                std::env::var_os("USERPROFILE").map(std::path::PathBuf::from),
+                Some(self.home.clone()),
+                "USERPROFILE must resolve to the isolated test home"
+            );
+            assert_eq!(
+                crate::util::home_dir().as_deref(),
+                Some(self.home.as_path()),
+                "home resolution must not read the real user home"
+            );
+            if let Some(real) = &self.real_home {
+                assert_ne!(
+                    self.home.as_path(),
+                    real.as_path(),
+                    "the isolated home must differ from the real user home"
+                );
+            }
+        }
+        pub(crate) fn with_default_principal(principal: &str) -> Self {
+            let g = Self::empty();
+            g.publish_default_principal(principal);
+            g
+        }
+        pub(crate) fn publish_default_principal(&self, principal: &str) {
+            self.publish_config(&format!(r#"{{"default_principal":"{}"}}"#, principal));
+        }
+        /// Write the user config beside its final name and rename it into
+        /// place: a store opening in another test must never read it half
+        /// written.
+        pub(crate) fn publish_config(&self, contents: &str) {
+            let cfg_dir = self.home.join(".config").join("neurostrata");
+            std::fs::create_dir_all(&cfg_dir).expect("mkdir config");
+            let staged = cfg_dir.join("config.json.tmp");
+            std::fs::write(&staged, contents).expect("write config");
+            std::fs::rename(&staged, cfg_dir.join("config.json")).expect("publish config");
+        }
+    }
+    impl Drop for HomeGuard {
+        fn drop(&mut self) {
+            if let Some(v) = &self.prev_home {
+                std::env::set_var("HOME", v);
+            } else {
+                std::env::remove_var("HOME");
+            }
+            if let Some(v) = &self.prev_userprofile {
+                std::env::set_var("USERPROFILE", v);
+            } else {
+                std::env::remove_var("USERPROFILE");
+            }
+        }
+    }
+
+    /// F0035: a config rewrite mid-process must be observed without restart.
+    #[test]
+    fn config_principal_rewrite_is_observed_without_restart() {
+        let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let home = HomeGuard::with_default_principal("first-principal");
+        let _p = EnvGuard::unset("NEUROSTRATA_PRINCIPAL");
+        let _s = EnvGuard::unset("NEUROSTRATA_STRICT_REBAC");
+        assert_eq!(current_authenticated_principal(), "first-principal");
+        home.publish_default_principal("second-principal");
+        assert_eq!(current_authenticated_principal(), "second-principal");
+        home.assert_isolated();
+    }
+
+    // Called by the ENV_LOCK poison regression test in src/server.rs.
+    #[test]
+    pub(crate) fn current_authenticated_principal_trims_and_ignores_empty() {
+        let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _home = HomeGuard::empty();
+        let _p = EnvGuard::set("NEUROSTRATA_PRINCIPAL", "  alice  ");
+        let _s = EnvGuard::unset("NEUROSTRATA_STRICT_REBAC");
+        assert_eq!(current_authenticated_principal(), "alice");
+    }
+
+    /// #723 J-P1-5: a panicking env-mutating test must restore the variable
+    /// through its RAII guard and must not make later env tests panic on the
+    /// poisoned lock. Exercises the real lock and the converted site.
+    #[test]
+    fn a_panicking_env_test_restores_env_and_does_not_poison_other_tests() {
+        let key = "NEUROSTRATA_STRICT_REBAC";
+        let prev = {
+            let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            std::env::var(key).ok()
+        };
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let _restore = EnvGuard::set(key, "1");
+            panic!("simulated env test failure");
+        }));
+        assert!(panicked.is_err(), "the simulated test must panic");
+        assert_eq!(
+            std::env::var(key).ok(),
+            prev,
+            "a panicking env test must not leave the variable mutated"
+        );
+        assert!(
+            ENV_LOCK.is_poisoned(),
+            "the panic must have poisoned the lock so recovery is exercised"
+        );
+        // The real converted site and a fresh lock acquisition both recover.
+        strict_mode_overrides_the_env_principal();
+        current_authenticated_principal_trims_and_ignores_empty();
+        drop(ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner()));
+    }
+
+    /// #707 P2-3: strict mode is fail-closed and must not be overridable by the
+    /// principal env var -- an override to "admin" included.
+    #[test]
+    pub(crate) fn strict_mode_overrides_the_env_principal() {
+        let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _home = HomeGuard::empty();
+        let _p = EnvGuard::set("NEUROSTRATA_PRINCIPAL", "admin");
+        let _s = EnvGuard::set("NEUROSTRATA_STRICT_REBAC", "1");
+        assert_eq!(current_authenticated_principal(), "anonymous");
+    }
+
+    // resolve_mcp_principal removed (dead in production; server::resolve_request_principal
+    // is the request-path resolver). F12: split responsibilities documented at server resolver.
+    // Coverage for resolve_request_principal lives in src/server.rs #[cfg(test)] mod tests
+    // (kept out of rebac.rs because integration-test shims compile this module without mod server).
+
+    /// #683: when nothing is configured, the default is non-privileged.
+    // Called by the ENV_LOCK poison regression test in src/server.rs.
+    #[test]
+    pub(crate) fn default_principal_without_config_or_env_is_not_admin() {
+        let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _home = HomeGuard::empty();
+        let _p = EnvGuard::unset("NEUROSTRATA_PRINCIPAL");
+        let _s = EnvGuard::unset("NEUROSTRATA_STRICT_REBAC");
+        let principal = current_authenticated_principal();
+        assert_ne!(principal, "admin");
+        assert_eq!(principal, "anonymous");
     }
 
     // §5.6 / §5.7 backward compatibility — visible_to absent → allowed.
@@ -402,6 +743,16 @@ mod tests {
         let meta = serde_json::json!({"user_id":"alice"});
         assert!(!can_write_memory("bob", "alice", &meta)); // editor restricted to owner/admin
         assert!(can_write_memory("alice", "alice", &meta));
+    }
+
+    #[test]
+    fn has_access_list_is_presence_not_permissiveness() {
+        assert!(!has_access_list(&serde_json::json!({})));
+        assert!(has_access_list(&serde_json::json!({ "visible_to": null })));
+        assert!(has_access_list(&serde_json::json!({ "visible_to": [] })));
+        assert!(has_access_list(
+            &serde_json::json!({ "visible_to": "alice" })
+        ));
     }
 
     #[test]
@@ -517,6 +868,37 @@ mod tests {
         let mixed = serde_json::json!({"user_id":"alice","visible_to":[42,"bob"]});
         assert!(can_read_memory("bob", "alice", &mixed));
         assert!(!can_read_memory("carol", "alice", &mixed));
+    }
+
+    // P1 (ns-748): a present but malformed visible_to (scalar/object/null) must
+    // fail closed, not collapse to an unrestricted ACL. Absent visible_to keeps
+    // the backward-compatible unrestricted read behavior.
+    #[test]
+    fn present_malformed_visible_to_scalar_fails_closed() {
+        let meta = serde_json::json!({"user_id":"alice","visible_to":"alice"});
+        assert_eq!(extract_visible_to(&meta), vec!["__invalid_acl__"]);
+        assert_eq!(
+            extract_acl_with_roles(&meta),
+            vec![("__invalid_acl__".to_string(), "viewer".to_string())]
+        );
+        assert!(!can_read_memory("bob", "alice", &meta));
+        // Owner/admin bypasses are independent of ACL parsing.
+        assert!(can_read_memory("alice", "alice", &meta));
+        assert!(can_read_memory("admin", "alice", &meta));
+    }
+
+    #[test]
+    fn present_malformed_visible_to_object_fails_closed() {
+        let meta = serde_json::json!({"user_id":"alice","visible_to":{"principal":"alice"}});
+        assert_eq!(extract_visible_to(&meta), vec!["__invalid_acl__"]);
+        assert!(!can_read_memory("bob", "alice", &meta));
+    }
+
+    #[test]
+    fn present_malformed_visible_to_null_fails_closed() {
+        let meta = serde_json::json!({"user_id":"alice","visible_to":null});
+        assert_eq!(extract_visible_to(&meta), vec!["__invalid_acl__"]);
+        assert!(!can_read_memory("bob", "alice", &meta));
     }
 
     // §5.4 / §5.6 namespace write gate must fail closed on blank credentials:

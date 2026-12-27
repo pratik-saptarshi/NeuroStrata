@@ -1,5 +1,9 @@
 use crate::config::{DedupProviderMode, DeduplicationConfig};
-use crate::events::{EpisodicPointerEcho, ExportFreshnessDirty, GuardEventLog, ThalamicBus};
+use crate::diagnostic::classify::read_rows_with_optional_pin;
+use crate::events::{
+    EpisodicPointerEcho, EventOutbox, ExportFreshnessDirty, GuardEventLog, OutboxConfig,
+    ThalamicBus,
+};
 use crate::judgment::DeduplicationChecker;
 use crate::traits::{Embedder, VectorStore};
 use axum::{
@@ -17,6 +21,15 @@ use tokio::sync::oneshot;
 /// process-scoped temp directory, so a test binary never reads, creates, or
 /// deletes the operator's real `~/.config/neurostrata/daemon.token`.
 fn token_config_dir() -> PathBuf {
+    // The per-thread test override must win over the process-wide env var:
+    // otherwise a developer shell (or CI) that exports NEUROSTRATA_TOKEN_DIR
+    // silently defeats the isolation that tests relying on it assume.
+    #[cfg(test)]
+    {
+        if let Some(dir) = TEST_TOKEN_DIR_OVERRIDE.with(|dir| dir.borrow().clone()) {
+            return dir;
+        }
+    }
     if let Ok(val) = std::env::var("NEUROSTRATA_TOKEN_DIR") {
         if !val.trim().is_empty() {
             return PathBuf::from(val);
@@ -32,7 +45,7 @@ fn token_config_dir() -> PathBuf {
     }
     #[cfg(not(test))]
     {
-        let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("/tmp"));
+        let home = crate::util::home_dir().unwrap_or_else(|| PathBuf::from("/tmp"));
         home.join(".config").join("neurostrata")
     }
 }
@@ -43,8 +56,50 @@ pub(crate) fn token_path() -> PathBuf {
     token_config_dir().join("daemon.token")
 }
 
+/// The operator token file's full path (DR-5): the second credential the
+/// destructive routes require, and the secret the session-attestation subkey
+/// is derived from (#766). One source of truth for the daemon and the tests
+/// that read or replace it.
+pub(crate) fn operator_token_path() -> PathBuf {
+    token_config_dir().join("operator.token")
+}
+
 #[cfg(test)]
 static TEST_TOKEN_DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+// A per-thread token directory for tests that must make a credential
+// deliberately unusable (a directory at the token path, an empty file).
+// Mutating the process-wide test token dir for that would race every other
+// test in the binary that mints or verifies an attestation; the override
+// confines the damage to the calling thread and is cleared on return.
+#[cfg(test)]
+thread_local! {
+    static TEST_TOKEN_DIR_OVERRIDE: std::cell::RefCell<Option<PathBuf>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Run `f` with this thread's token directory pointed at a fresh temp dir.
+/// Nothing outside the thread sees it, and the directory is removed (and the
+/// override cleared) on return, including on panic. Sync tests only: the
+/// override lives on the thread that sets it.
+#[cfg(test)]
+pub(crate) fn with_isolated_token_dir<T>(f: impl FnOnce(&Path) -> T) -> T {
+    struct Restore(PathBuf);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            TEST_TOKEN_DIR_OVERRIDE.with(|dir| *dir.borrow_mut() = None);
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let dir = std::env::temp_dir().join(format!(
+        "neurostrata-test-token-isolated-{}",
+        uuid::Uuid::new_v4()
+    ));
+    std::fs::create_dir_all(&dir).expect("create isolated token dir");
+    TEST_TOKEN_DIR_OVERRIDE.with(|slot| *slot.borrow_mut() = Some(dir.clone()));
+    let _restore = Restore(dir.clone());
+    f(&dir)
+}
 
 /// A fresh token: two v4 UUIDs' raw bytes, hex-encoded (64 chars) --
 /// ~244 bits of CSPRNG entropy (122 per UUID after the version and
@@ -149,8 +204,17 @@ pub(crate) fn load_or_create_daemon_token() -> String {
 /// the operator token is a second file, not a second factor. Same-UID
 /// local processes remain trusted by design (loopback architecture).
 pub(crate) fn load_or_create_operator_token() -> String {
-    load_or_create_token_file(&token_config_dir().join("operator.token"))
+    load_or_create_token_file(&operator_token_path())
 }
+
+/// Read the operator token without creating it. The session-attestation
+/// verify path must use this: creating a fresh secret during verification
+/// could never reproduce an existing MAC and would silently retry forever,
+/// whereas a missing/empty/unreadable file must simply fail closed (#766).
+pub(crate) fn read_operator_token() -> Option<String> {
+    read_token_file("operator.token")
+}
+
 /// Read a token file's contents for a client: the trimmed value, or None
 /// when no usable token is there. Creation is the daemon's job; clients
 /// only read.
@@ -203,12 +267,19 @@ pub(crate) fn credential_file_test_lock() -> std::sync::MutexGuard<'static, ()> 
 
 /// `std::env` is process-global, so tests that mutate or depend on
 /// `NEUROSTRATA_PROJECT_ROOT` (`PROJECT_ROOT_ENV`) across modules must share a
-/// single lock.
+/// single lock. Reuse the rebac lock so principal/config env tests cannot race.
 #[cfg(test)]
-pub(crate) static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+pub(crate) use crate::rebac::ENV_LOCK;
 
 #[cfg(test)]
 pub(crate) fn project_root_env_test_lock() -> std::sync::MutexGuard<'static, ()> {
+    ENV_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+#[cfg(test)]
+pub(crate) fn project_root_env_test_lock_blocking() -> std::sync::MutexGuard<'static, ()> {
     ENV_LOCK
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -242,7 +313,10 @@ fn is_loopback_host(value: &str) -> bool {
     } else {
         value.split(':').next().unwrap_or(value)
     };
-    matches!(host, "127.0.0.1" | "::1") || host.eq_ignore_ascii_case("localhost")
+    host.eq_ignore_ascii_case("localhost")
+        || host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
 }
 
 /// Whether an `Origin` header value names this machine. Only a loopback
@@ -270,6 +344,48 @@ fn unauthorized() -> axum::response::Response {
              daemon.token and operator.token there, and restart (they are regenerated)",
         ))
         .unwrap()
+}
+
+/// Tags store work done by an HTTP route with the route's pattern, so a held
+/// store turn names the route that holds it. The raw path stays out: the tag
+/// is shown to other callers, and a path may carry ids. /mcp re-tags per tool.
+async fn store_caller_middleware(
+    req: axum::http::Request<axum::body::Body>,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    let route = req.extensions().get::<axum::extract::MatchedPath>();
+    let tag = format!("http:{}", route.map_or("(no route)", |r| r.as_str()));
+    crate::store::ladybug::with_store_caller(tag, None, next.run(req)).await
+}
+
+#[cfg(test)]
+mod store_caller_middleware_tests {
+    use tower::ServiceExt;
+
+    #[tokio::test]
+    async fn a_routed_request_is_tagged_with_its_route_pattern() {
+        let app = axum::Router::new()
+            .route(
+                "/probe/{id}",
+                axum::routing::get(|| async {
+                    crate::store::ladybug::current_store_caller()
+                        .map_or_else(|| "untagged".to_string(), |c| c.full())
+                }),
+            )
+            .layer(axum::middleware::from_fn(super::store_caller_middleware));
+        let response = app
+            .oneshot(
+                axum::http::Request::get("/probe/7")
+                    .body(axum::body::Body::empty())
+                    .expect("a request"),
+            )
+            .await
+            .expect("a response");
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("a body");
+        assert_eq!(String::from_utf8_lossy(&body), "http:/probe/{id}");
+    }
 }
 
 /// Axum middleware that decides whether a caller may use the daemon at
@@ -345,7 +461,7 @@ async fn auth_middleware(
                 return forbidden(
                     "forbidden -- this route also requires the operator token \
                      (X-NeuroStrata-Operator; see operator.token in the config directory)",
-                )
+                );
             }
         }
     }
@@ -357,7 +473,11 @@ async fn auth_middleware(
     let _memory_guard = (req.uri().path() != "/mcp").then(|| {
         crate::procmem::CallGuard::begin_lazy(|| format!("http:{}", req.uri().path()), None)
     });
-    next.run(req).await
+    if crate::rebac::current_authenticated_principal() == "admin" {
+        AUTHENTICATED_ADMIN_TRANSPORT.scope((), next.run(req)).await
+    } else {
+        next.run(req).await
+    }
 }
 
 /// How often the daemon flushes to durable storage. Anything written between
@@ -434,6 +554,8 @@ struct AppState {
     operator_token: String,
     /// The watch service for daemon watch composition and HTTP parity shims.
     watch: Arc<crate::ingest_watch::IngestWatchService>,
+    /// What a file touch has already sent each session, per epoch.
+    delivered: crate::context::delivered::DeliveredLedger,
 }
 
 #[derive(Deserialize)]
@@ -505,26 +627,29 @@ pub async fn start_daemon(
     // project.
     // Each harness config keeps its own namespace; a config naming none is
     // not written (an empty or made-up namespace is never written).
-    let startup_root = resolve_project_root();
-    let _ = crate::task::harness_plugins::auto_install_detected_plugins(
-        &startup_root,
-        crate::task::harness_plugins::ConfigNamespace::Keep(None),
-        None,
-    );
+    match served_project_root() {
+        Some(root) => {
+            let _ = crate::task::harness_plugins::boot_install_plugins(&root);
+        }
+        None => tracing::info!(
+            "the daemon's working folder is not a project; no plugins installed there"
+        ),
+    }
     if let Ok(cfg) = crate::config::Config::load() {
         for dir in cfg.project_contexts.values() {
-            let _ = crate::task::harness_plugins::auto_install_detected_plugins(
-                dir,
-                crate::task::harness_plugins::ConfigNamespace::Keep(None),
-                None,
-            );
+            let _ = crate::task::harness_plugins::boot_install_project_context(dir);
         }
     }
-    // The port the MCP proxy and CLI hardcode; changing it changes the wire
-    // contract, so production never does. Tests pass an ephemeral address to
-    // `start_daemon_on` directly.
+    // Resolved once from flag, environment, config, or the built-in default;
+    // no component keeps a private copy of the address. Tests pass an
+    // ephemeral address to `start_daemon_on` directly.
+    let addr = crate::daemon_addr::current_result()?;
+    eprintln!(
+        "NeuroStrata daemon address resolved: {}",
+        addr.status_description()
+    );
     start_daemon_on(
-        "127.0.0.1:34343".to_string(),
+        addr.addr().to_string(),
         embedder,
         vector_store,
         deduplication_config,
@@ -551,26 +676,246 @@ pub(crate) const BUS_CAPACITY: usize = 10_000;
 /// is a fixed-size `FLOAT[N]`, and the wrong width is a rejected write.
 ///
 /// `project_root` anchors `EpisodicPointerEcho`'s buffer. The production
-/// caller is [`daemon_bus`], which resolves it from the environment rather
-/// than guessing from the process's directory; tests pass a scratch root.
+/// caller is [`daemon_bus`], which passes [`served_project_root`]: `None`
+/// when the daemon serves no project, and the echo then writes nothing.
+/// Tests pass a scratch root.
+///
+/// The durable event outbox is opened from [`event_outbox_dir`] and attached
+/// here, before any subscriber registers, so startup replay is queued ahead of
+/// every live pulse. If it cannot open the bus still starts: audit and mesh
+/// events fall back to the lossy queue and the failure is logged at `ERROR`
+/// rather than taking the daemon down.
 pub(crate) fn build_thalamic_bus(
     vector_store: Arc<dyn VectorStore>,
     dimensions: usize,
-    project_root: impl Into<PathBuf>,
+    project_root: impl Into<Option<PathBuf>>,
 ) -> Arc<ThalamicBus> {
-    let bus = Arc::new(ThalamicBus::new(BUS_CAPACITY));
-    bus.attach_store(vector_store);
+    match event_outbox_dir() {
+        Ok(dir) => build_thalamic_bus_at(vector_store, dimensions, project_root, dir),
+        Err(err) => {
+            // No home and no safe owner-only fallback: never replay a durable
+            // file a different local user could have planted under /tmp.
+            tracing::error!(
+                "no safe durable event outbox location: {err}; audit and mesh events stay on the lossy bounded queue"
+            );
+            let bus = Arc::new(ThalamicBus::new(BUS_CAPACITY));
+            register_default_subscribers(&bus, vector_store, dimensions, project_root);
+            bus
+        }
+    }
+}
+
+pub(crate) async fn startup_recovery_pass(
+    store: &Arc<dyn VectorStore>,
+    bus: &Arc<ThalamicBus>,
+) -> bool {
+    let pulses = crate::task::replay_pending_completion_events(store, bus).await;
+    // Legacy staged follow-ups whose parent already finished are opened in the
+    // same recovery loop: the commit list did not exist when they were parked,
+    // so nothing else would ever activate them.
+    let activation = crate::task::activate_legacy_staged_follow_ups(store).await;
+    let clean = pulses.emitted.is_empty()
+        && !pulses.pending
+        && activation.activated.is_empty()
+        && !activation.pending;
+    if !clean {
+        tracing::warn!(
+            "startup recovery pending: {} completion pulse(s), {} follow-up(s) activated, replay pending: {}, activation pending: {}; retrying",
+            pulses.emitted.len(),
+            activation.activated.len(),
+            pulses.pending,
+            activation.pending
+        );
+    }
+    clean
+}
+
+pub(crate) async fn run_startup_recovery_loop(
+    store: Arc<dyn VectorStore>,
+    bus: Arc<ThalamicBus>,
+    period: std::time::Duration,
+) {
+    let mut interval = tokio::time::interval(period);
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        interval.tick().await;
+        let _clean = startup_recovery_pass(&store, &bus).await;
+        // Stay armed even after a clean pass: a completion whose emit fails
+        // after this pass leaves a durable outbox row that must be replayed
+        // without a daemon restart (ns-748).
+    }
+}
+
+fn register_default_subscribers(
+    bus: &Arc<ThalamicBus>,
+    vector_store: Arc<dyn VectorStore>,
+    dimensions: usize,
+    project_root: impl Into<Option<PathBuf>>,
+) {
+    bus.attach_store(vector_store.clone());
     bus.register(Box::new(EpisodicPointerEcho::new(project_root)));
     bus.register(Box::new(ExportFreshnessDirty::new(dimensions)));
     bus.register(Box::new(GuardEventLog::new(dimensions)));
     bus.register(Box::new(
         crate::events::subscribers::PostIngestNormalize::new(),
     ));
+    // Recovery runs once subscribers are in place: the bus cannot replay a
+    // pulse lost between the parent's commit and `emit`. It uses durable
+    // store state, not in-memory bus state, so it needs no old process. A
+    // transient store error must not strand it until the next daemon
+    // restart, and a later emit failure must not wait for a restart either.
+    let replay_store = vector_store.clone();
+    let replay_bus = Arc::clone(bus);
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        handle.spawn(crate::store::ladybug::in_background(
+            "completion-replay",
+            run_startup_recovery_loop(replay_store, replay_bus, std::time::Duration::from_secs(30)),
+        ));
+    } else {
+        tracing::warn!(
+            "no current tokio runtime; skipping startup recovery loop (pending completion events will not be replayed in this process)"
+        );
+    }
+}
+
+/// [`build_thalamic_bus`] with an explicit outbox directory. Production
+/// resolves it from the environment; the durable-wiring test opens the same
+/// directory twice (the restart half of the append/replay contract).
+fn build_thalamic_bus_at(
+    vector_store: Arc<dyn VectorStore>,
+    dimensions: usize,
+    project_root: impl Into<Option<PathBuf>>,
+    outbox_dir: PathBuf,
+) -> Arc<ThalamicBus> {
+    let bus = match EventOutbox::open(&outbox_dir) {
+        Ok(outbox) => Arc::new(ThalamicBus::with_outbox(
+            BUS_CAPACITY,
+            outbox,
+            OutboxConfig::default(),
+        )),
+        Err(err) => {
+            tracing::error!(
+                "event outbox could not open at {}: {err}; audit and mesh events stay on the lossy bounded queue",
+                outbox_dir.display()
+            );
+            Arc::new(ThalamicBus::new(BUS_CAPACITY))
+        }
+    };
+    register_default_subscribers(&bus, vector_store, dimensions, project_root);
     bus
+}
+
+/// Env var naming the event outbox directory.
+const EVENT_OUTBOX_DIR_ENV: &str = "NEUROSTRATA_EVENT_OUTBOX_DIR";
+
+/// Where the durable event outbox lives: a sibling of the database, by
+/// default, so it shares the database's backup and retention story and is
+/// excluded from DB snapshots by construction (it is outside the DB file).
+/// `NEUROSTRATA_EVENT_OUTBOX_DIR` overrides it for operators and tests.
+///
+/// Under `cargo test` an unset variable yields a fresh process-scoped temp
+/// directory per bus, so a test binary never reads or writes the operator's
+/// real outbox and parallel tests cannot replay each other's entries.
+fn event_outbox_dir() -> Result<PathBuf, String> {
+    if let Ok(val) = std::env::var(EVENT_OUTBOX_DIR_ENV) {
+        if !val.trim().is_empty() {
+            return Ok(PathBuf::from(val));
+        }
+    }
+    #[cfg(test)]
+    {
+        Ok(std::env::temp_dir().join(format!(
+            "neurostrata-test-event-outbox-{}-{}-{}",
+            current_uid(),
+            std::process::id(),
+            uuid::Uuid::now_v7()
+        )))
+    }
+    #[cfg(not(test))]
+    {
+        if let Ok(config) = crate::config::Config::from_default_path() {
+            if let Some(parent) = config.db_path.parent() {
+                return Ok(parent.join("event-outbox"));
+            }
+        }
+        if let Some(home) = crate::util::home_dir() {
+            return Ok(home
+                .join(".config")
+                .join("neurostrata")
+                .join("event-outbox"));
+        }
+        // No home: never use a predictable shared-temp path. A durable WAL
+        // there could be planted by another local user and replayed into the
+        // mesh. Create a UID-scoped, owner-only directory instead and refuse
+        // one that already exists with a foreign owner or loose permissions.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+            let dir =
+                std::env::temp_dir().join(format!("neurostrata-{}-event-outbox", current_uid()));
+            match std::fs::metadata(&dir) {
+                Ok(meta) => {
+                    if !meta.is_dir() || meta.uid() != current_uid() || meta.mode() & 0o077 != 0 {
+                        return Err(format!(
+                            "refusing insecure shared outbox directory {}",
+                            dir.display()
+                        ));
+                    }
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                    let mut builder = std::fs::DirBuilder::new();
+                    builder.mode(0o700);
+                    builder.create(&dir).map_err(|e| {
+                        format!(
+                            "could not create owner-only outbox directory {}: {e}",
+                            dir.display()
+                        )
+                    })?;
+                    let meta = std::fs::metadata(&dir).map_err(|e| e.to_string())?;
+                    if meta.uid() != current_uid() || meta.mode() & 0o077 != 0 {
+                        return Err(format!(
+                            "refusing insecure shared outbox directory {}",
+                            dir.display()
+                        ));
+                    }
+                }
+                Err(err) => {
+                    return Err(format!(
+                        "cannot inspect outbox directory {}: {err}",
+                        dir.display()
+                    ));
+                }
+            }
+            Ok(dir)
+        }
+        #[cfg(not(unix))]
+        {
+            Err("no home directory and no owner-only fallback for the event outbox".to_string())
+        }
+    }
+}
+
+#[cfg(unix)]
+fn current_uid() -> u32 {
+    unsafe { libc::getuid() }
+}
+
+#[cfg(not(unix))]
+fn current_uid() -> u32 {
+    0
 }
 
 /// Env var naming the project the daemon serves.
 const PROJECT_ROOT_ENV: &str = "NEUROSTRATA_PROJECT_ROOT";
+
+/// The single reader of [`PROJECT_ROOT_ENV`]: both [`resolve_project_root`]
+/// and [`served_project_root`] consume this, so the "unset or empty means
+/// fall back" rule cannot drift between them.
+fn project_root_env() -> Option<PathBuf> {
+    std::env::var_os(PROJECT_ROOT_ENV)
+        .filter(|root| !root.is_empty())
+        .map(PathBuf::from)
+}
 
 /// The project the daemon serves, named by the operator. Under
 /// `systemd --user` the daemon's cwd is `$HOME`, so the process directory is
@@ -578,11 +923,17 @@ const PROJECT_ROOT_ENV: &str = "NEUROSTRATA_PROJECT_ROOT";
 /// wrong project's buffer entirely (task-8 review, C2). The env var is what
 /// a unit file or wrapper shell sets; the cwd stays as the fallback so a
 /// plain `neurostrata-mcp daemon` on a developer's machine still serves the
-/// tree it was started from.
+/// tree it was started from. The cwd is only a served root when it is a
+/// project and neither the home folder nor a filesystem root (the qualifier
+/// [`served_project_root`] applies; this function also bounds caller paths,
+/// so it answers even where nothing may be served).
+///
+/// This root also bounds caller-path checks, so it always answers; where the
+/// daemon writes files is [`served_project_root`]'s answer.
 pub(crate) fn resolve_project_root() -> PathBuf {
-    match std::env::var_os(PROJECT_ROOT_ENV) {
-        Some(root) if !root.is_empty() => PathBuf::from(root),
-        _ => match std::env::current_dir() {
+    match project_root_env() {
+        Some(root) => root,
+        None => match std::env::current_dir() {
             Ok(dir) => dir,
             // An empty root would make the echo path relative to the process
             // directory -- the very `$HOME` symptom the env anchor exists to
@@ -597,6 +948,46 @@ pub(crate) fn resolve_project_root() -> PathBuf {
             }
         },
     }
+}
+
+/// The project the daemon writes plugin and session files into: the env var
+/// as given, else the process directory only when it is a project (a git
+/// checkout or a folder holding `.NeuroStrata/config.json`). An autostarted
+/// daemon starts in the home folder or the binary's folder, and files written
+/// there belong to no project, so then there is no served root.
+///
+/// Scope note: this answer gates the `.NeuroStrata/sessions/` pointers only.
+/// The harness plugin refresh is driven by the configured projects instead,
+/// so a daemon with no served root still refreshes plugins for every project
+/// that has a `.NeuroStrata` folder; the two are deliberately not the same
+/// set.
+pub(crate) fn served_project_root() -> Option<PathBuf> {
+    let env = project_root_env();
+    // An unreadable cwd becomes the empty path, which is refused like a
+    // filesystem root.
+    let cwd = std::env::current_dir().unwrap_or_default();
+    served_root_for(env, &cwd, crate::util::home_dir().as_deref())
+}
+
+fn served_root_for(env: Option<PathBuf>, cwd: &Path, home: Option<&Path>) -> Option<PathBuf> {
+    if env.is_some() {
+        return env;
+    }
+    // A workspace folder above checkouts still counts when it holds a
+    // project config, so only these two refusals apply here.
+    if matches!(
+        crate::root_marker::refuse_root_target_with(cwd, home),
+        Some("home folder" | "filesystem root")
+    ) {
+        return None;
+    }
+    // A bare `.NeuroStrata` folder is no proof: earlier daemons left
+    // `plugins/` and `sessions/` in folders that are not projects. A git
+    // checkout counts only when its top is no home folder (a dotfiles repo).
+    let is_project = crate::paths::git_root_of_dir(&cwd.to_string_lossy()).is_some_and(|root| {
+        crate::root_marker::refuse_root_target_with(Path::new(&root), home).is_none()
+    }) || cwd.join(".NeuroStrata").join("config.json").is_file();
+    is_project.then(|| cwd.to_path_buf())
 }
 
 /// The caller-path policy (Task 2 re-file / J6 / `neurostrata-p1ex`): may the daemon act on
@@ -621,15 +1012,20 @@ pub(crate) fn check_caller_path(
     root: &Path,
     allowlist: &[PathBuf],
 ) -> Result<PathBuf, String> {
+    // Containment compares std's canonical forms, which are uniform (on
+    // Windows always `\\?\`); only the answer is simplified to `C:\...`.
+    // dunce keeps a path past MAX_PATH verbatim, so comparing dunce forms
+    // would put a long descendant outside a short root.
     let canonical_root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
     let resolved = resolve_caller_path(raw)?;
-    if resolved.starts_with(&canonical_root) {
-        return Ok(resolved);
+    let answer = || dunce::simplified(&resolved).to_path_buf();
+    if canonical_contains(&canonical_root, &resolved) {
+        return Ok(answer());
     }
     for entry in allowlist {
         let canonical_entry = std::fs::canonicalize(entry).unwrap_or_else(|_| entry.to_path_buf());
-        if resolved.starts_with(&canonical_entry) {
-            return Ok(resolved);
+        if canonical_contains(&canonical_entry, &resolved) {
+            return Ok(answer());
         }
     }
     Err(format!(
@@ -640,6 +1036,17 @@ pub(crate) fn check_caller_path(
         resolved.display(),
         canonical_root.display()
     ))
+}
+
+/// Containment decision for caller paths, factored out so the prefix form is
+/// explicit and testable. Both arguments must come from
+/// `std::fs::canonicalize`, which on Windows always yields the uniform
+/// `\\?\C:\...` spelling; a path past MAX_PATH and a short root then share
+/// the same prefix form. Passing a `dunce`-simplified root here would put a
+/// long, authorized descendant outside its own root (PR #386 review P2).
+/// Simplification belongs only in `check_caller_path`'s outward `answer`.
+fn canonical_contains(root: &Path, candidate: &Path) -> bool {
+    candidate.starts_with(root)
 }
 
 /// Resolve `raw` to the canonical path it names, per [`check_caller_path`].
@@ -691,7 +1098,7 @@ fn resolve_caller_path(raw: &Path) -> Result<PathBuf, String> {
                      on this machine, or its non-existent remainder is not plain \
                      relative components",
                     raw.display()
-                ))
+                ));
             }
         }
     }
@@ -728,7 +1135,7 @@ pub(crate) fn daemon_bus(
     vector_store: Arc<dyn VectorStore>,
     dimensions: usize,
 ) -> Arc<ThalamicBus> {
-    build_thalamic_bus(vector_store, dimensions, resolve_project_root())
+    build_thalamic_bus(vector_store, dimensions, served_project_root())
 }
 
 /// How often the mesh-worker drains the outbox when no mutation wakes it first.
@@ -747,14 +1154,27 @@ fn wire_mesh_publish(
     embedder: Arc<dyn Embedder>,
 ) {
     let project_root = resolve_project_root();
-    let mesh_dir = match crate::synaptic_mesh::storage::MeshStorage::read_pointer(&project_root) {
-        Ok(Some((_mesh_id, dir, _remote))) => dir,
-        Ok(None) => return,
-        Err(e) => {
-            tracing::warn!("mesh pointer unreadable; mesh outbox disabled: {e}");
-            return;
-        }
-    };
+    // Fail closed as soon as configuration indicates a mesh publish path: a
+    // pointer that exists but cannot be read still means the project is joined,
+    // and checked emits must keep failing rather than accept a sync record on
+    // the lossy queue.
+    if crate::synaptic_mesh::storage::MeshStorage::pointer_path(&project_root).exists() {
+        bus.expect_mesh_durability();
+    }
+    let (mesh_id, mesh_dir) =
+        match crate::synaptic_mesh::storage::MeshStorage::read_pointer(&project_root) {
+            Ok(Some((mesh_id, dir, _remote))) => (mesh_id, dir),
+            Ok(None) => return,
+            Err(e) => {
+                tracing::warn!("mesh pointer unreadable; mesh outbox disabled: {e}");
+                return;
+            }
+        };
+    // The project IS joined to a mesh. From here on a checked mesh emit must
+    // either be durably appended and acknowledged by `MeshOutbox`, or fail:
+    // if the wiring below cannot register the subscriber, the memory-write
+    // paths must not silently report a sync record the mesh never received.
+    bus.expect_mesh_durability();
 
     let outbox_dir = crate::synaptic_mesh::outbox::outbox_dir_for(&mesh_dir);
     let wake = Arc::new(tokio::sync::Notify::new());
@@ -768,7 +1188,15 @@ fn wire_mesh_publish(
             return;
         }
     };
-    match crate::events::subscribers::MeshOutbox::new(outbox_dir.clone(), wake.clone(), epoch) {
+    // Stamp every checked mesh emit with the mesh + epoch that owns it, so a
+    // replay after a mesh switch or purge keeps its original destination.
+    bus.set_mesh_binding(crate::events::MeshCapture { mesh_id, epoch });
+    match crate::events::subscribers::MeshOutbox::new_bound(
+        outbox_dir.clone(),
+        wake.clone(),
+        epoch,
+        mesh_id,
+    ) {
         Ok(sub) => {
             bus.register(Box::new(sub));
         }
@@ -781,25 +1209,25 @@ fn wire_mesh_publish(
         }
     }
     let store_for_drain = vector_store.clone();
-    tokio::spawn(mesh_drain_loop(project_root.clone(), wake, store_for_drain));
+    tokio::spawn(crate::store::ladybug::in_background(
+        "mesh-drain",
+        mesh_drain_loop(project_root.clone(), wake, store_for_drain, bus.clone()),
+    ));
 
     // Session start (spec §Triggers): ONE best-effort pull + validation,
     // never blocking startup beyond a 5s timeout and never crashing it.
-    tokio::spawn(session_start_mesh_pull(
-        project_root.clone(),
-        vector_store.clone(),
-        embedder.clone(),
+    tokio::spawn(crate::store::ladybug::in_background(
+        "mesh-pull",
+        session_start_mesh_pull(project_root.clone(), vector_store.clone(), embedder.clone()),
     ));
 
     // Consented periodic fetch (spec §Triggers: "optionally consented
     // periodic fetch"): only runs when the mesh manifest's policy opts in
     // (`policy.auto_pull_interval_secs`), never on a bare timer otherwise.
     if let Some(interval) = auto_pull_interval(&mesh_dir) {
-        tokio::spawn(periodic_mesh_pull(
-            project_root,
-            interval,
-            vector_store,
-            embedder,
+        tokio::spawn(crate::store::ladybug::in_background(
+            "mesh-pull",
+            periodic_mesh_pull(project_root, interval, vector_store, embedder),
         ));
     } else {
         tracing::debug!("mesh policy has no auto_pull_interval_secs — no periodic pull scheduled");
@@ -912,22 +1340,31 @@ async fn mesh_drain_loop(
     project_root: PathBuf,
     wake: Arc<tokio::sync::Notify>,
     store: Arc<dyn VectorStore>,
+    bus: Arc<ThalamicBus>,
 ) {
     let mut interval = tokio::time::interval(MESH_DRAIN_INTERVAL);
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    // Publish-side binding last applied. Re-resolving the pointer each tick
+    // lets a mesh switch or epoch purge rebind the subscriber at runtime.
+    let mut bound: Option<(uuid::Uuid, u32)> = None;
     loop {
         tokio::select! {
             _ = interval.tick() => {}
             _ = wake.notified() => {}
         }
-        drain_mesh_once(&project_root, &store).await;
+        drain_mesh_once(&project_root, &store, &bus, &mut bound).await;
     }
 }
 
 /// One drain of the served project's mesh. Re-resolves the pointer each tick
 /// so a leave/rejoin during a session is picked up; every failure is a logged
 /// no-op, never a daemon crash.
-async fn drain_mesh_once(project_root: &std::path::Path, store: &Arc<dyn VectorStore>) {
+async fn drain_mesh_once(
+    project_root: &std::path::Path,
+    store: &Arc<dyn VectorStore>,
+    bus: &Arc<ThalamicBus>,
+    bound: &mut Option<(uuid::Uuid, u32)>,
+) {
     use crate::synaptic_mesh::{
         mesh_service::resolve_node_id,
         outbox::{outbox_dir_for, Outbox},
@@ -936,7 +1373,21 @@ async fn drain_mesh_once(project_root: &std::path::Path, store: &Arc<dyn VectorS
     };
 
     let mesh_dir = match MeshStorage::read_pointer(project_root) {
-        Ok(Some((_mesh_id, dir, _remote))) => dir,
+        Ok(Some((mesh_id, dir, _remote))) => {
+            // Rebind the PUBLISH side when the pointer changes: the drain side
+            // already re-resolves it, but captures must not keep flowing to a
+            // mesh the project left.
+            let epoch = MeshStorage::open(&dir).map(|m| m.manifest().epoch).ok();
+            if let Some(epoch) = epoch {
+                if bound.as_ref() != Some(&(mesh_id, epoch)) {
+                    let capture = crate::events::MeshCapture { mesh_id, epoch };
+                    bus.set_mesh_binding(capture);
+                    bus.refresh_mesh_subscriber(capture, &outbox_dir_for(&dir));
+                    *bound = Some((mesh_id, epoch));
+                }
+            }
+            dir
+        }
         Ok(None) => return,
         Err(e) => {
             tracing::warn!(
@@ -1000,6 +1451,57 @@ async fn drain_mesh_once(project_root: &std::path::Path, store: &Arc<dyn VectorS
     }
 }
 
+/// The daemon's HTTP routes with auth and caller-store middleware. Kept as
+/// the first `Router::new()` in this file: check-release-references.sh reads
+/// the production route list from it.
+fn daemon_router(state: AppState) -> Router {
+    let app = Router::new()
+        .route("/health", get(|| async { "ok" }))
+        .route("/info", get(handle_info))
+        .route("/graph", get(handle_get_graph))
+        .route("/ingest", post(handle_ingest))
+        .route("/ingest-scip", post(handle_ingest_scip))
+        .route("/delete", post(handle_delete))
+        .route("/memory/archive", post(handle_memory_archive))
+        .route("/edit", post(handle_edit))
+        .route("/set-metadata", post(handle_set_metadata))
+        .route("/validate", post(handle_validate))
+        .route("/mcp", post(handle_mcp))
+        .route("/backup", post(handle_backup))
+        .route("/export-graph", post(handle_export_graph))
+        .route("/tasks/import", post(handle_tasks_import))
+        .route("/cli/read", post(handle_cli_read))
+        .route("/cli/root", post(handle_cli_root))
+        .route("/tasks/gate", post(handle_tasks_gate))
+        .route("/bus/metrics", post(handle_bus_metrics))
+        .route("/sparql", post(handle_http_sparql))
+        .route("/graphql", post(handle_http_graphql))
+        .route("/chat/ask", post(handle_http_chat_ask))
+        .route(
+            "/storage/status",
+            get(handle_http_storage_status).post(handle_http_storage_status),
+        )
+        .route("/learning/status", get(handle_http_learning_status))
+        .route("/learning/control", post(handle_http_learning_control))
+        .route("/action", post(handle_http_action))
+        .route("/scenario", post(handle_http_scenario))
+        .route("/object-view", post(handle_http_object_view))
+        .route("/locate", post(handle_http_locate))
+        .route("/diff-tour", post(handle_http_diff_tour))
+        .route("/insights", post(handle_http_insights))
+        .route("/taxonomy", post(handle_http_taxonomy))
+        .route("/ontology-catalog", post(handle_http_ontology_catalog))
+        .route("/data-connector", post(handle_http_data_connector))
+        .route("/vault-sync", post(handle_http_vault_sync))
+        .route("/shutdown", post(handle_shutdown))
+        .route("/ingest/watch/status", get(handle_ingest_watch_status))
+        .route("/ingest/watch/unwatch", post(handle_ingest_watch_unwatch))
+        .with_state(state.clone())
+        .layer(axum::middleware::from_fn_with_state(state, auth_middleware));
+    // Outermost, so every route's store handle is set before auth runs.
+    app.layer(axum::middleware::from_fn(store_caller_middleware))
+}
+
 #[allow(clippy::manual_is_multiple_of)]
 pub(crate) async fn start_daemon_on(
     bind_addr: String,
@@ -1007,6 +1509,7 @@ pub(crate) async fn start_daemon_on(
     vector_store: Arc<dyn VectorStore>,
     deduplication_config: Option<DeduplicationConfig>,
 ) -> anyhow::Result<()> {
+    crate::daemon_addr::validate_loopback_addr(&bind_addr, "daemon bind address")?;
     let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
 
     // Program Task 3 (c): classify procedure rows written before trust
@@ -1138,6 +1641,7 @@ pub(crate) async fn start_daemon_on(
         daemon_token: daemon_token.clone(),
         operator_token: operator_token.clone(),
         watch: watch_service.clone(),
+        delivered: crate::context::delivered::DeliveredLedger::default(),
     };
 
     // Start the watch service (load registry, canonicalize roots, activate notify watchers)
@@ -1148,49 +1652,12 @@ pub(crate) async fn start_daemon_on(
 
     // Spawn the watch event loop with its own shutdown channel
     let (watch_shutdown_tx, watch_shutdown_rx) = tokio::sync::oneshot::channel::<()>();
-    let watch_handle = tokio::spawn(watch_service.run(watch_shutdown_rx));
+    let watch_handle = tokio::spawn(crate::store::ladybug::in_background(
+        "watch",
+        watch_service.run(watch_shutdown_rx),
+    ));
 
-    let app = Router::new()
-        .route("/health", get(|| async { "ok" }))
-        .route("/info", get(handle_info))
-        .route("/graph", get(handle_get_graph))
-        .route("/ingest", post(handle_ingest))
-        .route("/ingest-scip", post(handle_ingest_scip))
-        .route("/delete", post(handle_delete))
-        .route("/memory/archive", post(handle_memory_archive))
-        .route("/edit", post(handle_edit))
-        .route("/set-metadata", post(handle_set_metadata))
-        .route("/validate", post(handle_validate))
-        .route("/mcp", post(handle_mcp))
-        .route("/backup", post(handle_backup))
-        .route("/export-graph", post(handle_export_graph))
-        .route("/tasks/import", post(handle_tasks_import))
-        .route("/cli/read", post(handle_cli_read))
-        .route("/tasks/gate", post(handle_tasks_gate))
-        .route("/bus/metrics", post(handle_bus_metrics))
-        .route("/sparql", post(handle_http_sparql))
-        .route("/graphql", post(handle_http_graphql))
-        .route("/chat/ask", post(handle_http_chat_ask))
-        .route(
-            "/storage/status",
-            get(handle_http_storage_status).post(handle_http_storage_status),
-        )
-        .route("/learning/status", get(handle_http_learning_status))
-        .route("/learning/control", post(handle_http_learning_control))
-        .route("/action", post(handle_http_action))
-        .route("/scenario", post(handle_http_scenario))
-        .route("/object-view", post(handle_http_object_view))
-        .route("/locate", post(handle_http_locate))
-        .route("/diff-tour", post(handle_http_diff_tour))
-        .route("/insights", post(handle_http_insights))
-        .route("/taxonomy", post(handle_http_taxonomy))
-        .route("/data-connector", post(handle_http_data_connector))
-        .route("/vault-sync", post(handle_http_vault_sync))
-        .route("/shutdown", post(handle_shutdown))
-        .route("/ingest/watch/status", get(handle_ingest_watch_status))
-        .route("/ingest/watch/unwatch", post(handle_ingest_watch_unwatch))
-        .with_state(state.clone())
-        .layer(axum::middleware::from_fn_with_state(state, auth_middleware));
+    let app = daemon_router(state.clone());
 
     // Bound the loss window for anything that kills us without warning.
     //
@@ -1219,7 +1686,14 @@ pub(crate) async fn start_daemon_on(
     // The memory time series stops on the same signal (see procmem).
     crate::procmem::mark_daemon_process();
     let memory_sampler = crate::procmem::spawn_sampler(periodic_stopped.clone());
-    let periodic = tokio::spawn(async move {
+    // Dropped, and so stopped, when the daemon returns.
+    let mut turn_watch = tokio::task::JoinSet::new();
+    if let Some(store) = crate::traits::VectorStore::as_any(vector_store.as_ref())
+        .downcast_ref::<crate::store::LadybugStore>()
+    {
+        turn_watch.spawn(store.watch_held_turn());
+    }
+    let periodic = async move {
         let mut wait = CHECKPOINT_INTERVAL;
         let mut failures: u32 = 0;
         let mut wal_warned = false;
@@ -1274,15 +1748,22 @@ pub(crate) async fn start_daemon_on(
                     // refuse the quiet moment for a while, and a warning per
                     // attempt would bury the log without adding anything.
                     if failures == 1 {
-                        eprintln!("WARNING: checkpoint failed, so recent writes stay in the log until one succeeds. Retrying: {}", e);
+                        eprintln!(
+                            "WARNING: checkpoint failed, so recent writes stay in the log until one succeeds. Retrying: {}",
+                            e
+                        );
                     } else if failures % 10 == 0 {
-                        eprintln!("WARNING: {} checkpoints in a row have failed -- everything written since the last success would be lost to a hard kill: {}", failures, e);
+                        eprintln!(
+                            "WARNING: {} checkpoints in a row have failed -- everything written since the last success would be lost to a hard kill: {}",
+                            failures, e
+                        );
                     }
                     wait = checkpoint_backoff(failures);
                 }
             }
         }
-    });
+    };
+    let periodic = tokio::spawn(crate::store::ladybug::in_background("checkpoint", periodic));
 
     let listener = tokio::net::TcpListener::bind(&bind_addr).await?;
     eprintln!("NeuroStrata Daemon listening on {bind_addr}");
@@ -1313,7 +1794,9 @@ pub(crate) async fn start_daemon_on(
     // had rebuilt or relinked it. The periodic checkpoint keeps running
     // meanwhile, and is stopped only once the walk is done.
     if !ingests.wait_idle(ingest_wait_budget(cause)).await {
-        eprintln!("WARNING: an ingest was still running when the daemon had to stop, so its namespace may be only partly rebuilt. Ingest it again.");
+        eprintln!(
+            "WARNING: an ingest was still running when the daemon had to stop, so its namespace may be only partly rebuilt. Ingest it again."
+        );
     }
 
     let _ = stop_periodic.send(true);
@@ -1369,9 +1852,10 @@ pub(crate) async fn start_daemon_on(
 async fn handle_get_graph(
     State(state): State<AppState>,
     Query(query): Query<GraphQuery>,
-) -> Result<Json<serde_json::Value>, axum::http::StatusCode> {
-    let requested = query.namespace.unwrap_or_else(|| "global".to_string());
-    let ns = crate::server::resolve_namespace(&state.vector_store, &requested).await;
+) -> Result<Json<serde_json::Value>, (axum::http::StatusCode, String)> {
+    let requested = query.namespace.as_deref().unwrap_or("global");
+    namespace_refusal(requested)?;
+    let ns = crate::server::resolve_namespace(&state.vector_store, requested).await;
     let project_contexts = crate::config::Config::load()
         .map(|c| c.project_contexts)
         .unwrap_or_default();
@@ -1399,7 +1883,7 @@ async fn handle_get_graph(
         .await
         .map_err(|e| {
             tracing::warn!("handle_get_graph export_graph failed: {e}");
-            axum::http::StatusCode::INTERNAL_SERVER_ERROR
+            (axum::http::StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
         })?;
 
     if query.all.unwrap_or(false) {
@@ -1458,10 +1942,34 @@ fn caller_path_refusal(
     .map_err(|e| (axum::http::StatusCode::FORBIDDEN, e))
 }
 
+/// The shared DR-1 namespace check as a handler refusal (issue #412): the
+/// value is validated BEFORE `resolve_namespace` or any store access, so a
+/// malformed caller namespace answers HTTP 400 carrying the typed
+/// `ERROR [NAMESPACE]: …` detail instead of reaching the catalog. Callers
+/// keep their documented absent-argument default by validating the value
+/// that will actually be used; an explicit empty or whitespace-padded value
+/// is therefore refused rather than laundered into that default.
+fn namespace_refusal(raw: &str) -> Result<(), (axum::http::StatusCode, String)> {
+    crate::domain::validate_namespace(raw)
+        .map_err(|e| (axum::http::StatusCode::BAD_REQUEST, e.to_string()))
+}
+
+/// The shared read-side id check as a handler refusal: a malformed address is
+/// answered with HTTP 400 and the typed `ERROR [ID]: …` detail before any
+/// namespace resolution or store call. Legacy file-path spellings that older
+/// releases persisted remain readable through [`validate_id_for_read`].
+fn id_refusal(raw: &str) -> Result<(), (axum::http::StatusCode, String)> {
+    crate::domain::validate_id_for_read(raw)
+        .map_err(|e| (axum::http::StatusCode::BAD_REQUEST, e.to_string()))
+}
+
 async fn handle_ingest(
     State(state): State<AppState>,
     Json(req): Json<IngestReq>,
 ) -> Result<Json<serde_json::Value>, (axum::http::StatusCode, String)> {
+    // Argument syntax first: a malformed namespace costs no path check, walk
+    // or store read at all.
+    namespace_refusal(&req.namespace)?;
     // The walk reads whatever directory the caller named; the path policy
     // decides whether this daemon may read it at all (Task 2 re-file / J6).
     let dir = caller_path_refusal(&state, &req.dir)?;
@@ -1519,8 +2027,20 @@ async fn handle_ingest_scip(
     State(state): State<AppState>,
     Json(req): Json<IngestScipReq>,
 ) -> Result<Json<serde_json::Value>, (axum::http::StatusCode, String)> {
-    let scip_file = caller_path_refusal(&state, &req.scip_path)?;
+    namespace_refusal(&req.namespace)?;
     let namespace = crate::server::resolve_namespace(&state.vector_store, &req.namespace).await;
+    if crate::traits::is_reserved_ingest_destination(&namespace) {
+        return Err((
+            axum::http::StatusCode::BAD_REQUEST,
+            format!(
+                "ingest destination uses the reserved internal staging namespace '{}'; choose a different namespace",
+                namespace
+            ),
+        ));
+    }
+    // Path validation canonicalizes the supplied file and can fail on its own;
+    // a reserved destination must be refused before probing the caller's path.
+    let scip_file = caller_path_refusal(&state, &req.scip_path)?;
     let report =
         crate::parser::scip::ingest_scip_index(state.vector_store.clone(), &namespace, &scip_file)
             .await
@@ -1548,7 +2068,7 @@ async fn handle_backup(
         .export_database(&dir.to_string_lossy())
         .await
         .map_err(|e| (axum::http::StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    Ok(format!("Backed up to {}", req.dir))
+    Ok(format!("Backed up to {}", dir.display()))
 }
 
 /// R22: export-graph CLI proxy — routes through the daemon when it is
@@ -1605,7 +2125,7 @@ async fn handle_export_graph(
             .map_err(|e| (axum::http::StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?,
     )
     .map_err(|e| (axum::http::StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    Ok(format!("Graph exported to {}", req.target))
+    Ok(format!("Graph exported to {}", target.display()))
 }
 
 #[derive(serde::Deserialize)]
@@ -1622,6 +2142,7 @@ async fn handle_tasks_import(
     State(state): State<AppState>,
     Json(req): Json<ImportReq>,
 ) -> Result<String, (axum::http::StatusCode, String)> {
+    namespace_refusal(&req.namespace)?;
     // The import reads whatever file the caller named; the path policy
     // decides whether this daemon may read it at all (Task 2 re-file / J6).
     let from_beads = caller_path_refusal(&state, &req.from_beads)?;
@@ -1665,25 +2186,113 @@ async fn handle_cli_read(
             serde_json::json!({ "namespaces": namespaces })
         }
         "list" => {
-            let ns = req.namespace.unwrap_or_default();
-            let rows = state
-                .vector_store
-                .list(&ns, None, None)
+            // No documented absent default exists for this op: validating the
+            // value that will be used refuses an omitted namespace along with
+            // an explicit empty, whitespace-padded or malformed one.
+            let ns = req.namespace.as_deref().unwrap_or_default();
+            namespace_refusal(ns)?;
+            // Bounded before/after bracket around the row read. When the
+            // generation set never settles the pin is omitted: a plain
+            // listing still gets rows, doctor refuses to classify unpinned.
+            let (rows, pin) = read_rows_with_optional_pin(state.vector_store.as_ref(), ns)
                 .await
                 .map_err(|e| (axum::http::StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-            serde_json::json!({ "rows": rows })
+            let mut reply = serde_json::json!({ "rows": rows });
+            if let Some(active_generations) = pin {
+                reply["active_generations"] = serde_json::json!(active_generations);
+            }
+            reply
+        }
+        // `root show`: the registry's cached project root for a namespace,
+        // matched case-insensitively the way tool calls are.
+        "project_root" => {
+            let requested = req.namespace.as_deref().unwrap_or_default();
+            namespace_refusal(requested)?;
+            let ns = crate::server::resolve_namespace(&state.vector_store, requested).await;
+            let root = crate::registry::cached_project_root(&state.vector_store, &ns)
+                .await
+                .map_err(|e| (axum::http::StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+            serde_json::json!({ "namespace": ns, "project_root": root })
         }
         other => {
             return Err((
                 axum::http::StatusCode::BAD_REQUEST,
                 format!(
-                    "unknown read op '{}': expected 'namespaces' or 'list'",
+                    "unknown read op '{}': expected 'namespaces', 'list' or 'project_root'",
                     other
                 ),
-            ))
+            ));
         }
     };
     Ok(value.to_string())
+}
+
+#[derive(serde::Deserialize)]
+struct RootReq {
+    op: String,
+    namespace: String,
+    root: String,
+}
+
+/// The one registry change `hooks install` and `root set` need from the
+/// daemon: set the namespace's cached root. Every file change (the marker,
+/// old markers, the user config) stays in the CLI process, which checked the
+/// folder before asking; this route only writes the registry row. The root
+/// is a caller path, so it passes the same policy as `/ingest` (startup root
+/// or `allowed_external_dirs`) and is used in its canonical form.
+async fn handle_cli_root(
+    State(state): State<AppState>,
+    Json(mut req): Json<RootReq>,
+) -> Result<String, (axum::http::StatusCode, String)> {
+    if std::path::Path::new(&req.root).is_absolute() {
+        let root = caller_path_refusal(&state, &req.root)?;
+        req.root = dunce::simplified(&root).to_string_lossy().into_owned();
+    }
+    cli_root_value(&state.vector_store, &state.embedder, &req)
+        .await
+        .map(|v| v.to_string())
+}
+
+async fn cli_root_value(
+    store: &Arc<dyn VectorStore>,
+    emb: &Arc<dyn Embedder>,
+    req: &RootReq,
+) -> Result<serde_json::Value, (axum::http::StatusCode, String)> {
+    match req.op.as_str() {
+        "cache_root" => {
+            namespace_refusal(&req.namespace)?;
+            let root = std::path::Path::new(&req.root);
+            if !root.is_absolute() {
+                return Err((
+                    axum::http::StatusCode::BAD_REQUEST,
+                    format!("root must be an absolute path, got '{}'", req.root),
+                ));
+            }
+            let ns = crate::server::resolve_namespace(store, &req.namespace).await;
+            // Only a folder the CLI already marked for this namespace: any
+            // other caller path would move the cache away from the marker.
+            let marked = crate::root_marker::in_main_checkout(root);
+            match crate::root_marker::read_marker(&marked) {
+                crate::root_marker::MarkerRead::Valid(cfg)
+                    if cfg.namespace.eq_ignore_ascii_case(&ns) => {}
+                _ => {
+                    return Err((
+                        axum::http::StatusCode::BAD_REQUEST,
+                        format!(
+                            "{} holds no project marker for '{ns}'; write the marker first (`neurostrata-mcp root set` or `hooks install`)",
+                            marked.display()
+                        ),
+                    ));
+                }
+            }
+            let ok = crate::registry::set_project_root(store, Some(emb), &ns, root).await;
+            Ok(serde_json::json!({ "ok": ok, "namespace": ns }))
+        }
+        other => Err((
+            axum::http::StatusCode::BAD_REQUEST,
+            format!("unknown root op '{other}': expected 'cache_root'"),
+        )),
+    }
 }
 
 /// How long to wait after a checkpoint that could not get its quiet moment.
@@ -1735,7 +2344,14 @@ async fn handle_delete(
     // Answer with what the engine said. A bare 500 cost an afternoon here: a
     // caller could not tell a write conflict from a missing id, and neither
     // could the log (bead neurostrata-3fi.6.5).
+    namespace_refusal(&req.namespace)?;
+    // Syntax first, then ownership: neither a malformed id nor a foreign
+    // prefix may reach resolve_namespace or the store's delete.
+    id_refusal(&req.id)?;
     let namespace = crate::server::resolve_namespace(&state.vector_store, &req.namespace).await;
+    if let Err(e) = crate::domain::validate_id_for_namespace(&req.id, &namespace) {
+        return Err((axum::http::StatusCode::BAD_REQUEST, e.to_string()));
+    }
     state
         .vector_store
         .delete(&namespace, &req.id)
@@ -1764,12 +2380,19 @@ async fn handle_delete(
 /// a mutating endpoint reporting success for a row it did not touch.
 async fn handle_memory_archive(
     State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
     Json(req): Json<ArchiveReq>,
 ) -> (axum::http::StatusCode, String) {
-    let outcome = crate::handlers::archive_memory::archive_memory(
-        serde_json::json!({ "namespace": req.namespace, "id": req.id }),
-        state.vector_store.clone(),
-        state.bus.clone(),
+    // The handler gates writes on the access list, so it must run as the
+    // request's principal, not the daemon process's default one.
+    let principal = request_authenticated_principal(&headers);
+    let outcome = crate::server::with_authenticated_principal(
+        &principal,
+        crate::handlers::archive_memory::archive_memory(
+            serde_json::json!({ "namespace": req.namespace, "id": req.id }),
+            state.vector_store.clone(),
+            state.bus.clone(),
+        ),
     )
     .await;
     let status = match &outcome {
@@ -1796,8 +2419,18 @@ async fn handle_edit(
     // The operator's repair path: an in-place rewrite that keeps the id and
     // keeps no history. Agents get neurostrata_supersede_memory instead, which
     // is additive. Editing stays here, behind a human, because it destroys.
+    // Both addresses are checked before either resolution reaches the catalog,
+    // so a malformed new namespace cannot leave the old one resolved.
+    namespace_refusal(&req.old_namespace)?;
+    namespace_refusal(&req.new_namespace)?;
+    // The id belongs to the old namespace and is checked before either
+    // resolution reaches the catalog.
+    id_refusal(&req.id)?;
     let old_namespace =
         crate::server::resolve_namespace(&state.vector_store, &req.old_namespace).await;
+    if let Err(e) = crate::domain::validate_id_for_namespace(&req.id, &old_namespace) {
+        return Err((axum::http::StatusCode::BAD_REQUEST, e.to_string()));
+    }
     let new_namespace =
         crate::server::resolve_namespace(&state.vector_store, &req.new_namespace).await;
     match crate::server::edit_memory(
@@ -1842,7 +2475,12 @@ async fn handle_set_metadata(
     State(state): State<AppState>,
     Json(req): Json<SetMetadataReq>,
 ) -> Result<&'static str, (axum::http::StatusCode, String)> {
+    namespace_refusal(&req.namespace)?;
+    id_refusal(&req.id)?;
     let namespace = crate::server::resolve_namespace(&state.vector_store, &req.namespace).await;
+    if let Err(e) = crate::domain::validate_id_for_namespace(&req.id, &namespace) {
+        return Err((axum::http::StatusCode::BAD_REQUEST, e.to_string()));
+    }
     // The daemon is bearer-authenticated per user, so its caller is the local
     // operator: the same admin default the CLI uses.
     match crate::server::set_metadata(
@@ -1873,18 +2511,173 @@ async fn handle_set_metadata(
     }
 }
 
+/// The largest JSON-RPC envelope `/mcp` will deserialize. Axum's `Json`
+/// extractor already caps the body at 2 MiB; restating the cap here makes
+/// the bound explicit at the deserialization boundary so a caller cannot
+/// drive unbounded allocation through `from_value` (CodeQL alert 21).
+const MAX_MCP_ENVELOPE_BYTES: usize = 2 * 1024 * 1024;
+/// Maximum `{`/`[` nesting accepted before typed deserialization; the bound is
+/// restated here because serde_json's own recursion limit is an internal
+/// default the standard parse entry points do not expose to callers (mirrors
+/// the guard's `MAX_JSON_NESTING_DEPTH`).
+const MAX_MCP_JSON_NESTING_DEPTH: usize = 32;
+
+/// Validate the *shape* of caller-supplied JSON before typed deserialization.
+///
+/// `from_value::<JsonRpcRequest>` trusts the object's fields and allocates a
+/// `String` for `jsonrpc` and `method` and a `Value` for `params`. Checking the
+/// envelope first -- object only, exact version, bounded method and id,
+/// object/array params within a byte budget -- rejects hostile shapes before
+/// any of those allocations happen. Pure and side-effect free so it is
+/// unit-testable without a running daemon.
+///
+/// JSON-RPC 2.0 permits additional request-object members; the typed request
+/// ignores unknown keys, so they must not turn a valid call into Invalid
+/// Request. Every value still stays under the envelope byte budget, and the
+/// whole body is capped again at the HTTP boundary.
+fn valid_mcp_envelope(value: &serde_json::Value) -> bool {
+    let Some(envelope) = value.as_object() else {
+        return false;
+    };
+    if envelope.values().any(|member| {
+        serde_json::to_string(member)
+            .map(|encoded| encoded.len() > MAX_MCP_ENVELOPE_BYTES)
+            .unwrap_or(true)
+    }) {
+        return false;
+    }
+    if envelope.get("jsonrpc").and_then(|v| v.as_str()) != Some("2.0") {
+        return false;
+    }
+    let Some(method) = envelope.get("method").and_then(|v| v.as_str()) else {
+        return false;
+    };
+    if method.is_empty() || method.len() > 256 {
+        return false;
+    }
+    if let Some(id) = envelope.get("id") {
+        match id {
+            serde_json::Value::Null | serde_json::Value::Number(_) => {}
+            serde_json::Value::String(s) if s.len() <= 256 => {}
+            _ => return false,
+        }
+    }
+    if let Some(params) = envelope.get("params") {
+        if !params.is_object() && !params.is_array() {
+            return false;
+        }
+        let size = serde_json::to_string(params)
+            .map(|encoded| encoded.len())
+            .unwrap_or(usize::MAX);
+        if size > MAX_MCP_ENVELOPE_BYTES {
+            return false;
+        }
+    }
+    true
+}
+
+/// The JSON-RPC 2.0 "Invalid Request" reply shared by every refused envelope.
+fn invalid_mcp_request_response() -> axum::response::Response {
+    axum::response::IntoResponse::into_response(Json(
+        serde_json::json!({"jsonrpc": "2.0", "error": {"code": -32600, "message": "Invalid Request"}}),
+    ))
+}
+
+/// The JSON nesting depth of a value: a container counts one level over its
+/// deepest child, a primitive zero. The bound the typed deserializer may walk.
+fn json_nesting_depth(value: &serde_json::Value) -> usize {
+    match value {
+        serde_json::Value::Object(map) => {
+            map.values().map(json_nesting_depth).max().unwrap_or(0) + 1
+        }
+        serde_json::Value::Array(items) => {
+            items.iter().map(json_nesting_depth).max().unwrap_or(0) + 1
+        }
+        _ => 0,
+    }
+}
+
+/// The typed JSON-RPC request behind a caller envelope that passed admission,
+/// or `None` to answer "Invalid Request". Admission mirrors the guard's
+/// `validated_json_object` discipline -- bounded size, bounded nesting, typed
+/// shape checks -- and only then parses through the streaming deserializer, so
+/// the typed request is never built from an unbounded or unverified envelope
+/// (CodeQL alert 21).
+fn validated_mcp_request(value: &serde_json::Value) -> Option<crate::server::JsonRpcRequest> {
+    let encoded = serde_json::to_string(value).ok()?;
+    if encoded.len() > MAX_MCP_ENVELOPE_BYTES {
+        return None;
+    }
+    if json_nesting_depth(value) > MAX_MCP_JSON_NESTING_DEPTH {
+        return None;
+    }
+    let mut de = serde_json::Deserializer::from_str(&encoded);
+    let parsed = serde_json::Value::deserialize(&mut de).ok()?;
+    if !valid_mcp_envelope(&parsed) {
+        return None;
+    }
+    serde_json::from_value::<crate::server::JsonRpcRequest>(parsed).ok()
+}
+
+tokio::task_local! {
+    /// Present only while a request runs under `auth_middleware` after its
+    /// bearer token authenticated and its base principal is `admin`.
+    static AUTHENTICATED_ADMIN_TRANSPORT: ();
+}
+
+fn in_authenticated_admin_transport() -> bool {
+    AUTHENTICATED_ADMIN_TRANSPORT.try_with(|_| ()).is_ok()
+}
+
+#[cfg(test)]
+fn as_authenticated_admin_transport<R>(f: impl FnOnce() -> R) -> R {
+    AUTHENTICATED_ADMIN_TRANSPORT.sync_scope((), f)
+}
+
+#[cfg(test)]
+pub(crate) fn with_authenticated_admin_transport<F>(
+    future: F,
+) -> impl std::future::Future<Output = F::Output>
+where
+    F: std::future::Future + 'static,
+{
+    // Box the wrapped handler future so the test helper's state stays small;
+    // these handlers are large enough that an extra inline layer overflows the
+    // default current-thread test stack in debug builds.
+    AUTHENTICATED_ADMIN_TRANSPORT.scope((), Box::pin(future))
+}
+
+pub(crate) fn request_authenticated_principal(headers: &axum::http::HeaderMap) -> String {
+    let base = crate::rebac::current_authenticated_principal();
+    let requested = headers
+        .get("x-neurostrata-principal")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    // Delegation is trusted only from a request that passed bearer auth as an
+    // admin base, never merely because the principal string equals "admin".
+    match requested {
+        Some(v) if base == "admin" && in_authenticated_admin_transport() => v.to_string(),
+        _ => base,
+    }
+}
+
 // Handle a single MCP JSON-RPC line
 async fn handle_mcp(
     State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
     Json(request): Json<serde_json::Value>,
 ) -> axum::response::Response {
     use axum::response::IntoResponse;
-    if let Ok(rpc_req) = serde_json::from_value::<crate::server::JsonRpcRequest>(request) {
+    // Validate before the typed parse: the extractor produced caller-controlled
+    // JSON, and typed deserialization is where the allocations happen.
+    if let Some(rpc_req) = validated_mcp_request(&request) {
         // JSON-RPC 2.0: a notification (no `id`) is never answered. 202 with an
         // empty body, as MCP's HTTP transport answers one; the stdio proxy
         // writes nothing for an empty body.
         let is_notification = rpc_req.id.is_none();
-        let response = crate::server::process_mcp_request_with_watch(
+        let principal = request_authenticated_principal(&headers);
+        let response = crate::server::process_mcp_request_with_watch_and_principal(
             rpc_req,
             state.embedder.clone(),
             state.vector_store.clone(),
@@ -1892,6 +2685,8 @@ async fn handle_mcp(
             state.deduplication_checker.clone(),
             state.bus.clone(),
             Some(state.watch.clone()),
+            state.delivered.clone(),
+            principal,
         )
         .await;
         if is_notification {
@@ -1899,10 +2694,7 @@ async fn handle_mcp(
         }
         Json(response).into_response()
     } else {
-        Json(
-            serde_json::json!({"jsonrpc": "2.0", "error": {"code": -32600, "message": "Invalid Request"}}),
-        )
-        .into_response()
+        invalid_mcp_request_response()
     }
 }
 
@@ -2083,6 +2875,7 @@ async fn handle_tasks_gate(
     State(state): State<AppState>,
     Json(req): Json<TaskGateReq>,
 ) -> Result<Json<serde_json::Value>, (axum::http::StatusCode, String)> {
+    namespace_refusal(&req.namespace)?;
     let namespace = crate::server::resolve_namespace(&state.vector_store, &req.namespace).await;
     let report = crate::task::gate::run_scoped(&state.vector_store, &namespace, req.scope.as_ref())
         .await
@@ -2105,6 +2898,9 @@ async fn handle_ingest_watch_status(
     State(state): State<AppState>,
     Query(query): Query<crate::ingest_watch::WatchStatusQuery>,
 ) -> Result<Json<crate::ingest_watch::WatchStatusReport>, (axum::http::StatusCode, String)> {
+    if let Some(namespace) = query.namespace.as_deref() {
+        namespace_refusal(namespace)?;
+    }
     let report = state.watch.status(query.namespace.as_deref());
     Ok(Json(report))
 }
@@ -2113,8 +2909,10 @@ async fn handle_ingest_watch_unwatch(
     State(state): State<AppState>,
     Json(req): Json<crate::ingest_watch::WatchUnwatchReq>,
 ) -> Result<Json<serde_json::Value>, (axum::http::StatusCode, String)> {
-    // J6 path policy first, so an outside path is 403 (not an opaque 500),
-    // and the resolved canonical path is what the core unregisters.
+    namespace_refusal(&req.namespace)?;
+    // The J6 path policy follows argument syntax, so an outside path is 403
+    // (not an opaque 500), and the resolved canonical path is what the core
+    // unregisters.
     let canonical = caller_path_refusal(&state, &req.dir_path)?;
     let removed = state
         .watch
@@ -2131,7 +2929,17 @@ async fn handle_http_sparql(
     State(state): State<AppState>,
     headers: axum::http::HeaderMap,
     Json(req): Json<serde_json::Value>,
-) -> impl axum::response::IntoResponse {
+) -> axum::response::Response {
+    // Validate the whole namespace argument before either SPARQL branch: a
+    // present non-string is a typed refusal, not the documented default. An
+    // absent argument stays the shared handler's default.
+    if let Err(e) = crate::domain::optional_namespace_arg(&req, "NeuroStrata") {
+        return axum::response::IntoResponse::into_response((
+            axum::http::StatusCode::BAD_REQUEST,
+            [(axum::http::header::CONTENT_TYPE, "application/json")],
+            serde_json::json!({ "ok": false, "error": e.to_string() }).to_string(),
+        ));
+    }
     // `{"federated": true}` names this daemon as a remote SPARQL peer: route
     // to the federation handler on the underlying LadybugStore. Security per
     // deployment: served-host/namespace allowlists and peers come from env,
@@ -2186,16 +2994,16 @@ async fn handle_http_sparql(
             }),
             Err(e) => serde_json::json!({"ok": false, "error": e.to_string()}),
         };
-        return (
+        return axum::response::IntoResponse::into_response((
             [(axum::http::header::CONTENT_TYPE, "application/json")],
             body.to_string(),
-        );
+        ));
     }
     let body = crate::server::handle_sparql_query(&req, state.vector_store.clone()).await;
-    (
+    axum::response::IntoResponse::into_response((
         [(axum::http::header::CONTENT_TYPE, "application/json")],
         body,
-    )
+    ))
 }
 
 fn env_csv(name: &str) -> Vec<String> {
@@ -2232,9 +3040,13 @@ fn env_peers(name: &str) -> Vec<crate::rdf::federation::SparqlServicePeer> {
 
 async fn handle_http_graphql(
     State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
     Json(req): Json<serde_json::Value>,
 ) -> impl axum::response::IntoResponse {
-    let body = crate::server::handle_graphql_query(&req, state.vector_store.clone()).await;
+    let principal = request_authenticated_principal(&headers);
+    let body =
+        crate::server::handle_graphql_query_with_auth(&req, &principal, state.vector_store.clone())
+            .await;
     (
         [(axum::http::header::CONTENT_TYPE, "application/json")],
         body,
@@ -2243,11 +3055,15 @@ async fn handle_http_graphql(
 
 async fn handle_http_chat_ask(
     State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
     Json(req): Json<serde_json::Value>,
 ) -> impl axum::response::IntoResponse {
-    let body =
-        crate::server::handle_chat_ask(&req, state.embedder.clone(), state.vector_store.clone())
-            .await;
+    let principal = request_authenticated_principal(&headers);
+    let body = crate::server::with_authenticated_principal(
+        &principal,
+        crate::server::handle_chat_ask(&req, state.embedder.clone(), state.vector_store.clone()),
+    )
+    .await;
     (
         [(axum::http::header::CONTENT_TYPE, "application/json")],
         body,
@@ -2266,11 +3082,17 @@ async fn handle_http_storage_status(
 
 async fn handle_http_action(
     State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
     Json(req): Json<serde_json::Value>,
 ) -> impl axum::response::IntoResponse {
-    let body =
-        crate::server::handle_action(&req, state.embedder.clone(), state.vector_store.clone())
-            .await;
+    let principal = request_authenticated_principal(&headers);
+    let body = crate::server::handle_action_with_auth(
+        &req,
+        &principal,
+        state.embedder.clone(),
+        state.vector_store.clone(),
+    )
+    .await;
     (
         [(axum::http::header::CONTENT_TYPE, "application/json")],
         body,
@@ -2280,11 +3102,36 @@ async fn handle_http_action(
 async fn handle_http_data_connector(
     State(state): State<AppState>,
     Json(req): Json<serde_json::Value>,
-) -> impl axum::response::IntoResponse {
+) -> (
+    axum::http::StatusCode,
+    [(axum::http::header::HeaderName, &'static str); 1],
+    String,
+) {
+    // The namespace defaults to the documented `global`; validate the value
+    // that will be used before any connector or store access. A present
+    // non-string is refused here, never laundered into the default.
+    if let Err(e) = crate::domain::optional_namespace_arg(&req, "global") {
+        let detail = match req.get("namespace").and_then(|v| v.as_str()) {
+            Some(s) if s.trim().is_empty() => {
+                "ERROR [NAMESPACE]: namespace must not be blank".to_string()
+            }
+            Some(s) if s.trim() != s => {
+                "ERROR [NAMESPACE]: namespace must not have leading or trailing whitespace"
+                    .to_string()
+            }
+            _ => e.to_string(),
+        };
+        return (
+            axum::http::StatusCode::BAD_REQUEST,
+            [(axum::http::header::CONTENT_TYPE, "application/json")],
+            serde_json::json!({ "ok": false, "error": detail }).to_string(),
+        );
+    }
     let body =
         crate::server::handle_data_connector(&req, state.vector_store.clone(), state.bus.clone())
             .await;
     (
+        axum::http::StatusCode::OK,
         [(axum::http::header::CONTENT_TYPE, "application/json")],
         body,
     )
@@ -2301,6 +3148,12 @@ async fn handle_http_vault_sync(
     ([(axum::http::header::HeaderName, &'static str); 1], String),
     (axum::http::StatusCode, String),
 > {
+    // The namespace defaults to the documented `NeuroStrata`; validate the
+    // value that will be used before the sync opens the store. A present
+    // non-string is refused, not defaulted.
+    if let Err(e) = crate::domain::optional_namespace_arg(&req, "NeuroStrata") {
+        return Err((axum::http::StatusCode::BAD_REQUEST, e.to_string()));
+    }
     let vault_path = req
         .get("vault_path")
         .and_then(|v| v.as_str())
@@ -2326,11 +3179,17 @@ async fn handle_http_vault_sync(
 
 async fn handle_http_scenario(
     State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
     Json(req): Json<serde_json::Value>,
 ) -> impl axum::response::IntoResponse {
-    let body =
-        crate::server::handle_scenario(&req, state.embedder.clone(), state.vector_store.clone())
-            .await;
+    let principal = request_authenticated_principal(&headers);
+    let body = crate::server::handle_scenario_with_auth(
+        &req,
+        &principal,
+        state.embedder.clone(),
+        state.vector_store.clone(),
+    )
+    .await;
     (
         [(axum::http::header::CONTENT_TYPE, "application/json")],
         body,
@@ -2339,9 +3198,13 @@ async fn handle_http_scenario(
 
 async fn handle_http_object_view(
     State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
     Json(req): Json<serde_json::Value>,
 ) -> impl axum::response::IntoResponse {
-    let body = crate::server::handle_object_view(&req, state.vector_store.clone()).await;
+    let principal = request_authenticated_principal(&headers);
+    let body =
+        crate::server::handle_object_view_with_auth(&req, &principal, state.vector_store.clone())
+            .await;
     (
         [(axum::http::header::CONTENT_TYPE, "application/json")],
         body,
@@ -2350,11 +3213,17 @@ async fn handle_http_object_view(
 
 async fn handle_http_locate(
     State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
     Json(req): Json<serde_json::Value>,
 ) -> impl axum::response::IntoResponse {
-    let body =
-        crate::server::handle_locate(&req, state.embedder.clone(), state.vector_store.clone())
-            .await;
+    let principal = request_authenticated_principal(&headers);
+    let body = crate::server::handle_locate_with_auth(
+        &req,
+        Some(&principal),
+        Some(&state.embedder),
+        state.vector_store.clone(),
+    )
+    .await;
     (
         [(axum::http::header::CONTENT_TYPE, "application/json")],
         body,
@@ -2363,6 +3232,7 @@ async fn handle_http_locate(
 
 async fn handle_http_diff_tour(
     State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
     Json(mut req): Json<serde_json::Value>,
 ) -> impl axum::response::IntoResponse {
     if let Some(raw_root) = req
@@ -2383,7 +3253,13 @@ async fn handle_http_diff_tour(
             }
         }
     }
-    let body = crate::server::handle_diff_tour(&req, state.vector_store.clone()).await;
+    let principal = request_authenticated_principal(&headers);
+    let body = crate::server::handle_diff_tour_with_auth(
+        &req,
+        Some(&principal),
+        state.vector_store.clone(),
+    )
+    .await;
     (
         axum::http::StatusCode::OK,
         [(axum::http::header::CONTENT_TYPE, "application/json")],
@@ -2393,9 +3269,16 @@ async fn handle_http_diff_tour(
 
 async fn handle_http_insights(
     State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
     Json(req): Json<serde_json::Value>,
 ) -> impl axum::response::IntoResponse {
-    let body = crate::server::handle_insights(&req, state.vector_store.clone()).await;
+    let principal = request_authenticated_principal(&headers);
+    let body = crate::server::handle_insights_with_auth(
+        &req,
+        Some(&principal),
+        state.vector_store.clone(),
+    )
+    .await;
     (
         [(axum::http::header::CONTENT_TYPE, "application/json")],
         body,
@@ -2404,13 +3287,34 @@ async fn handle_http_insights(
 
 async fn handle_http_taxonomy(
     State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
     Json(req): Json<serde_json::Value>,
 ) -> impl axum::response::IntoResponse {
-    let body = crate::handlers::taxonomy::handle_taxonomy_with_bus(
+    let principal = request_authenticated_principal(&headers);
+    let body = crate::handlers::taxonomy::handle_taxonomy_with_auth_and_bus(
         &req,
+        &principal,
         state.embedder.clone(),
         state.vector_store.clone(),
         Some(state.bus.clone()),
+    )
+    .await;
+    (
+        [(axum::http::header::CONTENT_TYPE, "application/json")],
+        body,
+    )
+}
+
+async fn handle_http_ontology_catalog(
+    State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
+    Json(req): Json<serde_json::Value>,
+) -> impl axum::response::IntoResponse {
+    let principal = request_authenticated_principal(&headers);
+    let body = crate::handlers::ontology_catalog::handle_ontology_catalog_with_principal(
+        &req,
+        &principal,
+        state.vector_store.clone(),
     )
     .await;
     (
@@ -2456,6 +3360,407 @@ async fn handle_http_learning_control(
     clippy::cloned_ref_to_slice_refs
 )]
 mod tests {
+    /// #748: recovery loop must stay armed after a clean pass so a completion
+    /// whose emit fails later is replayed without a daemon restart.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn startup_recovery_loop_stays_armed_after_clean_pass() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store: std::sync::Arc<dyn crate::traits::VectorStore> = std::sync::Arc::new(
+            crate::store::LadybugStore::for_testing(tmp.path().join("db"), 4).expect("store"),
+        );
+        store.init("MyProj").await.unwrap();
+
+        let task_id = "task-rearm";
+        let lesson_id = "lesson-rearm";
+        let now = chrono::Utc::now().timestamp();
+        let task_payload = crate::traits::MemoryPayload {
+            content: "done task".to_string(),
+            user_id: "u".to_string(),
+            memory_type: "task".to_string(),
+            agent_name: None,
+            location: String::new(),
+            location_lines: String::new(),
+            metadata: serde_json::json!({
+                "task": { "status": "done", "updated_at": now, "history": [] },
+                "namespace": "MyProj"
+            }),
+        };
+        store
+            .upsert("MyProj", task_id, vec![0.0; 4], task_payload)
+            .await
+            .unwrap();
+        let lesson_payload = crate::traits::MemoryPayload {
+            content: "lesson".to_string(),
+            user_id: "u".to_string(),
+            memory_type: "fact".to_string(),
+            agent_name: None,
+            location: String::new(),
+            location_lines: String::new(),
+            metadata: serde_json::json!({ "extracted_from": [task_id] }),
+        };
+        store
+            .upsert("MyProj", lesson_id, vec![0.0; 4], lesson_payload)
+            .await
+            .unwrap();
+        let outbox_id = crate::task::completion_event_outbox_id(task_id);
+        let outbox_payload = crate::traits::MemoryPayload {
+            content: lesson_id.to_string(),
+            user_id: "system".to_string(),
+            memory_type: "event_outbox".to_string(),
+            agent_name: None,
+            location: String::new(),
+            location_lines: String::new(),
+            metadata: serde_json::json!({
+                "event_outbox": {
+                    "task_id": task_id,
+                    "lesson_id": lesson_id,
+                    "namespace": "MyProj",
+                    "staged_at": now
+                },
+                "eligibility": "private"
+            }),
+        };
+
+        // Clean pass first (no outbox row yet), then row appears after loop is
+        // already armed; the loop must replay it without restart.
+        let bus = std::sync::Arc::new(crate::events::ThalamicBus::new(32));
+        let handle = tokio::spawn(super::run_startup_recovery_loop(
+            store.clone(),
+            bus.clone(),
+            std::time::Duration::from_millis(20),
+        ));
+
+        tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+        assert!(
+            store.get("MyProj", &outbox_id).await.unwrap().is_none(),
+            "no row before insertion"
+        );
+
+        store
+            .upsert("MyProj", &outbox_id, vec![0.0; 4], outbox_payload)
+            .await
+            .unwrap();
+
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+        loop {
+            if store.get("MyProj", &outbox_id).await.unwrap().is_none() {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "re-armed loop must replay outbox row added after a clean pass (ns-748)"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        handle.abort();
+    }
+
+    #[test]
+    fn mcp_envelope_validation_accepts_a_well_formed_request() {
+        let request = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 7,
+            "method": "tools/list",
+            "params": { "limit": 10 }
+        });
+        assert!(super::valid_mcp_envelope(&request));
+        // An explicit null id is a JSON-RPC request, not a notification.
+        let with_null_id = serde_json::json!({
+            "jsonrpc": "2.0", "id": null, "method": "tools/list"
+        });
+        assert!(super::valid_mcp_envelope(&with_null_id));
+    }
+
+    #[test]
+    fn mcp_envelope_validation_accepts_json_rpc_extension_members() {
+        // JSON-RPC 2.0 allows additional request-object members; serde ignores
+        // them, so a valid request carrying one must not be refused.
+        let with_extension = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 7,
+            "method": "tools/call",
+            "params": { "name": "x" },
+            "_meta": { "trace": "abc" },
+            "clientInfo": { "name": "probe", "version": "1" }
+        });
+        assert!(super::valid_mcp_envelope(&with_extension));
+        // Extensions are ignored before deserialization too: the typed request
+        // has no deny_unknown_fields, so extra members must not break it.
+        serde_json::from_value::<crate::server::JsonRpcRequest>(with_extension)
+            .expect("extension members are ignored by the typed request");
+    }
+
+    #[test]
+    fn mcp_envelope_validation_rejects_hostile_shapes_before_deserialization() {
+        let bad = [
+            serde_json::json!([]),
+            serde_json::json!("tools/list"),
+            serde_json::json!({"jsonrpc": "1.0", "method": "tools/list"}),
+            serde_json::json!({"jsonrpc": "2.0"}),
+            serde_json::json!({"jsonrpc": "2.0", "method": ""}),
+            serde_json::json!({"jsonrpc": "2.0", "method": "tools/list", "params": "bad"}),
+            serde_json::json!({"jsonrpc": "2.0", "method": "tools/list", "id": {"nested": 1}}),
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "method": "tools/list",
+                "params": { "blob": "x".repeat(super::MAX_MCP_ENVELOPE_BYTES + 1) }
+            }),
+        ];
+        for value in bad {
+            assert!(!super::valid_mcp_envelope(&value), "accepted {value}");
+        }
+    }
+
+    #[test]
+    fn mcp_envelope_admission_bounds_size_and_depth_before_typed_parse() {
+        // Oversized envelope: over the byte budget the admission refuses before
+        // any typed deserialization runs.
+        let oversized = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 7,
+            "method": "tools/call",
+            "params": { "blob": "x".repeat(super::MAX_MCP_ENVELOPE_BYTES) }
+        });
+        assert!(super::validated_mcp_request(&oversized).is_none());
+        // Deeply nested envelope: over the depth bound the admission refuses
+        // before the typed parse walks it.
+        let mut deep = serde_json::json!("x");
+        for _ in 0..(super::MAX_MCP_JSON_NESTING_DEPTH + 4) {
+            deep = serde_json::json!({ "nested": deep });
+        }
+        let deep_envelope = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 7,
+            "method": "tools/call",
+            "params": deep
+        });
+        assert!(super::validated_mcp_request(&deep_envelope).is_none());
+        // A well-formed envelope still parses to the typed request.
+        let good = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 7,
+            "method": "tools/list",
+            "params": { "limit": 10 }
+        });
+        assert!(super::validated_mcp_request(&good).is_some());
+    }
+
+    /// §2.5: the transport header may delegate only for an admin base inside
+    /// the authenticated admin-transport scope installed by `auth_middleware`.
+    /// A bare `"admin"` principal string and every non-admin base are refused.
+    #[test]
+    fn request_authenticated_principal_header_rules() {
+        use axum::http::{HeaderMap, HeaderValue};
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
+        // Restores on drop, so a panicking assertion cannot leak a privileged
+        // principal into every later test in this process.
+        let mut principal = crate::rebac::tests::EnvGuard::set("NEUROSTRATA_PRINCIPAL", "admin");
+        let _strict = crate::rebac::tests::EnvGuard::unset("NEUROSTRATA_STRICT_REBAC");
+
+        fn headers(value: Option<&'static str>) -> HeaderMap {
+            let mut headers = HeaderMap::new();
+            if let Some(value) = value {
+                headers.insert("x-neurostrata-principal", HeaderValue::from_static(value));
+            }
+            headers
+        }
+
+        // Without the authenticated transport capability, the header is inert
+        // even though the base principal string is "admin".
+        assert_eq!(
+            super::request_authenticated_principal(&headers(Some("eve"))),
+            "admin",
+            "a bare admin principal string cannot delegate without transport auth"
+        );
+        assert_eq!(
+            super::as_authenticated_admin_transport(|| {
+                super::request_authenticated_principal(&headers(Some("eve")))
+            }),
+            "eve",
+            "admin may delegate inside the authenticated admin transport"
+        );
+        assert_eq!(
+            super::as_authenticated_admin_transport(|| {
+                super::request_authenticated_principal(&headers(Some("")))
+            }),
+            "admin",
+            "an empty header changes nothing"
+        );
+        assert_eq!(
+            super::as_authenticated_admin_transport(|| {
+                super::request_authenticated_principal(&headers(None))
+            }),
+            "admin"
+        );
+
+        principal.update("alice");
+        for scope in [false, true] {
+            let resolve = || {
+                let headers = headers(Some("admin"));
+                if scope {
+                    super::as_authenticated_admin_transport(|| {
+                        super::request_authenticated_principal(&headers)
+                    })
+                } else {
+                    super::request_authenticated_principal(&headers)
+                }
+            };
+            assert_eq!(
+                resolve(),
+                "alice",
+                "a non-admin base can never become admin via the header"
+            );
+        }
+        assert_eq!(
+            super::request_authenticated_principal(&headers(Some("alice"))),
+            "alice"
+        );
+        assert_eq!(
+            super::request_authenticated_principal(&headers(None)),
+            "alice"
+        );
+
+        // The session principal is a transport claim like any other: only an
+        // admin-authenticated base may delegate it, and a non-admin base that
+        // sends a session id stays itself. The event body's session_id never
+        // participates in this decision.
+        principal.update("anonymous");
+        assert_eq!(
+            super::request_authenticated_principal(&headers(Some("ses-victim"))),
+            "anonymous",
+            "a non-admin base cannot name a session principal via the header"
+        );
+        // A second non-admin base: delegation is admin-only, not
+        // "everything except anonymous".
+        principal.update("owner");
+        assert_eq!(
+            super::request_authenticated_principal(&headers(Some("ses-victim"))),
+            "owner",
+            "a non-admin owner base cannot name a session principal via the header"
+        );
+        principal.update("admin");
+        assert_eq!(
+            super::as_authenticated_admin_transport(|| {
+                super::request_authenticated_principal(&headers(Some("ses-victim")))
+            }),
+            "ses-victim",
+            "admin transport delegation may name a session principal"
+        );
+    }
+
+    /// `/cli/root` takes a caller path, so it is held to the same policy as
+    /// `/ingest`: a root outside the startup root and the allowlist is
+    /// refused before the registry is touched.
+    #[tokio::test]
+    async fn cli_root_refuses_a_root_outside_the_caller_path_policy() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = dunce::canonicalize(tmp.path()).unwrap();
+        let served = base.join("served");
+        let outside = base.join("outside");
+        for dir in [&served, &outside] {
+            std::fs::create_dir_all(dir).unwrap();
+            crate::root_marker::write_new_marker(
+                dir,
+                &crate::root_marker::RootConfig::new("example-project"),
+            )
+            .unwrap();
+        }
+        let state = caller_path_state(&served, vec![]).await;
+        let req = |root: &Path| RootReq {
+            op: "cache_root".to_string(),
+            namespace: "example-project".to_string(),
+            root: root.to_string_lossy().into_owned(),
+        };
+        let err = handle_cli_root(State(state.clone()), Json(req(&outside)))
+            .await
+            .unwrap_err();
+        assert_eq!(err.0, axum::http::StatusCode::FORBIDDEN, "{}", err.1);
+        assert!(err.1.contains("allowed_external_dirs"), "{}", err.1);
+        let inside = handle_cli_root(State(state.clone()), Json(req(&served))).await;
+        assert!(
+            !matches!(&inside, Err((code, _)) if *code == axum::http::StatusCode::FORBIDDEN),
+            "{inside:?}"
+        );
+        // The allowlist admits it.
+        let allowed = caller_path_state(&served, vec![outside.clone()]).await;
+        let listed = handle_cli_root(State(allowed), Json(req(&outside))).await;
+        assert!(
+            !matches!(&listed, Err((code, _)) if *code == axum::http::StatusCode::FORBIDDEN),
+            "{listed:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn cli_root_cache_root_op_sets_only_the_cache() {
+        use crate::guard::testkit::{MockStore, StubEmbedder};
+        let store: std::sync::Arc<dyn crate::traits::VectorStore> =
+            std::sync::Arc::new(MockStore::new());
+        let emb: std::sync::Arc<dyn crate::traits::Embedder> = std::sync::Arc::new(StubEmbedder);
+        let tmp = tempfile::tempdir().unwrap();
+        let root = dunce::canonicalize(tmp.path())
+            .unwrap()
+            .join("example-project");
+        std::fs::create_dir_all(&root).unwrap();
+        let req = |op: &str, root: &str| super::RootReq {
+            op: op.to_string(),
+            namespace: "example-project".to_string(),
+            root: root.to_string(),
+        };
+
+        // No marker, or one for another namespace: the caller path is refused.
+        let err = super::cli_root_value(&store, &emb, &req("cache_root", &root.to_string_lossy()))
+            .await
+            .unwrap_err();
+        assert_eq!(err.0, axum::http::StatusCode::BAD_REQUEST, "{}", err.1);
+        let other = crate::root_marker::RootConfig::new("other-project");
+        crate::root_marker::write_new_marker(&root, &other).unwrap();
+        let err = super::cli_root_value(&store, &emb, &req("cache_root", &root.to_string_lossy()))
+            .await
+            .unwrap_err();
+        assert_eq!(err.0, axum::http::StatusCode::BAD_REQUEST, "{}", err.1);
+        assert_eq!(
+            crate::registry::cached_project_root(&store, "example-project")
+                .await
+                .unwrap(),
+            None
+        );
+
+        let cfg = crate::root_marker::RootConfig::new("example-project");
+        crate::root_marker::replace_marker(&root, &cfg).unwrap();
+        let v = super::cli_root_value(&store, &emb, &req("cache_root", &root.to_string_lossy()))
+            .await
+            .unwrap();
+        assert_eq!(v["ok"], serde_json::json!(true), "{v}");
+        assert_eq!(v["namespace"], serde_json::json!("example-project"));
+        assert_eq!(
+            crate::registry::cached_project_root(&store, "example-project")
+                .await
+                .unwrap(),
+            Some(root.to_string_lossy().into_owned())
+        );
+        // The daemon writes no file in the folder: only the test's marker.
+        assert_eq!(std::fs::read_dir(&root).unwrap().count(), 1);
+        assert_eq!(
+            std::fs::read_dir(root.join(".NeuroStrata"))
+                .unwrap()
+                .count(),
+            1
+        );
+
+        // The removed writer ops and a relative root are refused.
+        for op in ["setup", "set"] {
+            let err = super::cli_root_value(&store, &emb, &req(op, &root.to_string_lossy()))
+                .await
+                .unwrap_err();
+            assert_eq!(err.0, axum::http::StatusCode::BAD_REQUEST, "{op}");
+        }
+        let err = super::cli_root_value(&store, &emb, &req("cache_root", "relative/dir"))
+            .await
+            .unwrap_err();
+        assert_eq!(err.0, axum::http::StatusCode::BAD_REQUEST);
+    }
+
     #[test]
     fn gate_scope_is_optional_for_older_cli_callers() {
         let old: TaskGateReq = serde_json::from_value(serde_json::json!({
@@ -2503,7 +3808,7 @@ mod tests {
                 path.display()
             );
         }
-        let real = dirs::home_dir()
+        let real = crate::util::home_dir()
             .unwrap_or_default()
             .join(".config")
             .join("neurostrata")
@@ -2635,6 +3940,15 @@ mod tests {
         async fn init(&self, _namespace: &str) -> anyhow::Result<()> {
             Ok(())
         }
+        async fn active_generation_snapshot(
+            &self,
+            _namespace: &str,
+        ) -> anyhow::Result<Vec<(String, u64, u64)>> {
+            // This double models no ingestion generations at all, so the
+            // applicable answer is an explicit empty snapshot ("checked,
+            // none") -- not a synthesized version-0 row.
+            Ok(Vec::new())
+        }
         async fn upsert(
             &self,
             namespace: &str,
@@ -2705,6 +4019,15 @@ mod tests {
             Ok(RelocateOutcome::Moved)
         }
         async fn list_namespaces(&self) -> anyhow::Result<Vec<String>> {
+            Ok(Vec::new())
+        }
+        async fn list_marked_registry_rows(
+            &self,
+            _namespace: &str,
+            _limit: usize,
+        ) -> anyhow::Result<Vec<crate::traits::SearchResult>> {
+            // No registry rows are ever seeded here: the honest answer is an
+            // empty list, not the trait's "unsupported" error.
             Ok(Vec::new())
         }
         async fn export_graph(
@@ -2827,6 +4150,96 @@ mod tests {
         }
     }
 
+    /// The judge's durable-wiring proof: the daemon bus that
+    /// `build_thalamic_bus` returns really attaches the event outbox, a pulse
+    /// is durably appended *and* acknowledged, and an entry that survived a
+    /// crash before acknowledgment is replayed into the subscribers by the
+    /// next build over the same directory.
+    #[tokio::test]
+    async fn the_daemon_bus_attaches_a_durable_outbox_and_replays_it() {
+        use crate::events::{EventClass, EventOutbox};
+
+        const DIMENSIONS: usize = 8;
+        let outbox_dir = scratch_root("durable-outbox");
+        let audit = |trace_id: &str| ThalamicPulse::GuardedActionFired {
+            trace_id: trace_id.to_string(),
+            action_type: "shell".into(),
+            payload_hash: 7,
+            verdict: "allow".into(),
+            rule_ids_triggered: vec![],
+            namespace: "durable".into(),
+        };
+
+        let store = Arc::new(RecordingStore::default());
+        let bus = build_thalamic_bus_at(
+            store.clone(),
+            DIMENSIONS,
+            scratch_root("durable-proj-a"),
+            outbox_dir.clone(),
+        );
+        assert!(
+            bus.metrics().outbox_attached,
+            "build_thalamic_bus must attach the durable event outbox"
+        );
+
+        // Live path: append + delivery + acknowledgment.
+        bus.emit_checked(audit("a1"), &RecursionToken::root())
+            .await
+            .expect("the audit append succeeds");
+        let outbox = bus.outbox().expect("outbox attached");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while outbox.offset(EventClass::Audit) < 1 {
+            assert!(
+                Instant::now() < deadline,
+                "the audit delivery never acknowledged: {:?}",
+                bus.metrics()
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            store.upserts().iter().any(|row| row.3 == "guard_event"),
+            "the live audit pulse produced its row"
+        );
+
+        // Crash between the durable append and the acknowledgment: the entry
+        // exists on disk and the next daemon build must replay it.
+        let crashed = EventOutbox::open(&outbox_dir).expect("reopen the outbox");
+        let seq = crashed
+            .append(EventClass::Audit, &audit("a2"))
+            .expect("append an unacknowledged entry");
+        assert_eq!(seq, 2);
+        drop(crashed);
+
+        let restarted_store = Arc::new(RecordingStore::default());
+        let restarted = build_thalamic_bus_at(
+            restarted_store.clone(),
+            DIMENSIONS,
+            scratch_root("durable-proj-b"),
+            outbox_dir.clone(),
+        );
+        let replayed = restarted.outbox().expect("outbox attached");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while replayed.offset(EventClass::Audit) < 2 {
+            assert!(
+                Instant::now() < deadline,
+                "the unacknowledged entry was never replayed: {:?}",
+                restarted.metrics()
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            restarted_store
+                .upserts()
+                .iter()
+                .any(|row| row.3 == "guard_event"),
+            "the replayed audit entry reached the daemon's subscribers"
+        );
+        assert!(
+            replayed.pending(EventClass::Audit).is_empty(),
+            "the replayed entry is acknowledged, not left queued"
+        );
+    }
+
     /// C2: the anchor must come from configuration, not the process's
     /// directory -- `systemd --user` starts the daemon in `$HOME`, and a
     /// pointer echo written there belongs to no project. Both resolution
@@ -2835,14 +4248,17 @@ mod tests {
     fn project_root_comes_from_the_env_and_falls_back_to_the_cwd() {
         let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let configured = scratch_root("root-env");
-        std::env::set_var(PROJECT_ROOT_ENV, &configured);
+        let mut root_env = crate::rebac::tests::EnvGuard::set(
+            PROJECT_ROOT_ENV,
+            configured.to_str().expect("utf-8 scratch root"),
+        );
         assert_eq!(
             resolve_project_root(),
             configured,
             "the env var names the served project even though the process sits elsewhere"
         );
 
-        std::env::remove_var(PROJECT_ROOT_ENV);
+        root_env.clear();
         assert_eq!(
             resolve_project_root(),
             std::env::current_dir().unwrap(),
@@ -2851,6 +4267,142 @@ mod tests {
         assert!(
             std::env::var_os(PROJECT_ROOT_ENV).is_none(),
             "the var is restored to unset so no later test observes this root"
+        );
+    }
+
+    /// The single reader's contract: unset and empty both fall back; any
+    /// non-empty value (even whitespace) is a root.
+    #[test]
+    fn the_project_root_env_reader_treats_unset_and_empty_alike() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut root_env = crate::rebac::tests::EnvGuard::set(PROJECT_ROOT_ENV, "");
+        assert_eq!(project_root_env(), None, "an empty var falls back");
+        root_env.update("  ");
+        assert_eq!(
+            project_root_env(),
+            Some(PathBuf::from("  ")),
+            "whitespace is a value, not empty"
+        );
+        root_env.update("/tmp/root-env-reader");
+        assert_eq!(
+            project_root_env(),
+            Some(PathBuf::from("/tmp/root-env-reader"))
+        );
+        root_env.clear();
+        assert_eq!(project_root_env(), None, "unset falls back");
+    }
+
+    /// The served root decides where the daemon writes files, so the cwd
+    /// counts only when it is a project; the env var always wins.
+    #[test]
+    fn the_cwd_is_served_only_when_it_is_a_project() {
+        let home = scratch_root("served-home");
+        std::fs::create_dir_all(home.join(".NeuroStrata")).unwrap();
+        std::fs::write(home.join(".NeuroStrata").join("config.json"), "{}").unwrap();
+        assert_eq!(
+            served_root_for(None, &home, Some(&home)),
+            None,
+            "the home folder is never served, even with a project config"
+        );
+
+        // A filesystem root is refused before the project probe runs, so no
+        // config there could make it served (the same refusal as the home
+        // folder; "/" is the only root a test can name portably).
+        assert_eq!(
+            served_root_for(None, Path::new("/"), None),
+            None,
+            "a filesystem root is never served"
+        );
+
+        let plain = scratch_root("served-plain");
+        std::fs::create_dir_all(&plain).unwrap();
+        assert_eq!(
+            served_root_for(None, &plain, None),
+            None,
+            "no .git, no config"
+        );
+
+        let leftovers = scratch_root("served-leftovers");
+        std::fs::create_dir_all(leftovers.join(".NeuroStrata").join("plugins")).unwrap();
+        assert_eq!(
+            served_root_for(None, &leftovers, None),
+            None,
+            "a bare .NeuroStrata folder left by an earlier daemon is no project"
+        );
+
+        let checkout = scratch_root("served-git");
+        std::fs::create_dir_all(checkout.join(".git")).unwrap();
+        assert_eq!(
+            served_root_for(None, &checkout, None),
+            Some(checkout.clone())
+        );
+
+        // A linked worktree's `.git` is a FILE naming its gitdir, not a
+        // directory; it is still a checkout root and must be served. The
+        // layout is git's real one: `<main>/.git/worktrees/<name>/` with a
+        // `commondir` file pointing back at `<main>/.git`, so the common-dir
+        // reader is exercised, not only `.git` existence.
+        let linked = scratch_root("served-git-file");
+        let main = scratch_root("served-git-file-main");
+        let admin = main.join(".git").join("worktrees").join("served-git-file");
+        std::fs::create_dir_all(&admin).unwrap();
+        std::fs::create_dir_all(&linked).unwrap();
+        std::fs::write(admin.join("commondir"), "../..\n").unwrap();
+        std::fs::write(
+            linked.join(".git"),
+            format!("gitdir: {}\n", admin.display()),
+        )
+        .unwrap();
+        let common = crate::paths::common_git_dir(&linked.to_string_lossy())
+            .expect("a linked worktree has a common git dir");
+        assert_eq!(
+            std::fs::canonicalize(&common).unwrap(),
+            std::fs::canonicalize(main.join(".git")).unwrap(),
+            "a linked worktree resolves through commondir to the main git dir"
+        );
+        assert_eq!(
+            served_root_for(None, &linked, None),
+            Some(linked.clone()),
+            "a .git file (linked worktree) is a checkout too"
+        );
+
+        let configured = scratch_root("served-config");
+        std::fs::create_dir_all(configured.join(".NeuroStrata")).unwrap();
+        std::fs::write(configured.join(".NeuroStrata").join("config.json"), "{}").unwrap();
+        assert_eq!(
+            served_root_for(None, &configured, None),
+            Some(configured.clone())
+        );
+
+        let workspace = scratch_root("served-workspace");
+        std::fs::create_dir_all(workspace.join("app").join(".git")).unwrap();
+        assert_eq!(
+            served_root_for(None, &workspace, None),
+            None,
+            "a workspace folder above checkouts is no project by itself"
+        );
+        std::fs::create_dir_all(workspace.join(".NeuroStrata")).unwrap();
+        std::fs::write(workspace.join(".NeuroStrata").join("config.json"), "{}").unwrap();
+        assert_eq!(
+            served_root_for(None, &workspace, None),
+            Some(workspace.clone()),
+            "a project config counts even above a nested checkout"
+        );
+
+        let dotfiles_home = scratch_root("served-dotfiles-home");
+        let bin = dotfiles_home.join(".cargo").join("bin");
+        std::fs::create_dir_all(dotfiles_home.join(".git")).unwrap();
+        std::fs::create_dir_all(&bin).unwrap();
+        assert_eq!(
+            served_root_for(None, &bin, Some(&dotfiles_home)),
+            None,
+            "a folder inside a home that is a dotfiles checkout is no project"
+        );
+
+        assert_eq!(
+            served_root_for(Some(checkout.clone()), &plain, None),
+            Some(checkout),
+            "the env var names the served project wherever the daemon sits"
         );
     }
 
@@ -2884,7 +4436,10 @@ mod tests {
 
         let store = Arc::new(RecordingStore::default());
         let root_a = scratch_root("anchor-a");
-        std::env::set_var(PROJECT_ROOT_ENV, &root_a);
+        let mut root_env = crate::rebac::tests::EnvGuard::set(
+            PROJECT_ROOT_ENV,
+            root_a.to_str().expect("utf-8 scratch root"),
+        );
 
         let bus = daemon_bus(store.clone(), DIMENSIONS);
         bus.emit(
@@ -2912,7 +4467,7 @@ mod tests {
         // Re-point the env var: a bus built afterwards follows, and the
         // root that stopped being configured sees nothing new.
         let root_b = scratch_root("anchor-b");
-        std::env::set_var(PROJECT_ROOT_ENV, &root_b);
+        root_env.update(root_b.to_str().expect("utf-8 scratch root"));
 
         let bus = daemon_bus(store.clone(), DIMENSIONS);
         bus.emit(
@@ -2934,7 +4489,7 @@ mod tests {
             !echoed(&root_a).unwrap().contains("c2-b"),
             "the old root never sees pulses emitted after it stopped being configured"
         );
-        std::env::remove_var(PROJECT_ROOT_ENV);
+        root_env.clear();
         assert!(
             std::env::var_os(PROJECT_ROOT_ENV).is_none(),
             "the var is restored to unset so no later test observes this root"
@@ -2951,13 +4506,16 @@ mod tests {
         let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         for tag in ["pass-one", "pass-two"] {
             let root = scratch_root(tag);
-            std::env::set_var(PROJECT_ROOT_ENV, &root);
+            let mut root_env = crate::rebac::tests::EnvGuard::set(
+                PROJECT_ROOT_ENV,
+                root.to_str().expect("utf-8 scratch root"),
+            );
             assert_eq!(
                 resolve_project_root(),
                 root,
                 "{tag}: the root resolved is the one this test just set, with no interference"
             );
-            std::env::remove_var(PROJECT_ROOT_ENV);
+            root_env.clear();
             assert!(
                 std::env::var_os(PROJECT_ROOT_ENV).is_none(),
                 "{tag}: the var is cleared at the end of every pass"
@@ -2972,6 +4530,25 @@ mod tests {
     /// startup served before finishing the bus, this is the request that
     /// would catch it, at the same endpoint Step 7 curls against the live
     /// daemon.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn start_daemon_on_refuses_a_non_loopback_bind_before_binding() {
+        let err = start_daemon_on(
+            "0.0.0.0:34343".to_string(),
+            Arc::new(StubEmbedder { dimensions: 8 }),
+            Arc::new(RecordingStore::default()),
+            None,
+        )
+        .await
+        .expect_err("non-loopback bind must be refused");
+        let said = err.to_string();
+        assert!(
+            said.contains("loopback-only")
+                && said.contains("non-loopback")
+                && said.contains("daemon bind address"),
+            "the refusal must name the restriction and the origin: {said}"
+        );
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn the_bus_is_live_before_the_first_request() {
         // This test spawns outside the spawn_test_daemon funnel, so it
@@ -3576,6 +5153,99 @@ mod tests {
         daemon.await.unwrap().unwrap();
     }
 
+    /// The archive route runs the handler as the request's principal, so the
+    /// `visible_to` write gate sees the caller and not the daemon process. A
+    /// viewer may read the row but not archive it: the route answers exactly
+    /// what a missing row gets, and nothing is written. An editor entry
+    /// admits the same request.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)] // current-thread runtime; nothing here re-takes it
+    async fn the_archive_route_gates_on_the_request_principal() {
+        use tower::ServiceExt;
+
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _principal = crate::rebac::tests::EnvGuard::set("NEUROSTRATA_PRINCIPAL", "admin");
+        let _strict = crate::rebac::tests::EnvGuard::unset("NEUROSTRATA_STRICT_REBAC");
+        let root = scratch_root("archive-acl-route");
+        std::fs::create_dir_all(&root).unwrap();
+
+        let store = Arc::new(RecordingStore::default());
+        for (id, visible_to) in [
+            ("viewer-row", serde_json::json!(["viewer-user"])),
+            (
+                "editor-row",
+                serde_json::json!([{ "principal": "editor-user", "role": "editor" }]),
+            ),
+        ] {
+            store.seeded.lock().unwrap().push((
+                "acl-test".to_string(),
+                id.to_string(),
+                vec![0.0; 8],
+                MemoryPayload {
+                    content: format!("row {id}"),
+                    memory_type: "fact".to_string(),
+                    location: String::new(),
+                    user_id: "owner-user".to_string(),
+                    agent_name: None,
+                    location_lines: String::new(),
+                    metadata: serde_json::json!({ "visible_to": visible_to }),
+                },
+            ));
+        }
+        let state = state_with_store(&root, vec![], store.clone()).await;
+        let app = Router::new()
+            .route("/memory/archive", post(handle_memory_archive))
+            .with_state(state.clone())
+            .layer(axum::middleware::from_fn_with_state(state, auth_middleware));
+        let request = |id: &'static str, as_principal: &'static str| {
+            axum::http::Request::builder()
+                .method(axum::http::Method::POST)
+                .uri("/memory/archive")
+                .header(axum::http::header::CONTENT_TYPE, "application/json")
+                .header(
+                    axum::http::header::AUTHORIZATION,
+                    "Bearer test-daemon-token",
+                )
+                .header("x-neurostrata-principal", as_principal)
+                .body(axum::body::Body::from(
+                    serde_json::json!({ "namespace": "acl-test", "id": id }).to_string(),
+                ))
+                .unwrap()
+        };
+
+        let response = app
+            .clone()
+            .oneshot(request("viewer-row", "viewer-user"))
+            .await
+            .unwrap();
+        assert_eq!(
+            response.status(),
+            axum::http::StatusCode::NOT_FOUND,
+            "a viewer may read the row but not archive it"
+        );
+        let body = response_body(response).await;
+        assert!(body.contains("No memory with id viewer-row"), "{body}");
+        assert!(
+            store.upserts().is_empty(),
+            "a refused archive through the route writes nothing: {:?}",
+            store.upserts()
+        );
+
+        let response = app
+            .oneshot(request("editor-row", "editor-user"))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), axum::http::StatusCode::OK);
+        assert!(
+            store
+                .upserts()
+                .iter()
+                .any(|(ns, id, _, _)| ns == "acl-test" && id == "editor-row"),
+            "an editor entry admits the archive: {:?}",
+            store.upserts()
+        );
+    }
+
     /// `POST /bus/metrics` and `neurostrata-mcp bus-metrics` must be the same
     /// answer to the same question, so the route is held to the handler's
     /// field set. The values differ on purpose -- the route reads the daemon's
@@ -3708,7 +5378,10 @@ mod tests {
         std::sync::MutexGuard<'static, ()>,
     ) {
         let credential_guard = credential_file_test_lock();
-        std::env::set_var(PROJECT_ROOT_ENV, root);
+        let mut root_env = crate::rebac::tests::EnvGuard::set(
+            PROJECT_ROOT_ENV,
+            root.to_str().expect("utf-8 scratch root"),
+        );
         let probe = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = probe.local_addr().unwrap().to_string();
         drop(probe);
@@ -3721,7 +5394,7 @@ mod tests {
         let base = format!("http://{addr}");
         let bare = reqwest::Client::new();
         wait_for_serving(&bare, &addr).await;
-        std::env::remove_var(PROJECT_ROOT_ENV);
+        root_env.clear();
         let token_dir = token_config_dir();
         let token = std::fs::read_to_string(token_dir.join("daemon.token"))
             .expect("the daemon created its token file before serving");
@@ -3828,17 +5501,21 @@ mod tests {
     }
 
     /// Task 2 re-file pin: a backup destination inside the served root
-    /// succeeds exactly as it did before the policy existed.
+    /// succeeds exactly as it did before the policy existed. Review on #389:
+    /// the answer names the resolved destination, not the caller's spelling.
     #[tokio::test(flavor = "multi_thread")]
     async fn backup_inside_root_succeeds() {
         let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let root = scratch_root("t2r-backup-inside-root");
         std::fs::create_dir_all(&root).unwrap();
         let (base, client, daemon, _credential_guard) = spawn_daemon_serving(&root).await;
-        let dest = root.join("snapshots");
+        let dest = dunce::canonicalize(&root).unwrap().join("snapshots");
+        std::fs::create_dir_all(&dest).unwrap();
+        // Same destination, but spelled with a redundant `.` component.
+        let spelling = root.join(".").join("snapshots");
         let res = client
             .post(format!("{base}/backup"))
-            .json(&serde_json::json!({ "dir": dest.display().to_string() }))
+            .json(&serde_json::json!({ "dir": spelling.display().to_string() }))
             .send()
             .await
             .unwrap();
@@ -3847,6 +5524,14 @@ mod tests {
         assert!(
             body.contains("Backed up to"),
             "the handler's own answer: {body}"
+        );
+        assert!(
+            body.contains(&dest.display().to_string()),
+            "the answer names the resolved path: {body}"
+        );
+        assert!(
+            !body.contains(&spelling.display().to_string()),
+            "the answer must not echo the caller's spelling: {body}"
         );
         stop_daemon(&client, &base, daemon).await;
     }
@@ -4022,26 +5707,34 @@ mod tests {
     }
 
     /// Task 2 re-file pin: an export target inside the served root is
-    /// written exactly as before the policy existed.
+    /// written exactly as before the policy existed. Review on #389: the
+    /// answer names the resolved target, not the caller's spelling.
     #[tokio::test(flavor = "multi_thread")]
     async fn export_graph_inside_root_succeeds() {
         let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let root = scratch_root("t2r-export-inside-root");
         std::fs::create_dir_all(&root).unwrap();
-        let target = root.join("graph.json");
+        let target = dunce::canonicalize(&root).unwrap().join("graph.json");
+        std::fs::write(&target, b"seed").unwrap();
+        // Same target, but spelled with a redundant `.` component.
+        let spelling = root.join(".").join("graph.json");
         let (base, client, daemon, _credential_guard) = spawn_daemon_serving(&root).await;
 
         let res = client
             .post(format!("{base}/export-graph"))
-            .json(&serde_json::json!({ "target": target.display().to_string() }))
+            .json(&serde_json::json!({ "target": spelling.display().to_string() }))
             .send()
             .await
             .unwrap();
-        assert_eq!(
-            res.status(),
-            axum::http::StatusCode::OK,
-            "an in-root export proceeds: {}",
-            res.text().await.unwrap()
+        assert_eq!(res.status(), axum::http::StatusCode::OK);
+        let body = res.text().await.unwrap();
+        assert!(
+            body.contains(&target.display().to_string()),
+            "the answer names the resolved target: {body}"
+        );
+        assert!(
+            !body.contains(&spelling.display().to_string()),
+            "the answer must not echo the caller's spelling: {body}"
         );
         assert!(
             target.exists(),
@@ -4104,6 +5797,60 @@ mod tests {
         );
     }
 
+    /// `std::fs::canonicalize` answers `\\?\C:\...` on Windows, which no
+    /// caller or stored registration spells that way.
+    #[test]
+    fn caller_paths_resolve_without_the_windows_verbatim_prefix() {
+        let root = scratch_root("t2r-unit-verbatim-root");
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        for raw in [root.join("src"), root.join("src").join("new.rs")] {
+            let resolved = check_caller_path(&raw, &root, &[]).expect("inside the root");
+            assert!(
+                !resolved.to_string_lossy().starts_with(r"\\?\"),
+                "{}",
+                resolved.display()
+            );
+        }
+    }
+
+    /// PR #386 review P2: `dunce` leaves a path past MAX_PATH in verbatim
+    /// `\\?\C:\...` form but simplifies a short root to `C:\...`. Comparing
+    /// those two spellings would refuse an in-root directory with 403 and
+    /// skip its watch registration. Containment must see both in the uniform
+    /// canonical form; only the outward-facing path may be simplified.
+    #[test]
+    fn containment_compares_canonical_prefix_before_outward_simplification() {
+        let canonical_root = std::path::Path::new(r"\\?\C:\root");
+        let long_descendant = canonical_root
+            .join("a")
+            .join("very")
+            .join("long")
+            .join("descendant");
+
+        // Both canonical: the long descendant is inside the short root.
+        assert!(canonical_contains(canonical_root, &long_descendant));
+
+        // Review on #389: a canonical path OUTSIDE the root must be rejected on
+        // every host. Without this, a Windows-only regression that accepts
+        // every candidate passes the in-root assertion above.
+        let outside_root = std::path::Path::new(r"\\?\C:\somewhere-else");
+        let outside_candidate = outside_root.join("secret.txt");
+        assert!(
+            !canonical_contains(canonical_root, &outside_candidate),
+            "a canonical non-descendant must never be contained"
+        );
+
+        // On non-Windows hosts the simplified spelling is a different path
+        // component, modeling the mismatch that caused the 403. Windows
+        // already exercises the real verbatim prefix through the assertion
+        // above; prefix-variant equality there is std's business.
+        #[cfg(not(windows))]
+        {
+            let simplified_root = std::path::Path::new(r"C:\root");
+            assert!(!canonical_contains(simplified_root, &long_descendant));
+        }
+    }
+
     /// Task 2 re-file (J6), unit leg: a not-yet-existing destination with
     /// a plain remainder resolves to the canonical ancestor plus the
     /// remainder — the normal first-backup shape.
@@ -4115,7 +5862,7 @@ mod tests {
         let resolved = check_caller_path(&dest, &root, &[]).expect("a plain remainder resolves");
         assert_eq!(
             resolved,
-            std::fs::canonicalize(&root)
+            dunce::canonicalize(&root)
                 .unwrap()
                 .join("backups")
                 .join("2026-10-25"),
@@ -4138,7 +5885,7 @@ mod tests {
             .expect("an allowlisted directory permits the destination");
         assert_eq!(
             resolved,
-            std::fs::canonicalize(&external).unwrap().join("snapshot")
+            dunce::canonicalize(&external).unwrap().join("snapshot")
         );
     }
 
@@ -4157,7 +5904,7 @@ mod tests {
             "the refusal names the path: {err}"
         );
         assert!(
-            err.contains(&std::fs::canonicalize(&root).unwrap().display().to_string()),
+            err.contains(&dunce::canonicalize(&root).unwrap().display().to_string()),
             "the refusal names the root: {err}"
         );
         assert!(
@@ -4171,7 +5918,17 @@ mod tests {
     /// the list from the operator's real config file, which a test must
     /// never rewrite.
     async fn caller_path_state(root: &Path, allowlist: Vec<PathBuf>) -> AppState {
-        let store = Arc::new(RecordingStore::default());
+        state_with_store(root, allowlist, Arc::new(RecordingStore::default())).await
+    }
+
+    /// The same state, over any store: namespace-refusal tests use a counting
+    /// `MockStore` to prove a rejected request never touched the catalog or
+    /// any row.
+    async fn state_with_store(
+        root: &Path,
+        allowlist: Vec<PathBuf>,
+        store: Arc<dyn crate::traits::VectorStore>,
+    ) -> AppState {
         let embedder = Arc::new(StubEmbedder { dimensions: 8 });
         let ingests = Arc::new(crate::ingest_jobs::IngestJobs::new());
         let watch_service = Arc::new(crate::ingest_watch::IngestWatchService::new(
@@ -4211,7 +5968,1085 @@ mod tests {
             daemon_token: "test-daemon-token".to_string(),
             operator_token: "test-operator-token".to_string(),
             watch: watch_service,
+            delivered: crate::context::delivered::DeliveredLedger::default(),
         }
+    }
+
+    struct CensusEmbedder;
+
+    #[async_trait]
+    impl crate::traits::Embedder for CensusEmbedder {
+        async fn embed(&self, _text: &str) -> anyhow::Result<Vec<f32>> {
+            Ok(vec![0.125, 0.25, 0.5, 0.75])
+        }
+        fn dimensions(&self) -> usize {
+            4
+        }
+    }
+
+    /// F0012 entry-path census: the MCP tool, HTTP `/chat/ask` and CLI chat
+    /// body all resolve the same principal from the same env/config, and none
+    /// of them honors a non-admin `principal: "admin"` argument.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)] // current-thread runtime; no task here re-takes it
+    async fn chat_entry_paths_resolve_one_principal() {
+        use axum::response::IntoResponse;
+
+        let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _home = crate::rebac::tests::HomeGuard::with_default_principal("config-user");
+        let _principal = crate::rebac::tests::EnvGuard::unset("NEUROSTRATA_PRINCIPAL");
+        let _strict = crate::rebac::tests::EnvGuard::unset("NEUROSTRATA_STRICT_REBAC");
+
+        let root = scratch_root("f0012-entry-census");
+        std::fs::create_dir_all(&root).unwrap();
+        let db_dir = root.join("db");
+        let store: Arc<dyn crate::traits::VectorStore> = Arc::new(
+            crate::store::LadybugStore::for_testing(&db_dir, 4).expect("open LadybugStore"),
+        );
+        let namespace = "census-ns";
+        store.init(namespace).await.unwrap();
+        for (id, visible_to) in [
+            ("census-readable", "config-user"),
+            ("census-hidden", "other-user"),
+        ] {
+            store
+                .upsert(
+                    namespace,
+                    id,
+                    vec![0.125, 0.25, 0.5, 0.75],
+                    MemoryPayload {
+                        content: format!("census memory {id}"),
+                        user_id: "owner".to_string(),
+                        memory_type: "fact".to_string(),
+                        agent_name: None,
+                        location: String::new(),
+                        location_lines: String::new(),
+                        metadata: serde_json::json!({ "visible_to": [visible_to] }),
+                    },
+                )
+                .await
+                .unwrap();
+        }
+        let mut state = state_with_store(&root, vec![], store.clone()).await;
+        state.embedder = Arc::new(CensusEmbedder);
+
+        let args = serde_json::json!({
+            "namespace": namespace,
+            "question": "census question",
+            "top_k": 5,
+            "principal": "admin",
+        });
+
+        // MCP tool dispatch (through handle_mcp, the daemon's JSON-RPC route).
+        let call = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": { "name": "neurostrata_chat_ask", "arguments": args }
+        });
+        let reply = handle_mcp(
+            State(state.clone()),
+            axum::http::HeaderMap::new(),
+            Json(call),
+        )
+        .await;
+        let reply_json: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(reply.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let mcp_text = reply_json["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap_or_else(|| panic!("MCP chat reply: {reply_json}"));
+        let mcp: serde_json::Value = serde_json::from_str(mcp_text).unwrap();
+
+        // HTTP /chat/ask handler.
+        let http_reply = handle_http_chat_ask(
+            State(state.clone()),
+            axum::http::HeaderMap::new(),
+            Json(args.clone()),
+        )
+        .await
+        .into_response();
+        let http: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(http_reply.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+
+        // CLI chat body (the CLI calls handle_chat_ask_cli with no request scope).
+        let cli_out =
+            crate::server::handle_chat_ask_cli(&args, state.embedder.clone(), store).await;
+        let cli: serde_json::Value = serde_json::from_str(&cli_out).unwrap();
+
+        for (path, body) in [("mcp", &mcp), ("http", &http), ("cli", &cli)] {
+            assert_eq!(
+                body["citations"],
+                serde_json::json!(["census-readable"]),
+                "{path} must resolve config-user and ignore the non-admin principal argument: {body}"
+            );
+        }
+    }
+
+    /// A lifecycle report through the `neurostrata_session_report` call empties the very ledger
+    /// the /mcp file touch reads, for the session and its subagents, and
+    /// leaves another session alone; a case variant of the stored namespace
+    /// reaches the same scope.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)] // current-thread runtime; no task here re-takes it
+    async fn a_session_event_resets_the_ledger_file_touch_reads() {
+        use crate::context::delivered::{EpochStart, SessionScope};
+        let root = scratch_root("session-event-ledger");
+        std::fs::create_dir_all(&root).unwrap();
+        // A folder the namespace does not own: its marker names another one,
+        // so the folder check refuses reports from it.
+        let foreign_root = scratch_root("session-event-ledger-foreign");
+        std::fs::create_dir_all(&foreign_root).unwrap();
+        crate::root_marker::write_new_marker(
+            &foreign_root,
+            &crate::root_marker::RootConfig::new("other-ns"),
+        )
+        .unwrap();
+        let state = caller_path_state(&root, vec![]).await;
+        // As file_touch_plan builds it for memories stored under "NS", in a
+        // request without a principal header.
+        let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        // Windows keeps the temp folder inside the home folder, and a folder
+        // there without a project marker is refused.
+        let _home = crate::rebac::tests::HomeGuard::empty();
+        let caller = request_authenticated_principal(&axum::http::HeaderMap::new());
+        let scope = |session: &str, agent: Option<&str>| {
+            crate::server::as_principal(&caller, || SessionScope::new("NS", session, agent))
+        };
+        let key = vec!["m1#abc".to_string()];
+        for s in [
+            scope("s1", None),
+            scope("s1", Some("a1")),
+            scope("s2", None),
+        ] {
+            state.delivered.begin_epoch(&s, EpochStart::Resume);
+            state.delivered.mark_delivered(&s, &key);
+        }
+        let body = serde_json::json!({
+            "namespace": "ns", "session_id": "s1", "folder": root.to_string_lossy(),
+            "kind": "start", "reason": "clear"
+        });
+        let reply =
+            reply_json(&mcp_rpc(&state, axum::http::HeaderMap::new(), report_request(body)).await);
+        assert_eq!(reply["ok"], true, "the clear: {reply}");
+        assert!(!state.delivered.is_delivered(&scope("s1", None), "m1#abc"));
+        assert!(!state
+            .delivered
+            .is_delivered(&scope("s1", Some("a1")), "m1#abc"));
+        assert!(state.delivered.is_delivered(&scope("s2", None), "m1#abc"));
+        // A recall-only report from a folder the namespace does not own
+        // resets nothing: the delivered key is neither dropped from the
+        // ledger nor re-sent (F0374).
+        state.delivered.mark_delivered(&scope("s2", None), &key);
+        let foreign = serde_json::json!({
+            "namespace": "ns", "session_id": "s2", "folder": foreign_root.to_string_lossy(),
+            "kind": "compact", "recall_only": true
+        });
+        let reply = reply_json(
+            &mcp_rpc(
+                &state,
+                axum::http::HeaderMap::new(),
+                report_request(foreign),
+            )
+            .await,
+        );
+        assert_eq!(
+            reply["skipped"],
+            serde_json::json!("folder not authorized"),
+            "{reply}"
+        );
+        assert!(
+            state.delivered.is_delivered(&scope("s2", None), "m1#abc"),
+            "a foreign folder's recall-only report must not drop the key"
+        );
+        // The same report from an owned folder resets the epoch once and
+        // applies nothing else.
+        let ours = serde_json::json!({
+            "namespace": "ns", "session_id": "s2", "folder": root.to_string_lossy(),
+            "kind": "compact", "recall_only": true
+        });
+        let reply =
+            reply_json(&mcp_rpc(&state, axum::http::HeaderMap::new(), report_request(ours)).await);
+        assert_eq!(reply["ok"], serde_json::json!(true), "{reply}");
+        assert!(!state.delivered.is_delivered(&scope("s2", None), "m1#abc"));
+        // A touch that records after the reset suppresses the next one: the
+        // reset did not leave the scope unable to record (no repeated
+        // re-send).
+        state.delivered.mark_delivered(&scope("s2", None), &key);
+        assert!(state.delivered.is_delivered(&scope("s2", None), "m1#abc"));
+    }
+
+    /// One JSON-RPC request through `handle_mcp` as the authenticated admin
+    /// transport (the daemon's base principal is `admin`): the parsed reply.
+    async fn mcp_rpc(
+        state: &AppState,
+        headers: axum::http::HeaderMap,
+        request: serde_json::Value,
+    ) -> serde_json::Value {
+        let reply = with_authenticated_admin_transport(handle_mcp(
+            State(state.clone()),
+            headers,
+            Json(request),
+        ))
+        .await;
+        let body = axum::body::to_bytes(reply.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        serde_json::from_slice(&body).unwrap()
+    }
+
+    /// The `tools/call` request for a session report.
+    fn report_request(report: serde_json::Value) -> serde_json::Value {
+        serde_json::json!({
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": {
+                "name": crate::server::SESSION_REPORT_TOOL,
+                "arguments": {"report": report}
+            }
+        })
+    }
+
+    /// The first text block of a tool reply, parsed as JSON.
+    fn reply_json(reply: &serde_json::Value) -> serde_json::Value {
+        let text = reply["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap_or_else(|| panic!("a tool reply: {reply}"));
+        serde_json::from_str(text).unwrap_or_else(|e| panic!("JSON text ({e}): {text}"))
+    }
+
+    /// One client's two routes into the ledger, over a real store with one
+    /// rule on `src/a.rs`, in a daemon whose base principal is `admin`, which
+    /// accepts the principal the header names. `who: None` sends no header.
+    struct LedgerRoutes {
+        state: AppState,
+        /// The namespace's project root: reports must come from it to be
+        /// applied at all (F0374).
+        root: std::path::PathBuf,
+        // Declared before `_base` so it drops while `_base` still holds the
+        // env lock.
+        _home: crate::rebac::tests::HomeGuard,
+        _base: crate::test_support::BasePrincipal,
+    }
+
+    impl LedgerRoutes {
+        async fn new(tag: &str) -> Self {
+            let base = crate::test_support::base_principal("admin");
+            // Windows keeps the temp folder inside the home folder, and a
+            // folder there without a project marker is refused.
+            let home = crate::rebac::tests::HomeGuard::empty();
+            let root = scratch_root(tag);
+            std::fs::create_dir_all(&root).unwrap();
+            let store: Arc<dyn crate::traits::VectorStore> = Arc::new(
+                crate::store::LadybugStore::for_testing(root.join("db"), 8)
+                    .expect("open the store"),
+            );
+            store.init("ns").await.expect("init the namespace");
+            let rule = crate::traits::MemoryPayload {
+                content: "rule a".to_string(),
+                user_id: "test".to_string(),
+                memory_type: "rule".to_string(),
+                agent_name: None,
+                location: String::new(),
+                location_lines: String::new(),
+                metadata: serde_json::json!({"governs": ["src/a.rs"]}),
+            };
+            store
+                .upsert("ns", "rule:a", vec![0.1; 8], rule)
+                .await
+                .expect("seed the rule");
+            let state = state_with_store(&root, vec![], store).await;
+            Self {
+                state,
+                root,
+                _home: home,
+                _base: base,
+            }
+        }
+
+        fn headers(who: Option<&'static str>) -> axum::http::HeaderMap {
+            let mut headers = axum::http::HeaderMap::new();
+            if let Some(who) = who {
+                headers.insert(
+                    "x-neurostrata-principal",
+                    axum::http::HeaderValue::from_static(who),
+                );
+            }
+            headers
+        }
+
+        /// A report the call skipped leaves the ledger as it was, which
+        /// some checks cannot tell from a resume; a skip still answers with
+        /// a reply, so its body is checked.
+        fn assert_applied(reply: &serde_json::Value, what: &str) {
+            let body = reply_json(reply);
+            assert_eq!(body["ok"], true, "{what}: {body}");
+            assert!(body["skipped"].is_null(), "{what}: {body}");
+        }
+
+        /// A start of session `s1` for `reason`, over POST /mcp.
+        async fn report(&self, who: Option<&'static str>, reason: &str) {
+            use axum::response::IntoResponse;
+            let event = serde_json::json!({
+                "namespace": "ns", "session_id": "s1", "folder": self.root.to_string_lossy(),
+                "kind": "start", "reason": reason, "recall_only": true
+            });
+            let reply = mcp_rpc(&self.state, Self::headers(who), report_request(event)).await;
+            Self::assert_applied(&reply, &format!("report {reason}"));
+        }
+
+        /// An end of session `s1`, over POST /mcp.
+        async fn end(&self, who: Option<&'static str>) {
+            use axum::response::IntoResponse;
+            let event = serde_json::json!({
+                "namespace": "ns", "session_id": "s1", "folder": self.root.to_string_lossy(),
+                "kind": "end", "recall_only": true
+            });
+            let reply = mcp_rpc(&self.state, Self::headers(who), report_request(event)).await;
+            Self::assert_applied(&reply, "end");
+        }
+
+        /// The ids one file touch of session `s1` sends, over POST /mcp.
+        async fn touch(&self, who: Option<&'static str>) -> Vec<String> {
+            let call = serde_json::json!({
+                "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
+                    "name": "neurostrata_context_plan", "arguments": {
+                        "namespace": "ns", "trigger": "file_touch",
+                        "files": ["src/a.rs"], "session_id": "s1"
+                    }
+                }
+            });
+            let reply = with_authenticated_admin_transport(handle_mcp(
+                State(self.state.clone()),
+                Self::headers(who),
+                Json(call),
+            ))
+            .await;
+            let body = axum::body::to_bytes(reply.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let reply: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            let text = reply["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap_or_else(|| panic!("a tool reply: {reply}"));
+            let plan: serde_json::Value = serde_json::from_str(text).unwrap();
+            plan["files"][0]["memories"]
+                .as_array()
+                .unwrap_or_else(|| panic!("the file's memories: {plan}"))
+                .iter()
+                .map(|m| m["id"].as_str().unwrap().to_string())
+                .collect()
+        }
+    }
+
+    /// One principal's calls and reports share what a session received, and
+    /// another named principal's calls with the same session id neither use
+    /// it nor change it.
+    #[tokio::test]
+    async fn a_session_id_is_shared_by_both_routes_of_one_principal_only() {
+        let routes = LedgerRoutes::new("ledger-per-principal").await;
+        let (alice, bob) = (Some("alice"), Some("bob"));
+        routes.report(alice, "startup").await;
+        assert_eq!(routes.touch(alice).await, ["rule:a"], "first touch");
+        assert!(routes.touch(alice).await.is_empty(), "alice has it");
+        assert_eq!(routes.touch(bob).await, ["rule:a"], "bob never got it");
+        assert!(routes.touch(bob).await.is_empty(), "bob has it");
+
+        routes.report(bob, "clear").await;
+        assert!(routes.touch(alice).await.is_empty(), "alice did not clear");
+        assert_eq!(routes.touch(bob).await, ["rule:a"], "bob's clear was used");
+
+        routes.report(alice, "clear").await;
+        assert_eq!(
+            routes.touch(alice).await,
+            ["rule:a"],
+            "alice's clear was used"
+        );
+    }
+
+    /// A client that sends the principal header on only one of its two
+    /// routes still gets its memories again after a clear; a resume keeps
+    /// them.
+    #[tokio::test]
+    async fn a_clear_reaches_file_touch_when_only_one_route_names_a_principal() {
+        let alice = Some("alice");
+        for (tag, calls, reports) in [
+            ("ledger-header-on-calls", alice, None),
+            ("ledger-header-on-reports", None, alice),
+        ] {
+            let routes = LedgerRoutes::new(tag).await;
+            routes.report(reports, "startup").await;
+            assert_eq!(routes.touch(calls).await, ["rule:a"], "{tag}: first touch");
+            routes.report(reports, "resume").await;
+            assert!(routes.touch(calls).await.is_empty(), "{tag}: a resume");
+            routes.report(reports, "clear").await;
+            assert_eq!(routes.touch(calls).await, ["rule:a"], "{tag}: a clear");
+        }
+    }
+
+    /// Ending through either route stops suppression on the other. Resume
+    /// revives only its reporting route, so a mixed-header client safely gets
+    /// the memories again until it reports Resume on the other route too.
+    #[tokio::test]
+    async fn a_resume_revives_only_its_reporting_route_after_an_end() {
+        let alice = Some("alice");
+        for (tag, calls, reports) in [
+            ("ledger-end-header-on-calls", alice, None),
+            ("ledger-end-header-on-reports", None, alice),
+            ("ledger-resume-same-route", alice, alice),
+        ] {
+            let routes = LedgerRoutes::new(tag).await;
+            routes.report(reports, "startup").await;
+            assert_eq!(routes.touch(calls).await, ["rule:a"], "{tag}: first touch");
+            routes.end(reports).await;
+            assert_eq!(routes.touch(calls).await, ["rule:a"], "{tag}: after end");
+            routes.report(reports, "resume").await;
+            if calls == reports {
+                assert!(routes.touch(calls).await.is_empty(), "{tag}: resumed set");
+            } else {
+                assert_eq!(
+                    routes.touch(calls).await,
+                    ["rule:a"],
+                    "{tag}: the unreported route stayed ended"
+                );
+                routes.report(calls, "resume").await;
+                assert!(
+                    routes.touch(calls).await.is_empty(),
+                    "{tag}: both routes resumed"
+                );
+            }
+        }
+
+        let routes = LedgerRoutes::new("ledger-end-named-isolation").await;
+        let bob = Some("bob");
+        routes.report(alice, "startup").await;
+        routes.report(bob, "startup").await;
+        assert_eq!(routes.touch(alice).await, ["rule:a"], "alice's first touch");
+        assert_eq!(routes.touch(bob).await, ["rule:a"], "bob's first touch");
+        assert!(routes.touch(alice).await.is_empty(), "alice has it");
+        assert!(routes.touch(bob).await.is_empty(), "bob has it");
+        routes.end(alice).await;
+        assert_eq!(routes.touch(alice).await, ["rule:a"], "alice ended");
+        assert!(routes.touch(bob).await.is_empty(), "bob stays live");
+    }
+
+    /// A store with namespace `ns` whose root is a scratch folder and one
+    /// task `t-1` held by session `ses-a`, behind a daemon whose base
+    /// principal is `admin`: the setup for session reports over POST /mcp.
+    struct ReportRig {
+        state: AppState,
+        store: Arc<dyn crate::traits::VectorStore>,
+        root: std::path::PathBuf,
+        _base: crate::test_support::BasePrincipal,
+    }
+
+    impl ReportRig {
+        async fn new(tag: &str) -> Self {
+            let root = scratch_root(tag);
+            std::fs::create_dir_all(&root).unwrap();
+            let root_s = root.to_string_lossy().into_owned();
+            let store: Arc<dyn crate::traits::VectorStore> = Arc::new(
+                crate::store::LadybugStore::for_testing(root.join("db"), 8)
+                    .expect("open the store"),
+            );
+            store.init("global").await.unwrap();
+            store.init("ns").await.unwrap();
+            let emb: Arc<dyn crate::traits::Embedder> = Arc::new(StubEmbedder { dimensions: 8 });
+            crate::registry::cache_project_root(&store, Some(&emb), "ns", &root_s).await;
+            let at = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
+            let mut task = serde_json::Map::new();
+            task.insert("status".into(), serde_json::json!("in_progress"));
+            task.insert("updated_at".into(), serde_json::json!(at));
+            let claim = crate::task::claim::Claim {
+                holder: crate::task::claim::Holder {
+                    session_id: "ses-a".into(),
+                    agent_id: None,
+                },
+                worktree: Some(root_s),
+                branch: None,
+                claimed_at: Some(at.clone()),
+                last_claimed_at: None,
+                earlier_claims: vec![],
+                seen_at: Some(at),
+                ended: None,
+                revived_at: None,
+                end_event_ids: vec![],
+                history: vec![],
+                legacy: false,
+                corrupt_downgraded: false,
+            };
+            crate::task::claim::write_claim(&mut task, &claim, Some("agent"));
+            store
+                .upsert(
+                    "ns",
+                    "t-1",
+                    emb.embed("t-1").await.unwrap(),
+                    crate::traits::MemoryPayload {
+                        content: "title of t-1".into(),
+                        user_id: "tester".into(),
+                        memory_type: "task".into(),
+                        agent_name: None,
+                        location: String::new(),
+                        location_lines: String::new(),
+                        metadata: serde_json::json!({ "task": serde_json::Value::Object(task) }),
+                    },
+                )
+                .await
+                .unwrap();
+            let state = state_with_store(&root, vec![], store.clone()).await;
+            Self {
+                state,
+                store,
+                root,
+                _base: crate::test_support::base_principal("admin"),
+            }
+        }
+
+        /// A report of `kind` for `ses-a` from the project folder.
+        fn report(&self, kind: &str) -> serde_json::Value {
+            serde_json::json!({
+                "namespace": "ns", "session_id": "ses-a",
+                "folder": self.root.to_string_lossy(), "kind": kind, "reason": "manual"
+            })
+        }
+
+        fn scope(&self) -> crate::context::delivered::SessionScope {
+            crate::server::as_principal("admin", || {
+                crate::context::delivered::SessionScope::new("ns", "ses-a", None)
+            })
+        }
+
+        fn deliver(&self) {
+            self.state
+                .delivered
+                .begin_epoch(&self.scope(), crate::context::delivered::EpochStart::Resume);
+            self.state
+                .delivered
+                .mark_delivered(&self.scope(), &["m1#abc".to_string()]);
+        }
+
+        fn delivered(&self) -> bool {
+            self.state.delivered.is_delivered(&self.scope(), "m1#abc")
+        }
+
+        /// One `tools/call` over POST /mcp; the JSON-RPC reply.
+        async fn call(&self, name: &str, arguments: serde_json::Value) -> serde_json::Value {
+            self.rpc(serde_json::json!({
+                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": {"name": name, "arguments": arguments}
+            }))
+            .await
+        }
+
+        async fn rpc(&self, request: serde_json::Value) -> serde_json::Value {
+            let reply = with_authenticated_admin_transport(handle_mcp(
+                State(self.state.clone()),
+                axum::http::HeaderMap::new(),
+                Json(request),
+            ))
+            .await;
+            let body = axum::body::to_bytes(reply.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            serde_json::from_slice(&body).unwrap()
+        }
+
+        /// The first text block of a tool reply, parsed as JSON.
+        fn json_text(reply: &serde_json::Value) -> serde_json::Value {
+            let text = reply["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap_or_else(|| panic!("a tool reply: {reply}"));
+            serde_json::from_str(text).unwrap_or_else(|e| panic!("JSON text ({e}): {text}"))
+        }
+    }
+
+    /// The report call is served by tools/call and absent from tools/list.
+    #[tokio::test]
+    async fn session_report_is_dispatched_but_not_listed() {
+        let rig = ReportRig::new("report-unlisted").await;
+        let listed = rig
+            .rpc(serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}))
+            .await;
+        let names: Vec<&str> = listed["result"]["tools"]
+            .as_array()
+            .expect("tools")
+            .iter()
+            .filter_map(|t| t["name"].as_str())
+            .collect();
+        assert!(!names.is_empty());
+        assert!(
+            !names.contains(&crate::server::SESSION_REPORT_TOOL),
+            "{names:?}"
+        );
+        let reply = rig
+            .call(
+                crate::server::SESSION_REPORT_TOOL,
+                serde_json::json!({"report": {}}),
+            )
+            .await;
+        assert_eq!(
+            ReportRig::json_text(&reply)["skipped"],
+            serde_json::json!("missing namespace")
+        );
+    }
+
+    /// A report that is missing or not an object is skipped, not an error,
+    /// and leaves the delivery ledger alone.
+    #[tokio::test]
+    async fn session_report_malformed_report_shapes_are_lenient() {
+        let rig = ReportRig::new("report-lenient").await;
+        rig.deliver();
+        let shapes = [
+            serde_json::json!({}),
+            serde_json::json!({"report": null}),
+            serde_json::json!({"report": 1}),
+            serde_json::json!({"report": "x"}),
+            serde_json::json!({"report": []}),
+        ];
+        for arguments in shapes {
+            let reply = rig
+                .call(crate::server::SESSION_REPORT_TOOL, arguments.clone())
+                .await;
+            assert_eq!(
+                ReportRig::json_text(&reply)["skipped"],
+                serde_json::json!("missing namespace"),
+                "{arguments}"
+            );
+            assert!(rig.delivered(), "{arguments}: the ledger changed");
+        }
+    }
+
+    /// A compaction over POST /mcp stores the handoff, keeps the claim and
+    /// clears the ledger the file touch reads.
+    #[tokio::test]
+    async fn session_report_accepted_compact_through_mcp() {
+        let rig = ReportRig::new("report-compact").await;
+        rig.deliver();
+        let reply = rig
+            .call(
+                crate::server::SESSION_REPORT_TOOL,
+                serde_json::json!({"report": rig.report("compact")}),
+            )
+            .await;
+        assert_eq!(ReportRig::json_text(&reply)["ok"], serde_json::json!(true));
+        let (_, payload) = rig.store.get("ns", "t-1").await.unwrap().unwrap();
+        let task = &payload.metadata["task"];
+        let last = task["history"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|h| h["note"].as_str())
+            .next_back()
+            .expect("a handoff note");
+        assert!(last.starts_with("handoff (manual, "), "{last}");
+        assert!(crate::task::claim::read_claim(task)
+            .unwrap()
+            .ended
+            .is_none());
+        assert!(!rig.delivered());
+    }
+
+    /// Queues one mesh notice for `session` in `ns` on the process-wide
+    /// attention filter, which a call naming either one would drain.
+    fn queue_mesh_notice(ns: &str, session: &str) {
+        use crate::synaptic_mesh::attention::{global_attention_filter, SessionWorkingSet};
+        use crate::synaptic_mesh::frame::{MeshFrame, MeshPayloadKind};
+        let filter = global_attention_filter();
+        filter.register_or_update_session(SessionWorkingSet {
+            session_id: session.into(),
+            namespace: ns.into(),
+            twin_ids: std::collections::BTreeSet::from(["report-attn-twin".to_string()]),
+            ..Default::default()
+        });
+        let frame = MeshFrame {
+            mesh_id: "m1".into(),
+            epoch: 1,
+            origin_node_id: "did:key:z6Mkp99998f2a".into(),
+            seq: 1,
+            lamport_ts: 1,
+            timestamp_ms: 1000,
+            namespace: ns.into(),
+            visible_to: vec![],
+            kind: MeshPayloadKind::TwinDelta {
+                twin_id: "report-attn-twin".into(),
+                version: 2,
+                source: "sensor".into(),
+                rdf_patch: String::new(),
+                changed_variables: std::collections::BTreeMap::from([("p".to_string(), 1.0)]),
+            },
+            signature: "sig".into(),
+        };
+        assert_eq!(filter.evaluate_inbound_frame(&frame).len(), 1);
+    }
+
+    /// The next ordinary call for `session` in `ns` carries the notice.
+    async fn assert_notice_pending(rig: &ReportRig, ns: &str, session: &str) {
+        let next = rig
+            .call(
+                "neurostrata_list_namespaces",
+                serde_json::json!({"namespace": ns, "session_id": session}),
+            )
+            .await;
+        let text = next["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains("NeuroMesh"), "{next}");
+    }
+
+    /// A report call neither records its top-level arguments in the working
+    /// set nor takes the mesh notice waiting for them, whether the report is
+    /// accepted or refused; the next ordinary call takes the notice.
+    #[tokio::test]
+    async fn session_report_skips_attention_and_notices() {
+        let rig = ReportRig::new("report-attention").await;
+        let (ns, session) = ("report-attn-ns", "report-attn-session");
+        let file = format!("src/report-attn-{}.rs", uuid::Uuid::new_v4());
+        queue_mesh_notice(ns, session);
+        let refused = serde_json::json!({"namespace": "ns", "session_id": "ses-a",
+            "folder": "/not/the/project/folder", "kind": "compact"});
+        for (report, accepted) in [(rig.report("compact"), true), (refused, false)] {
+            let reply = rig
+                .call(
+                    crate::server::SESSION_REPORT_TOOL,
+                    serde_json::json!({
+                        "namespace": ns, "session_id": session,
+                        "file_path": file, "report": report
+                    }),
+                )
+                .await;
+            let body = ReportRig::json_text(&reply);
+            if accepted {
+                assert_eq!(body["ok"], serde_json::json!(true), "{body}");
+            } else {
+                assert_eq!(
+                    body["skipped"],
+                    serde_json::json!("folder not authorized"),
+                    "{body}"
+                );
+            }
+            assert_eq!(reply["result"]["content"].as_array().unwrap().len(), 1);
+            let seen = crate::synaptic_mesh::attention::global_attention_filter()
+                .working_set(session)
+                .expect("registered");
+            assert!(!seen.file_targets.contains(&file), "{seen:?}");
+        }
+        assert_notice_pending(&rig, ns, session).await;
+    }
+
+    /// An older daemon answers the report name as an unknown tool: a nested
+    /// report there is read by nothing, and the call takes no notice and
+    /// records no file (the arguments name none at the top level it reads).
+    #[tokio::test]
+    async fn unknown_tool_with_nested_report_takes_no_notice() {
+        let rig = ReportRig::new("report-unknown").await;
+        let (ns, session) = ("report-unk-ns", "report-unk-session");
+        queue_mesh_notice(ns, session);
+        let file = format!("src/report-unk-{}.rs", uuid::Uuid::new_v4());
+        let name = format!("{}_x", crate::server::SESSION_REPORT_TOOL);
+        let reply = rig
+            .call(
+                &name,
+                serde_json::json!({"report": {
+                    "namespace": ns, "session_id": session, "file_path": file,
+                    "folder": rig.root.to_string_lossy(), "kind": "end"
+                }}),
+            )
+            .await;
+        let text = reply["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(text.starts_with("Unknown tool"), "{text}");
+        assert_eq!(reply["result"]["content"].as_array().unwrap().len(), 1);
+        let seen = crate::synaptic_mesh::attention::global_attention_filter()
+            .working_set(session)
+            .expect("registered");
+        assert!(!seen.file_targets.contains(&file), "{seen:?}");
+        assert_notice_pending(&rig, ns, session).await;
+    }
+
+    /// An end over POST /mcp ends the claim and answers with the report's
+    /// result: ok, what it did, nothing skipped and no handoffs.
+    #[tokio::test]
+    async fn session_report_accepted_end_through_mcp() {
+        let rig = ReportRig::new("report-end-mcp").await;
+        let reply = rig
+            .call(
+                crate::server::SESSION_REPORT_TOOL,
+                serde_json::json!({"report": rig.report("end")}),
+            )
+            .await;
+        let body = ReportRig::json_text(&reply);
+        assert_eq!(body["ok"], serde_json::json!(true), "{body}");
+        let (_, payload) = rig.store.get("ns", "t-1").await.unwrap().unwrap();
+        let held = crate::task::claim::read_claim(&payload.metadata["task"]).unwrap();
+        assert!(held.ended.is_some());
+        assert!(
+            !body["did"].as_array().expect("did array").is_empty(),
+            "{body}"
+        );
+        assert!(body["skipped"].is_null(), "{body}");
+        assert!(body.get("handoffs").is_none(), "{body}");
+    }
+
+    /// A replacing start over POST /mcp moves the ended session's claim,
+    /// shows the handoff the old session left, and clears the new set.
+    #[tokio::test]
+    async fn session_report_replacement_start_through_mcp() {
+        let rig = ReportRig::new("report-start-mcp").await;
+        let send = |report: serde_json::Value| {
+            rig.call(
+                crate::server::SESSION_REPORT_TOOL,
+                serde_json::json!({ "report": report }),
+            )
+        };
+        let compact = ReportRig::json_text(&send(rig.report("compact")).await);
+        assert_eq!(compact["ok"], serde_json::json!(true), "{compact}");
+        let end = ReportRig::json_text(&send(rig.report("end")).await);
+        assert_eq!(end["ok"], serde_json::json!(true), "{end}");
+        let new_scope = crate::server::as_principal("admin", || {
+            crate::context::delivered::SessionScope::new("ns", "ses-c", None)
+        });
+        rig.state
+            .delivered
+            .begin_epoch(&new_scope, crate::context::delivered::EpochStart::Resume);
+        rig.state
+            .delivered
+            .mark_delivered(&new_scope, &["m1#abc".to_string()]);
+        let mut start = rig.report("start");
+        start["session_id"] = serde_json::json!("ses-c");
+        start["replaces"] = serde_json::json!("ses-a");
+        start["reason"] = serde_json::json!("clear");
+        let body = ReportRig::json_text(&send(start).await);
+        assert_eq!(body["ok"], serde_json::json!(true), "{body}");
+        let (_, payload) = rig.store.get("ns", "t-1").await.unwrap().unwrap();
+        let held = crate::task::claim::read_claim(&payload.metadata["task"]).unwrap();
+        assert_eq!(held.holder.session_id, "ses-c");
+        let handoffs = body["handoffs"].as_array().expect("handoffs array");
+        assert!(!handoffs.is_empty(), "{body}");
+        assert!(handoffs.iter().all(serde_json::Value::is_object), "{body}");
+        assert!(!rig.state.delivered.is_delivered(&new_scope, "m1#abc"));
+    }
+
+    /// A compaction whose write fails answers with an error (the plugin
+    /// retries) yet clears the ledger; a retry that lands clears it again.
+    #[tokio::test]
+    async fn session_report_partial_compact_through_mcp() {
+        use std::sync::atomic::Ordering;
+        let mut rig = ReportRig::new("report-partial-mcp").await;
+        let flaky = Arc::new(crate::task::session_events::tests::FlakyStore {
+            inner: rig.store.clone(),
+            fail_writes: std::sync::atomic::AtomicBool::new(true),
+            fail_list: std::sync::atomic::AtomicBool::new(false),
+            fail_write_id: std::sync::Mutex::new(None),
+        });
+        rig.state = state_with_store(&rig.root, vec![], flaky.clone()).await;
+        rig.deliver();
+        let reply = rig
+            .call(
+                crate::server::SESSION_REPORT_TOOL,
+                serde_json::json!({"report": rig.report("compact")}),
+            )
+            .await;
+        let body = ReportRig::json_text(&reply);
+        assert!(body["error"].is_string(), "{body}");
+        assert!(!rig.delivered(), "cleared on a partial");
+        flaky.fail_writes.store(false, Ordering::SeqCst);
+        rig.deliver();
+        let reply = rig
+            .call(
+                crate::server::SESSION_REPORT_TOOL,
+                serde_json::json!({"report": rig.report("compact")}),
+            )
+            .await;
+        let body = ReportRig::json_text(&reply);
+        assert!(body["error"].is_null(), "{body}");
+        assert!(!rig.delivered(), "cleared on the retry");
+    }
+
+    /// Session reports travel on POST /mcp only: the old route is gone, even
+    /// for a caller that is authenticated and sends a valid body.
+    #[tokio::test]
+    async fn session_event_route_is_gone() {
+        use tower::ServiceExt;
+        let rig = ReportRig::new("report-route-gone").await;
+        let app = daemon_router(rig.state.clone());
+        let response = app
+            .oneshot(
+                axum::http::Request::builder()
+                    .method(axum::http::Method::POST)
+                    .uri("/session/event")
+                    .header(axum::http::header::HOST, "127.0.0.1")
+                    .header(
+                        axum::http::header::AUTHORIZATION,
+                        "Bearer test-daemon-token",
+                    )
+                    .header(axum::http::header::CONTENT_TYPE, "application/json")
+                    .body(axum::body::Body::from(rig.report("end").to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), axum::http::StatusCode::NOT_FOUND);
+    }
+
+    /// #766 P2-2: the call derives the principal from the transport only.
+    /// The body names a session that holds a live claim, but the caller is
+    /// anonymous with no session-file evidence: if the handler read the
+    /// body's `session_id` as the principal, the claim would be ended. It
+    /// must be refused and the claim left live.
+    #[tokio::test]
+    async fn session_report_ignores_body_session_id_for_the_principal() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _principal = crate::rebac::tests::EnvGuard::set("NEUROSTRATA_PRINCIPAL", "anonymous");
+        // Windows keeps the temp folder inside the home folder, and a folder
+        // there without a project marker is refused.
+        let _home = crate::rebac::tests::HomeGuard::empty();
+
+        let root = scratch_root("session-event-body-principal");
+        std::fs::create_dir_all(&root).unwrap();
+        let root_s = root.to_string_lossy().into_owned();
+        let db_dir = root.join("db");
+        let store: Arc<dyn crate::traits::VectorStore> = Arc::new(
+            crate::store::LadybugStore::for_testing(&db_dir, 8).expect("open LadybugStore"),
+        );
+        store.init("global").await.unwrap();
+        store.init("NS").await.unwrap();
+        let emb: Arc<dyn crate::traits::Embedder> = Arc::new(StubEmbedder { dimensions: 8 });
+        crate::registry::cache_project_root(&store, Some(&emb), "NS", &root_s).await;
+
+        // One in-progress task held by the session the body will name.
+        let at = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
+        let mut task = serde_json::Map::new();
+        task.insert("status".into(), serde_json::json!("in_progress"));
+        task.insert("updated_at".into(), serde_json::json!(at));
+        let claim = crate::task::claim::Claim {
+            holder: crate::task::claim::Holder {
+                session_id: "ses-victim".into(),
+                agent_id: None,
+            },
+            worktree: Some(root_s.clone()),
+            branch: None,
+            claimed_at: Some(at.clone()),
+            last_claimed_at: None,
+            earlier_claims: vec![],
+            seen_at: Some(at.clone()),
+            ended: None,
+            revived_at: None,
+            end_event_ids: vec![],
+            history: vec![],
+            legacy: false,
+            corrupt_downgraded: false,
+        };
+        crate::task::claim::write_claim(&mut task, &claim, Some("agent"));
+        let vector = emb.embed("t-victim").await.unwrap();
+        store
+            .upsert(
+                "NS",
+                "t-victim",
+                vector,
+                crate::traits::MemoryPayload {
+                    content: "title of t-victim".into(),
+                    user_id: "tester".into(),
+                    memory_type: "task".into(),
+                    agent_name: None,
+                    location: String::new(),
+                    location_lines: String::new(),
+                    metadata: serde_json::json!({ "task": serde_json::Value::Object(task) }),
+                },
+            )
+            .await
+            .unwrap();
+
+        let state = state_with_store(&root, vec![], store.clone()).await;
+        let body = serde_json::json!({
+            "namespace": "NS", "session_id": "ses-victim", "folder": root_s, "kind": "end"
+        });
+        let mut headers = axum::http::HeaderMap::new();
+        headers.insert(
+            "x-neurostrata-principal",
+            axum::http::HeaderValue::from_static("ses-victim"),
+        );
+        // No admin transport is installed, so the header names no principal.
+        let reply = handle_mcp(State(state), headers, Json(report_request(body))).await;
+        let bytes = axum::body::to_bytes(reply.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let reply = reply_json(&serde_json::from_slice(&bytes).unwrap());
+        // The identity gate, not the evidence gate, is what refuses here: the
+        // caller is anonymous, so even a held claim named by the body cannot
+        // be ended. A body-selected principal would pass this gate.
+        assert_eq!(
+            reply["skipped"],
+            serde_json::json!("caller is not authorized for this session event"),
+            "{reply}"
+        );
+        let (_, payload) = store
+            .get("NS", "t-victim")
+            .await
+            .unwrap()
+            .expect("task row");
+        let stored = crate::task::claim::read_claim(&payload.metadata["task"]).expect("claim");
+        assert_eq!(stored.holder.session_id, "ses-victim");
+        assert!(
+            stored.ended.is_none(),
+            "the body's session_id must not have selected the principal: {stored:?}"
+        );
+    }
+
+    /// F0423: the authenticated admin transport capability is installed only
+    /// by `auth_middleware` after bearer auth for an admin base. Admin
+    /// delegation works through the real middleware; a non-admin base with the
+    /// same header stays itself and cannot act as another principal.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)] // current-thread runtime; no task here re-takes it
+    async fn auth_middleware_scopes_admin_transport_after_bearer_auth() {
+        use tower::ServiceExt;
+
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut principal = crate::rebac::tests::EnvGuard::set("NEUROSTRATA_PRINCIPAL", "admin");
+        let _strict = crate::rebac::tests::EnvGuard::unset("NEUROSTRATA_STRICT_REBAC");
+        let root = scratch_root("f0423-admin-transport");
+        std::fs::create_dir_all(&root).unwrap();
+        let state = caller_path_state(&root, vec![]).await;
+
+        async fn who(headers: axum::http::HeaderMap) -> String {
+            request_authenticated_principal(&headers)
+        }
+
+        let app = Router::new()
+            .route("/who", get(who))
+            .with_state(state.clone())
+            .layer(axum::middleware::from_fn_with_state(state, auth_middleware));
+        let request = |auth: bool, delegated: &'static str| {
+            let mut builder = axum::http::Request::builder()
+                .method(axum::http::Method::GET)
+                .uri("/who")
+                .header("x-neurostrata-principal", delegated);
+            if auth {
+                builder = builder.header(
+                    axum::http::header::AUTHORIZATION,
+                    "Bearer test-daemon-token",
+                );
+            }
+            builder.body(axum::body::Body::empty()).unwrap()
+        };
+
+        let response = app.clone().oneshot(request(true, "eve")).await.unwrap();
+        assert_eq!(response.status(), axum::http::StatusCode::OK);
+        assert_eq!(response_body(response).await, "eve");
+        let response = app.clone().oneshot(request(false, "eve")).await.unwrap();
+        assert_eq!(response.status(), axum::http::StatusCode::UNAUTHORIZED);
+
+        principal.update("alice");
+        let response = app.clone().oneshot(request(true, "eve")).await.unwrap();
+        assert_eq!(response.status(), axum::http::StatusCode::OK);
+        assert_eq!(
+            response_body(response).await,
+            "alice",
+            "a non-admin request with the header cannot act as another principal"
+        );
     }
 
     /// F-10 wiring pin: `auth_middleware` creates the memory guard for
@@ -4366,7 +7201,10 @@ mod tests {
         let lb_store = Arc::new(
             crate::store::LadybugStore::for_testing(&db_dir, 8).expect("open LadybugStore"),
         );
-        std::env::set_var(PROJECT_ROOT_ENV, &root);
+        let mut root_env = crate::rebac::tests::EnvGuard::set(
+            PROJECT_ROOT_ENV,
+            root.to_str().expect("utf-8 scratch root"),
+        );
         let probe = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = probe.local_addr().unwrap().to_string();
         drop(probe);
@@ -4379,7 +7217,7 @@ mod tests {
         let base = format!("http://{addr}");
         let bare = reqwest::Client::new();
         wait_for_serving(&bare, &addr).await;
-        std::env::remove_var(PROJECT_ROOT_ENV);
+        root_env.clear();
         let token_dir = token_config_dir();
         let token = std::fs::read_to_string(token_dir.join("daemon.token")).unwrap();
         let operator = std::fs::read_to_string(token_dir.join("operator.token")).unwrap();
@@ -4551,7 +7389,7 @@ mod tests {
                 .watch
                 .register("test-ns", &root)
                 .expect("core registration succeeds");
-            let canonical = std::fs::canonicalize(&root).unwrap();
+            let canonical = dunce::canonicalize(&root).unwrap();
 
             let req = serde_json::json!({
                 "namespace": "test-ns",
@@ -4742,42 +7580,520 @@ mod tests {
             assert_eq!(roots[0]["namespace"], namespace);
         }
     }
-}
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum DaemonState {
-    Running { since: String },
-    Stopped,
-}
+    // ---- HTTP namespace refusals (issue #412 / PR #451) --------------------
+    //
+    // The daemon's own REST handlers used to resolve the caller namespace (and
+    // so list the catalog) before checking it. These tests drive the real
+    // handlers over a Router with a counting MockStore: an invalid namespace
+    // must answer 400 with the typed detail and leave every counter at zero.
 
-pub fn daemon_status(db_path: &std::path::Path) -> DaemonState {
-    if daemon_holds_lock_local(db_path) {
-        DaemonState::Running {
-            since: "active".to_string(),
+    fn namespace_test_app(state: AppState) -> Router {
+        Router::new()
+            .route("/graph", get(handle_get_graph))
+            .route("/ingest", post(handle_ingest))
+            .route("/ingest-scip", post(handle_ingest_scip))
+            .route("/delete", post(handle_delete))
+            .route("/edit", post(handle_edit))
+            .route("/set-metadata", post(handle_set_metadata))
+            .route("/tasks/import", post(handle_tasks_import))
+            .route("/tasks/gate", post(handle_tasks_gate))
+            .route("/cli/read", post(handle_cli_read))
+            .route("/cli/root", post(handle_cli_root))
+            .route("/vault-sync", post(handle_http_vault_sync))
+            .route("/data-connector", post(handle_http_data_connector))
+            .route("/sparql", post(handle_http_sparql))
+            .with_state(state)
+    }
+
+    fn json_post(uri: &str, body: &serde_json::Value) -> axum::http::Request<axum::body::Body> {
+        axum::http::Request::builder()
+            .method(axum::http::Method::POST)
+            .uri(uri)
+            .header(axum::http::header::CONTENT_TYPE, "application/json")
+            .body(axum::body::Body::from(body.to_string()))
+            .unwrap()
+    }
+
+    async fn response_body(response: axum::response::Response) -> String {
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        String::from_utf8(bytes.to_vec()).unwrap()
+    }
+
+    #[test]
+    fn namespace_refusal_is_a_typed_400() {
+        let (status, detail) = super::namespace_refusal("bad/ns").unwrap_err();
+        assert_eq!(status, axum::http::StatusCode::BAD_REQUEST);
+        assert!(detail.starts_with("ERROR [NAMESPACE]"), "{detail}");
+        for blank in ["", "   ", " probe "] {
+            let (status, detail) = super::namespace_refusal(blank).unwrap_err();
+            assert_eq!(status, axum::http::StatusCode::BAD_REQUEST, "{blank:?}");
+            assert!(
+                detail.starts_with("ERROR [NAMESPACE]"),
+                "{blank:?}: {detail}"
+            );
         }
-    } else {
-        DaemonState::Stopped
+        assert!(super::namespace_refusal("probe").is_ok());
     }
-}
 
-fn daemon_lock_path_local(db_path: &std::path::Path) -> std::path::PathBuf {
-    let mut path = db_path.to_path_buf();
-    path.push(".daemon.lock");
-    path
-}
+    #[tokio::test]
+    async fn http_routes_refuse_invalid_namespaces_before_store_access() {
+        use tower::ServiceExt;
 
-fn daemon_holds_lock_local(db_path: &std::path::Path) -> bool {
-    if !daemon_lock_path_local(db_path).exists() {
-        return false;
+        let root = scratch_root("http-ns-refusal");
+        std::fs::create_dir_all(&root).unwrap();
+        let mock = Arc::new(crate::guard::testkit::MockStore::new());
+        let state = state_with_store(&root, vec![], mock.clone()).await;
+        let app = namespace_test_app(state);
+
+        // (raw value, its URL query spelling) for GET /graph.
+        let invalid = [
+            ("bad/ns", "bad%2Fns"),
+            ("", ""),
+            ("   ", "%20%20%20"),
+            (" probe ", "%20probe%20"),
+        ];
+
+        for (raw, query) in invalid {
+            let response = app
+                .clone()
+                .oneshot(
+                    axum::http::Request::builder()
+                        .method(axum::http::Method::GET)
+                        .uri(format!("/graph?namespace={query}"))
+                        .body(axum::body::Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                response.status(),
+                axum::http::StatusCode::BAD_REQUEST,
+                "graph {raw:?}"
+            );
+            let body = response_body(response).await;
+            assert!(
+                body.starts_with("ERROR [NAMESPACE]"),
+                "graph {raw:?}: {body}"
+            );
+
+            let cases = [
+                (
+                    "/ingest",
+                    serde_json::json!({ "dir": root, "namespace": raw }),
+                ),
+                (
+                    "/ingest-scip",
+                    serde_json::json!({ "scip_path": root, "namespace": raw }),
+                ),
+                (
+                    "/cli/read",
+                    serde_json::json!({ "op": "list", "namespace": raw }),
+                ),
+                (
+                    "/cli/read",
+                    serde_json::json!({ "op": "project_root", "namespace": raw }),
+                ),
+                (
+                    "/delete",
+                    serde_json::json!({ "namespace": raw, "id": "m1" }),
+                ),
+                (
+                    "/edit",
+                    serde_json::json!({
+                        "old_namespace": raw,
+                        "id": "m1",
+                        "new_namespace": "probe",
+                        "content": "x",
+                        "location": ""
+                    }),
+                ),
+                (
+                    "/edit",
+                    serde_json::json!({
+                        "old_namespace": "probe",
+                        "id": "m1",
+                        "new_namespace": raw,
+                        "content": "x",
+                        "location": ""
+                    }),
+                ),
+                (
+                    "/set-metadata",
+                    serde_json::json!({ "namespace": raw, "id": "m1", "metadata": {} }),
+                ),
+                (
+                    "/tasks/import",
+                    serde_json::json!({ "namespace": raw, "from_beads": root }),
+                ),
+                ("/tasks/gate", serde_json::json!({ "namespace": raw })),
+                (
+                    "/cli/root",
+                    serde_json::json!({ "op": "cache_root", "namespace": raw, "root": root }),
+                ),
+                (
+                    "/vault-sync",
+                    serde_json::json!({ "namespace": raw, "vault_path": root }),
+                ),
+            ];
+            for (uri, payload) in cases {
+                let response = app.clone().oneshot(json_post(uri, &payload)).await.unwrap();
+                assert_eq!(
+                    response.status(),
+                    axum::http::StatusCode::BAD_REQUEST,
+                    "{uri} {raw:?}"
+                );
+                let body = response_body(response).await;
+                assert!(
+                    body.starts_with("ERROR [NAMESPACE]"),
+                    "{uri} {raw:?}: {body}"
+                );
+            }
+
+            // The connector route wraps its typed refusal in the JSON shape
+            // the rest of that surface uses; the status is still 400.
+            let response = app
+                .clone()
+                .oneshot(json_post(
+                    "/data-connector",
+                    &serde_json::json!({
+                        "namespace": raw,
+                        "args": { "operation": "list_connectors" }
+                    }),
+                ))
+                .await
+                .unwrap();
+            assert_eq!(
+                response.status(),
+                axum::http::StatusCode::BAD_REQUEST,
+                "data-connector {raw:?}"
+            );
+            let body = response_body(response).await;
+            assert!(
+                body.contains("ERROR [NAMESPACE]"),
+                "data-connector {raw:?}: {body}"
+            );
+
+            // SPARQL shares the typed status; its body is the surface's JSON.
+            let response = app
+                .clone()
+                .oneshot(json_post(
+                    "/sparql",
+                    &serde_json::json!({
+                        "namespace": raw,
+                        "query": "SELECT ?s WHERE { ?s ?p ?o }"
+                    }),
+                ))
+                .await
+                .unwrap();
+            assert_eq!(
+                response.status(),
+                axum::http::StatusCode::BAD_REQUEST,
+                "sparql {raw:?}"
+            );
+            let body = response_body(response).await;
+            assert!(body.contains("ERROR [NAMESPACE]"), "sparql {raw:?}: {body}");
+        }
+
+        assert_eq!(
+            mock.list_namespaces_calls(),
+            0,
+            "no refused request may resolve a namespace (catalog read)"
+        );
+        assert_eq!(
+            mock.list_calls(),
+            0,
+            "no refused request may scan a namespace"
+        );
+        assert_eq!(mock.get_calls(), 0, "no refused request may read a row");
+        assert_eq!(mock.upsert_calls(), 0, "no refused request may write a row");
+        assert_eq!(
+            mock.delete_calls(),
+            0,
+            "no refused request may delete a row"
+        );
     }
-    match std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(daemon_lock_path_local(db_path))
-    {
-        Ok(file) => matches!(file.try_lock(), Err(std::fs::TryLockError::WouldBlock)),
-        Err(_) => false,
+
+    /// F4: the daemon list reply pins its generation set end-to-end through
+    /// the real route; a set that never settles is omitted rather than
+    /// guessed, so doctor refuses it while a plain listing still gets rows.
+    #[tokio::test]
+    async fn cli_read_list_reports_rows_and_a_bracketed_generation_pin() {
+        use tower::ServiceExt;
+
+        let root = scratch_root("cli-read-list");
+        std::fs::create_dir_all(&root).unwrap();
+        let mock = Arc::new(crate::guard::testkit::MockStore::new());
+        mock.set_active_generations(std::collections::HashSet::from([5]));
+        let state = state_with_store(&root, vec![], mock).await;
+        let app = namespace_test_app(state);
+
+        let response = app
+            .clone()
+            .oneshot(json_post(
+                "/cli/read",
+                &serde_json::json!({ "op": "list", "namespace": "probe" }),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), axum::http::StatusCode::OK);
+        let json: serde_json::Value = serde_json::from_str(&response_body(response).await).unwrap();
+        assert_eq!(json["rows"], serde_json::json!([]));
+        assert_eq!(json["active_generations"], serde_json::json!([5]));
+
+        // A publication that flips the set on every bounded attempt leaves no
+        // pin in the reply.
+        let mock = Arc::new(crate::guard::testkit::MockStore::new());
+        mock.set_active_generations_sequence(
+            (1..=6)
+                .map(|g| std::collections::HashSet::from([g]))
+                .collect(),
+        );
+        let state = state_with_store(&root, vec![], mock).await;
+        let app = namespace_test_app(state);
+        let response = app
+            .oneshot(json_post(
+                "/cli/read",
+                &serde_json::json!({ "op": "list", "namespace": "probe" }),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), axum::http::StatusCode::OK);
+        let json: serde_json::Value = serde_json::from_str(&response_body(response).await).unwrap();
+        assert_eq!(json["rows"], serde_json::json!([]));
+        assert!(
+            json.get("active_generations").is_none(),
+            "an unsettled pin must be omitted, got {json}"
+        );
+    }
+
+    #[tokio::test]
+    async fn http_routes_refuse_malformed_and_foreign_ids_before_store_access() {
+        use tower::ServiceExt;
+
+        let root = scratch_root("http-id-refusal");
+        std::fs::create_dir_all(&root).unwrap();
+
+        // A malformed address is a syntax refusal: no catalog read and no
+        // store call of any kind.
+        for (uri, payload) in [
+            (
+                "/delete",
+                serde_json::json!({ "namespace": "probe", "id": "bad id" }),
+            ),
+            (
+                "/edit",
+                serde_json::json!({
+                    "old_namespace": "probe",
+                    "id": "bad id",
+                    "new_namespace": "probe",
+                    "content": "x",
+                    "location": ""
+                }),
+            ),
+            (
+                "/set-metadata",
+                serde_json::json!({ "namespace": "probe", "id": "bad id", "metadata": {} }),
+            ),
+        ] {
+            let mock = Arc::new(crate::guard::testkit::MockStore::new());
+            let state = state_with_store(&root, vec![], mock.clone()).await;
+            let app = namespace_test_app(state);
+            let response = app.oneshot(json_post(uri, &payload)).await.unwrap();
+            assert_eq!(
+                response.status(),
+                axum::http::StatusCode::BAD_REQUEST,
+                "{uri}"
+            );
+            let body = response_body(response).await;
+            assert!(body.starts_with("ERROR [ID]"), "{uri}: {body}");
+            assert_eq!(mock.list_namespaces_calls(), 0, "{uri} catalog read");
+            assert_eq!(mock.get_calls(), 0, "{uri} get");
+            assert_eq!(mock.upsert_calls(), 0, "{uri} upsert");
+            assert_eq!(mock.delete_calls(), 0, "{uri} delete");
+        }
+
+        // A well-formed but foreign-prefixed address is refused after the
+        // namespace resolves and before any row is read, written or deleted.
+        for (uri, payload) in [
+            (
+                "/delete",
+                serde_json::json!({ "namespace": "probe", "id": "other::m1" }),
+            ),
+            (
+                "/edit",
+                serde_json::json!({
+                    "old_namespace": "probe",
+                    "id": "other::m1",
+                    "new_namespace": "probe",
+                    "content": "x",
+                    "location": ""
+                }),
+            ),
+            (
+                "/set-metadata",
+                serde_json::json!({ "namespace": "probe", "id": "other::m1", "metadata": {} }),
+            ),
+        ] {
+            let mock = Arc::new(crate::guard::testkit::MockStore::new());
+            let state = state_with_store(&root, vec![], mock.clone()).await;
+            let app = namespace_test_app(state);
+            let response = app.oneshot(json_post(uri, &payload)).await.unwrap();
+            assert_eq!(
+                response.status(),
+                axum::http::StatusCode::BAD_REQUEST,
+                "{uri}"
+            );
+            let body = response_body(response).await;
+            assert!(body.starts_with("ERROR [ID]"), "{uri}: {body}");
+            assert!(body.contains("names namespace"), "{uri}: {body}");
+            assert_eq!(mock.get_calls(), 0, "{uri} get");
+            assert_eq!(mock.upsert_calls(), 0, "{uri} upsert");
+            assert_eq!(mock.delete_calls(), 0, "{uri} delete");
+        }
+    }
+
+    #[tokio::test]
+    async fn http_routes_refuse_a_non_string_namespace_before_store_access() {
+        use tower::ServiceExt;
+
+        let root = scratch_root("http-ns-shape-refusal");
+        std::fs::create_dir_all(&root).unwrap();
+        let shapes = [
+            serde_json::json!(123),
+            serde_json::json!({}),
+            serde_json::json!([]),
+            serde_json::Value::Null,
+        ];
+        for shape in shapes {
+            for uri in ["/sparql", "/vault-sync", "/data-connector"] {
+                let mock = Arc::new(crate::guard::testkit::MockStore::new());
+                let state = state_with_store(&root, vec![], mock.clone()).await;
+                let app = namespace_test_app(state);
+                let payload = match uri {
+                    "/sparql" => serde_json::json!({
+                        "namespace": shape,
+                        "query": "SELECT ?s WHERE { ?s ?p ?o }"
+                    }),
+                    "/vault-sync" => serde_json::json!({
+                        "namespace": shape,
+                        "vault_path": root
+                    }),
+                    _ => serde_json::json!({
+                        "namespace": shape,
+                        "args": { "operation": "list_connectors" }
+                    }),
+                };
+                let response = app.oneshot(json_post(uri, &payload)).await.unwrap();
+                assert_eq!(
+                    response.status(),
+                    axum::http::StatusCode::BAD_REQUEST,
+                    "{uri} {shape}"
+                );
+                let body = response_body(response).await;
+                assert!(body.contains("ERROR [NAMESPACE]"), "{uri} {shape}: {body}");
+                assert_eq!(mock.list_namespaces_calls(), 0, "{uri} {shape}");
+                assert_eq!(mock.get_calls(), 0, "{uri} {shape}");
+                assert_eq!(mock.upsert_calls(), 0, "{uri} {shape}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn http_get_graph_keeps_its_documented_global_default() {
+        use tower::ServiceExt;
+
+        let root = scratch_root("http-ns-global-default");
+        std::fs::create_dir_all(&root).unwrap();
+        let mock = Arc::new(crate::guard::testkit::MockStore::new());
+        let state = state_with_store(&root, vec![], mock.clone()).await;
+        let app = namespace_test_app(state);
+
+        // No namespace argument still means "global", and that value passes
+        // the shared check before the catalog is read.
+        for uri in ["/graph", "/graph?namespace=global"] {
+            let response = app
+                .clone()
+                .oneshot(
+                    axum::http::Request::builder()
+                        .method(axum::http::Method::GET)
+                        .uri(uri)
+                        .body(axum::body::Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), axum::http::StatusCode::OK, "{uri}");
+        }
+        assert_eq!(
+            mock.list_namespaces_calls(),
+            2,
+            "each accepted graph read resolves the valid default"
+        );
+    }
+
+    #[tokio::test]
+    async fn http_get_graph_filters_to_global_plus_the_selected_namespace() {
+        use tower::ServiceExt;
+
+        let root = scratch_root("http-graph-filter");
+        std::fs::create_dir_all(&root).unwrap();
+        let mock = Arc::new(crate::guard::testkit::MockStore::new());
+        mock.set_export_graph(serde_json::json!({
+            "nodes": [
+                {"id": "g1", "namespace": "global"},
+                {"id": "n1", "namespace": "NeuroStrata"},
+                {"id": "o1", "namespace": "other"}
+            ],
+            "links": [
+                {"source": "g1", "target": "n1"},
+                {"source": "g1", "target": "o1"},
+                {"source": "n1", "target": "o1"}
+            ]
+        }));
+        let state = state_with_store(&root, vec![], mock.clone()).await;
+        let app = namespace_test_app(state);
+
+        let graph = |uri: &'static str| {
+            let app = app.clone();
+            async move {
+                let response = app
+                    .oneshot(
+                        axum::http::Request::builder()
+                            .method(axum::http::Method::GET)
+                            .uri(uri)
+                            .body(axum::body::Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(response.status(), axum::http::StatusCode::OK, "{uri}");
+                let body: serde_json::Value =
+                    serde_json::from_str(&response_body(response).await).unwrap();
+                let mut ids: Vec<String> = body["nodes"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|n| n["id"].as_str().unwrap().to_string())
+                    .collect();
+                ids.sort();
+                (ids, body["links"].as_array().unwrap().len())
+            }
+        };
+
+        // Absent and explicit `global` both select only the global rows.
+        assert_eq!(graph("/graph").await, (vec!["g1".to_string()], 0));
+        assert_eq!(
+            graph("/graph?namespace=global").await,
+            (vec!["g1".to_string()], 0)
+        );
+        // Selecting another namespace keeps global and adds that namespace,
+        // never a third one.
+        assert_eq!(
+            graph("/graph?namespace=other").await,
+            (vec!["g1".to_string(), "o1".to_string()], 1)
+        );
     }
 }

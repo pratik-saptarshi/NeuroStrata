@@ -46,10 +46,10 @@ pub(crate) fn default_acceptable_embedders() -> Vec<AcceptableEmbedder> {
 
 /// The operator's config directory (`~/.config/neurostrata`).
 pub(crate) fn config_dir() -> PathBuf {
-    // dirs::home_dir() rather than $HOME: Windows sets USERPROFILE, not HOME, so
+    // util::home_dir() rather than $HOME: Windows sets USERPROFILE, not HOME, so
     // reading the variable directly sends this to a relative path under whatever
     // directory happened to launch the process. config.rs already resolves it this way.
-    dirs::home_dir()
+    crate::util::home_dir()
         .map(|home| home.join(".config").join("neurostrata"))
         .unwrap_or_else(|| PathBuf::from(".neurostrata"))
 }
@@ -125,8 +125,8 @@ fn find_existing_cache_dir() -> Result<PathBuf> {
     // Same reason as above: $HOME is absent on Windows, and an empty home turns
     // every candidate below into a relative path, which is how a 523 MB model
     // cache ends up inside the caller's working directory.
-    let home_path =
-        dirs::home_dir().context("Could not find home directory ($HOME / USERPROFILE unset)")?;
+    let home_path = crate::util::home_dir()
+        .context("Could not find home directory ($HOME / USERPROFILE unset)")?;
 
     // Adopt the Neuro cache pattern: share models across all Neuro* tools
     let primary_neuro_cache = home_path.join(".cache/neuro/models/fastembed");
@@ -183,6 +183,29 @@ pub fn configured_dimensions() -> Result<usize> {
 
 /// Token ceiling for one embedding. Roughly covers MAX_SYMBOL_CHARS of source
 const MAX_EMBED_TOKENS: usize = 2048;
+
+/// The local model served when a configured fastembed name cannot be resolved.
+pub const FALLBACK_LOCAL_MODEL_NAME: &str = "NomicEmbedTextV15";
+
+/// The fixed width of the fallback local model.
+pub const FALLBACK_LOCAL_MODEL_DIMS: usize = 768;
+
+/// Resolve a configured local model name the way model loading does.
+///
+/// An unrecognized name serves the Nomic fallback. Pristine store-identity
+/// comparisons synthesize their configured descriptor from this same rule, so
+/// a mistyped name yields C == S under the existing strict full-descriptor
+/// equality instead of a permanent first-write refusal (issue #391). This is
+/// name resolution only: the store's own width stays the authoritative `dims`,
+/// because a config width that disagrees with the loader's real width is a
+/// genuine mismatch and must still fail closed.
+pub fn resolved_local_model_name(configured_name: &str) -> String {
+    if EmbeddingModel::from_str(configured_name).is_ok() {
+        configured_name.to_string()
+    } else {
+        FALLBACK_LOCAL_MODEL_NAME.to_string()
+    }
+}
 
 /// Forward-pass micro-batch size for local ONNX inference (`FastEmbedder::embed_batch`).
 /// `fastembed` defaults `None` to `batch_size = 256` and pads every item in a batch
@@ -369,21 +392,24 @@ impl FastEmbedder {
 
         // The descriptor must describe the model actually loaded: an unknown
         // configured name silently falls back to NomicEmbedTextV15 (768 dims).
-        let (model_enum, loaded_model_name, loaded_dims) =
-            match EmbeddingModel::from_str(&target_model.model_name) {
-                Ok(m) => (m, target_model.model_name.clone(), target_model.dimensions),
-                Err(_) => {
-                    tracing::warn!(
-                    "Unknown embedding model '{}', falling back to NomicEmbedTextV15 (768 dims)",
-                    target_model.model_name
-                );
-                    (
-                        EmbeddingModel::NomicEmbedTextV15,
-                        "NomicEmbedTextV15".to_string(),
-                        768,
-                    )
-                }
-            };
+        // The name comes from the shared resolver so the store's pristine-identity
+        // synthesis cannot drift away from the model this embedder serves (#391).
+        let loaded_model_name = resolved_local_model_name(&target_model.model_name);
+        let (model_enum, loaded_dims) = if loaded_model_name == target_model.model_name {
+            (
+                EmbeddingModel::from_str(&loaded_model_name)
+                    .expect("a resolved configured name must parse"),
+                target_model.dimensions,
+            )
+        } else {
+            tracing::warn!(
+                "Unknown embedding model '{}', falling back to {} ({} dims)",
+                target_model.model_name,
+                FALLBACK_LOCAL_MODEL_NAME,
+                FALLBACK_LOCAL_MODEL_DIMS
+            );
+            (EmbeddingModel::NomicEmbedTextV15, FALLBACK_LOCAL_MODEL_DIMS)
+        };
 
         let cache_dir = find_existing_cache_dir()?;
 
@@ -770,7 +796,7 @@ impl RemoteEmbedder {
         }
         let response = self
             .client
-            .post(&format!("{}/embeddings", self.base_url))
+            .post(format!("{}/embeddings", self.base_url))
             .header("Authorization", format!("Bearer {}", self.api_key))
             .json(&serde_json::json!({
                 "input": texts,
@@ -852,14 +878,14 @@ impl RemoteEmbedder {
             }
             by_index[index] = Some(embedding);
         }
-        Ok(by_index
+        by_index
             .into_iter()
             .map(|opt| {
                 opt.ok_or_else(|| {
                     anyhow!("remote embedding batch was missing an entry for every text")
                 })
             })
-            .collect::<Result<Vec<Vec<f32>>>>()?)
+            .collect::<Result<Vec<Vec<f32>>>>()
     }
 
     async fn try_embed(&self, text: &str) -> Result<Vec<f32>> {
@@ -878,7 +904,7 @@ impl RemoteEmbedder {
         }
         let response = self
             .client
-            .post(&format!("{}/embeddings", self.base_url))
+            .post(format!("{}/embeddings", self.base_url))
             .header("Authorization", format!("Bearer {}", self.api_key))
             .json(&serde_json::json!({
                 "input": text,
@@ -1041,6 +1067,20 @@ pub fn build_embedder() -> Result<Arc<dyn Embedder>> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn local_model_name_resolution_matches_the_loader_fallback() {
+        assert_eq!(
+            super::resolved_local_model_name("UnrecognizedModel"),
+            super::FALLBACK_LOCAL_MODEL_NAME,
+            "a mistyped name resolves to the name the loader actually serves"
+        );
+        assert_eq!(
+            super::resolved_local_model_name(super::FALLBACK_LOCAL_MODEL_NAME),
+            super::FALLBACK_LOCAL_MODEL_NAME,
+            "the resolvable fallback name is stable under re-resolution"
+        );
+    }
+
     #[test]
     fn arena_default_is_disabled_with_an_explicit_opt_in() {
         for off in [None, Some("0"), Some(""), Some("no"), Some("false")] {
@@ -1564,6 +1604,7 @@ mod tests {
         // non-default pick. Which file gets hashed is proven against
         // fixture bytes by verify_hashes_the_file_fastembed_loads; the
         // emitted pin's correctness is the table constant asserted here.
+        let _model_env = crate::model_choice::model_env_test_lock_blocking();
         let previous = std::env::var("NEUROSTRATA_MODEL").ok();
         std::env::set_var("NEUROSTRATA_MODEL", "");
 
@@ -1758,8 +1799,6 @@ mod tests {
     enum EmbedScript {
         /// Answer every request with one vector per input.
         Accept,
-        /// Refuse every request with this status.
-        Refuse(u16),
         /// Refuse a request that carries the poison input with this status,
         /// and answer every other request.
         RefusePoison(u16),
@@ -1821,12 +1860,11 @@ mod tests {
 
                 let refused = match script {
                     EmbedScript::Accept => false,
-                    EmbedScript::Refuse(_) => true,
                     EmbedScript::RefusePoison(_) => inputs.iter().any(|t| t == POISON),
                 };
                 let (status, payload) = if refused {
                     let code = match script {
-                        EmbedScript::Refuse(code) | EmbedScript::RefusePoison(code) => code,
+                        EmbedScript::RefusePoison(code) => code,
                         EmbedScript::Accept => 400,
                     };
                     (

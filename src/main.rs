@@ -11,6 +11,7 @@ mod connectors;
 mod context;
 mod crash;
 mod daemon;
+mod daemon_addr;
 mod diagnostic;
 mod did;
 mod digital_twin;
@@ -30,6 +31,7 @@ mod ingest_watch;
 mod judgment;
 mod kernel;
 mod kge;
+mod laya;
 mod learning;
 mod lexical;
 mod mention;
@@ -47,6 +49,8 @@ mod recall_metrics;
 mod receipts;
 mod registry;
 mod retention;
+mod root_audit;
+mod root_marker;
 mod search;
 mod secrets;
 mod semantic_eval;
@@ -59,9 +63,12 @@ mod streaming;
 mod synaptic_mesh;
 mod task;
 mod telemetry;
+#[cfg(test)]
+mod test_support;
 mod time_series;
 mod tools;
 mod traits;
+mod util;
 mod vault_ld;
 mod workflow;
 
@@ -78,6 +85,10 @@ use store::LadybugStore;
 #[command(name = "neurostrata-mcp")]
 #[command(about = "🧠 NeuroStrata — MCP Server & CLI Engine", version)]
 struct Cli {
+    /// Loopback host:port for the daemon and the clients that talk to it.
+    #[arg(long, global = true, value_name = "HOST:PORT")]
+    addr: Option<String>,
+
     #[command(subcommand)]
     command: Option<Commands>,
 }
@@ -297,6 +308,17 @@ enum Commands {
         namespace: Option<String>,
     },
 
+    /// Migrate legacy tilde-escaped taxonomy thesis/concept row IDs to DR-2-safe
+    /// canonical IDs (#468). Idempotent; retires legacy rows atomically.
+    MigrateTaxonomyIds {
+        /// Limit migration to one namespace (default: all namespaces)
+        #[arg(long)]
+        namespace: Option<String>,
+        /// Report what would change without writing
+        #[arg(long)]
+        dry_run: bool,
+    },
+
     /// Run an external plugin or helper, explicitly
     ///
     /// This used to happen implicitly for any unrecognised subcommand, which
@@ -375,10 +397,10 @@ enum Commands {
     /// Normalize declared edge targets to qualified ids where they resolve
     ///
     /// For every non-ingested memory in the namespace, rewrites each target in
-    /// `related_to`, `contained_by`, `governs` and `extracted_from` to the
-    /// qualified id it resolves to (when resolution is unambiguous). Uses the
-    /// existing vector, so no re-embedding. Ingested nodes and code-node ids
-    /// are never touched. Run with the daemon stopped.
+    /// `related_to`, `contained_by`, `governs`, `extracted_from` and
+    /// `depends_on` to the qualified id it resolves to (when resolution is
+    /// unambiguous). Uses the existing vector, so no re-embedding. Ingested
+    /// nodes and code-node ids are never touched. Run with the daemon stopped.
     #[command(name = "normalize-metadata")]
     NormalizeMetadata {
         /// The exact project name
@@ -419,6 +441,12 @@ enum Commands {
     Namespace {
         #[command(subcommand)]
         action: NamespaceCommands,
+    },
+
+    /// The project root marker (.NeuroStrata/config.json): show which one applies
+    Root {
+        #[command(subcommand)]
+        action: RootCommands,
     },
 
     /// Share what your agents learn with the team's agents (SynapticMesh)
@@ -610,6 +638,13 @@ enum Commands {
     Taxonomy {
         #[command(subcommand)]
         taxonomy: TaxonomyCommands,
+    },
+
+    /// Inspect, verify or reconcile the persistent ontology catalog
+    #[command(name = "ontology-catalog")]
+    OntologyCatalog {
+        #[command(subcommand)]
+        catalog: OntologyCatalogCommands,
     },
 
     /// Validate the 3-tier Documentation Manifest and surface-diff gate
@@ -894,34 +929,108 @@ pub(crate) enum TaskCommands {
 
 #[derive(Subcommand, Debug, Clone, PartialEq)]
 pub(crate) enum NamespaceCommands {
-    /// Print the namespace configured for a project: the harness settings
-    /// the installer wrote (.claude/settings.local.json, the opencode, codex,
-    /// hermes, openclaw or GitHub CLI plugin config) in the checkout or its
-    /// main checkout, else NEUROSTRATA_NAMESPACE, else the namespace in
+    /// Print the namespace configured for a project: the project marker
+    /// (.NeuroStrata/config.json), else the harness settings the installer
+    /// wrote (Claude's .NeuroStrata/plugins/claude/neurostrata.json, else
+    /// .claude/settings.local.json; then the opencode, codex, hermes,
+    /// openclaw or GitHub CLI plugin config) in the checkout or its main
+    /// checkout, else NEUROSTRATA_NAMESPACE, else the namespace in
     /// .NeuroStrata/session_queries.json, else the main checkout's folder
-    /// name. Configs that disagree are reported on stderr; the first in that
-    /// order wins. Exits non-zero, naming the cause, when the directory does
-    /// not exist, a harness config cannot be read, or no usable namespace is
-    /// found. The git hooks call this.
+    /// name. Harness configs that disagree are reported on stderr unless the
+    /// marker decides; the first in that order wins. Exits non-zero, naming
+    /// the cause, when the directory does not exist, the marker or a harness
+    /// config cannot be read, or no usable namespace is found. The git hooks
+    /// call this.
     Resolve {
         /// Directory inside the project (default: the current directory)
         dir: Option<std::path::PathBuf>,
+        /// Read the pre-push hook's stdin (`<local ref> <local sha> <remote
+        /// ref> <remote sha>` lines) and print, one per line, every namespace
+        /// the push must pass the task gate for: the checkout's folder name,
+        /// the resolved namespace, and the namespace of each path the pushed
+        /// commits change, and the namespace a marker the push deletes or
+        /// changes named at the remote tip. Exits 1 on an unreadable marker
+        /// on a pushed path, on a stdin line it cannot read, or when a
+        /// committed and an untracked marker disagree.
+        #[arg(long)]
+        pushed: bool,
+    },
+}
+
+#[derive(Subcommand, Debug, Clone, PartialEq)]
+pub(crate) enum RootCommands {
+    /// Show the root marker that applies to a folder and how it was found,
+    /// its namespace and source_id, whether git tracks it, the cached root
+    /// and whether it still exists, other markers below the folder, and
+    /// project-context bindings that point at missing folders. Read-only:
+    /// never starts a daemon and never writes.
+    Show {
+        /// Folder or file inside the project (default: the current directory)
+        dir: Option<std::path::PathBuf>,
+    },
+    /// List the namespace's active memories whose stored paths are absolute
+    /// inside the root (each with the exact neurostrata_supersede_memory call
+    /// that makes them project-relative) and the paths that need a decision.
+    /// Read-only: never starts a daemon and never writes. Exits 0 when nothing
+    /// is fixable, else 1.
+    Audit {
+        /// Folder or file inside the project (default: the current directory)
+        dir: Option<std::path::PathBuf>,
+        /// Namespace to audit (default: the marker's namespace)
+        #[arg(long)]
+        namespace: Option<String>,
+        /// A planned new root: print the corrections relative to it, so that
+        /// applying them and then running `root set <path>` loses nothing
+        #[arg(long = "for-root")]
+        for_root: Option<std::path::PathBuf>,
+        /// Print the report as JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Make a folder the namespace's project root: write
+    /// <dir>/.NeuroStrata/config.json (in the main checkout when <dir> is in
+    /// a linked worktree) and set the cached root. Refuses a root change that
+    /// would stop memories matching unless --force; see `root audit`.
+    Set {
+        /// The folder that becomes the root
+        dir: std::path::PathBuf,
+        /// The namespace the folder belongs to
+        #[arg(long)]
+        namespace: String,
+        /// Record this project-context source id in the marker, and bind it
+        /// when it is unbound or bound to a folder that no longer exists
+        #[arg(long)]
+        source_id: Option<String>,
+        /// Replace another namespace's marker in <dir>, or move this
+        /// namespace's marker from another folder of the checkout
+        #[arg(long)]
+        replace: bool,
+        /// Change the root even when memories would stop matching
+        #[arg(long)]
+        force: bool,
     },
 }
 
 #[derive(Subcommand, Debug, Clone, PartialEq)]
 pub(crate) enum HooksCommands {
     /// Write the pre-push hook into the directory git runs hooks from
-    /// (core.hooksPath honored): the only hook the task system keeps
+    /// (core.hooksPath honored): the only hook the task system keeps. Also
+    /// writes .NeuroStrata/config.json at the checkout top when the namespace
+    /// is known, or says which root or namespace to choose.
     Install {
         /// Replace a pre-push hook NeuroStrata did not write
         #[arg(long)]
         force: bool,
+        /// The namespace to record in .NeuroStrata/config.json (default: the
+        /// one the harness configs, NEUROSTRATA_NAMESPACE or the ledger agree
+        /// on; never the folder name)
+        #[arg(long)]
+        namespace: Option<String>,
     },
 
-    /// Write the pre-commit hook into the directory git runs hooks from
-    /// (core.hooksPath honored): stamps session_queries.json and task.graph_queried
-    /// when committing files in governed modules. Optional — only run on git repos.
+    /// Write the pre-commit hook (core.hooksPath honored): warns on a staged file
+    /// with no recorded lookup in session_queries.json; runs check-staged-quality.sh
+    /// first when present (nonzero exit blocks the commit). Optional; git repos only.
     InstallPreCommit,
 }
 
@@ -1017,6 +1126,11 @@ pub(crate) enum ActionCommands {
         /// Optional requested principal
         #[arg(long)]
         principal: Option<String>,
+        /// The caller's session: a task with a live claim changes status
+        /// only for the session holding it, as with `neurostrata_task_update`;
+        /// a note on the same status is open to every session
+        #[arg(long)]
+        session_id: Option<String>,
     },
     /// Execute a kinetic ActionType atomically and record a private receipt
     Apply {
@@ -1030,6 +1144,11 @@ pub(crate) enum ActionCommands {
         /// Optional requested principal
         #[arg(long)]
         principal: Option<String>,
+        /// The caller's session: a task with a live claim changes status
+        /// only for the session holding it, as with `neurostrata_task_update`;
+        /// a note on the same status is open to every session
+        #[arg(long)]
+        session_id: Option<String>,
     },
     /// Revert a previously applied action receipt
     Revert {
@@ -1043,6 +1162,10 @@ pub(crate) enum ActionCommands {
         /// Optional requested principal
         #[arg(long)]
         principal: Option<String>,
+        /// The caller's session. Kept for compatibility: an undo never
+        /// changes a task, so it does not change what is undone
+        #[arg(long)]
+        session_id: Option<String>,
     },
     /// List redacted active action receipts in a namespace
     Log {
@@ -1081,12 +1204,14 @@ fn action_command_to_json(action: &ActionCommands) -> anyhow::Result<serde_json:
             slug,
             params,
             principal,
+            session_id,
         } => {
             let params_val: serde_json::Value = serde_json::from_str(params)
                 .map_err(|e| anyhow::anyhow!("Invalid params JSON: {e}"))?;
             let mut body = serde_json::json!({
                 "namespace": namespace,
                 "action": "validate",
+                "session_id": session_id,
                 "slug": slug,
                 "params": params_val,
             });
@@ -1100,12 +1225,14 @@ fn action_command_to_json(action: &ActionCommands) -> anyhow::Result<serde_json:
             slug,
             params,
             principal,
+            session_id,
         } => {
             let params_val: serde_json::Value = serde_json::from_str(params)
                 .map_err(|e| anyhow::anyhow!("Invalid params JSON: {e}"))?;
             let mut body = serde_json::json!({
                 "namespace": namespace,
                 "action": "apply",
+                "session_id": session_id,
                 "slug": slug,
                 "params": params_val,
             });
@@ -1119,10 +1246,12 @@ fn action_command_to_json(action: &ActionCommands) -> anyhow::Result<serde_json:
             receipt_id,
             force,
             principal,
+            session_id,
         } => {
             let mut body = serde_json::json!({
                 "namespace": namespace,
                 "action": "revert",
+                "session_id": session_id,
                 "receipt_id": receipt_id,
                 "force": force,
             });
@@ -1230,6 +1359,10 @@ enum ScenarioCommands {
         /// Optional requested principal
         #[arg(long)]
         principal: Option<String>,
+        /// The caller's session. Kept for compatibility: a scenario never
+        /// stages a task change, so it does not change what is staged
+        #[arg(long)]
+        session_id: Option<String>,
     },
     /// Evaluate a SPARQL query over the merged live + scenario RDF dataset
     #[command(name = "eval")]
@@ -1266,6 +1399,10 @@ enum ScenarioCommands {
         /// Optional requested principal
         #[arg(long)]
         principal: Option<String>,
+        /// The caller's session. Kept for compatibility: a commit never
+        /// writes task rows, so it does not change what is committed
+        #[arg(long)]
+        session_id: Option<String>,
     },
     /// Drop a scenario overlay without touching the live store
     Drop {
@@ -1392,12 +1529,14 @@ fn scenario_command_to_json(scenario: &ScenarioCommands) -> anyhow::Result<serde
             slug,
             params,
             principal,
+            session_id,
         } => {
             let params_val: serde_json::Value = serde_json::from_str(params)
                 .map_err(|e| anyhow::anyhow!("Invalid params JSON: {e}"))?;
             let mut body = serde_json::json!({
                 "namespace": namespace,
                 "action": "apply_action",
+                "session_id": session_id,
                 "scenario_id": scenario_id,
                 "slug": slug,
                 "params": params_val,
@@ -1439,10 +1578,12 @@ fn scenario_command_to_json(scenario: &ScenarioCommands) -> anyhow::Result<serde
             scenario_id,
             enforce_shacl,
             principal,
+            session_id,
         } => {
             let mut body = serde_json::json!({
                 "namespace": namespace,
                 "action": "commit",
+                "session_id": session_id,
                 "scenario_id": scenario_id,
                 "enforce_shacl_on_commit": enforce_shacl,
             });
@@ -1634,6 +1775,149 @@ enum TaxonomyCommands {
         #[arg(long)]
         principal: Option<String>,
     },
+}
+
+#[derive(Subcommand, Debug, Clone, PartialEq)]
+enum OntologyCatalogCommands {
+    /// Summarize the managed catalog for a namespace
+    Status {
+        /// Target namespace
+        namespace: String,
+        /// Include the managed graph entries
+        #[arg(long)]
+        include_graphs: bool,
+        /// Page size for included graphs (default 100, max 1000)
+        #[arg(long)]
+        limit: Option<u32>,
+        /// Optional requested principal
+        #[arg(long)]
+        principal: Option<String>,
+    },
+    /// Report drift between authoritative sources and the catalog
+    Verify {
+        /// Target namespace
+        namespace: String,
+        /// Restrict to one managed graph IRI
+        #[arg(long)]
+        graph_iri: Option<String>,
+        /// Restrict to one authoritative source id
+        #[arg(long)]
+        source_id: Option<String>,
+        /// Optional requested principal
+        #[arg(long)]
+        principal: Option<String>,
+    },
+    /// Reconcile or rebuild the catalog from authoritative sources
+    Project {
+        /// Target namespace
+        namespace: String,
+        /// reconcile (repair drift) or rebuild (drop then project)
+        #[arg(long, default_value = "reconcile")]
+        mode: String,
+        /// all, embedded, registry or ontology_memory
+        #[arg(long, default_value = "all")]
+        source: String,
+        /// Optional requested principal
+        #[arg(long)]
+        principal: Option<String>,
+    },
+    /// List managed graph IRIs for a namespace
+    Graphs {
+        /// Target namespace
+        namespace: String,
+        /// Literal stored graph-IRI prefix filter
+        #[arg(long)]
+        prefix: Option<String>,
+        /// Page size (default 100, max 1000)
+        #[arg(long)]
+        limit: Option<u32>,
+        /// Optional requested principal
+        #[arg(long)]
+        principal: Option<String>,
+    },
+}
+
+fn ontology_catalog_command_to_json(catalog: &OntologyCatalogCommands) -> serde_json::Value {
+    match catalog {
+        OntologyCatalogCommands::Status {
+            namespace,
+            include_graphs,
+            limit,
+            principal,
+        } => {
+            let mut body = serde_json::json!({
+                "namespace": namespace,
+                "action": "status",
+                "include_graphs": include_graphs,
+            });
+            if let Some(limit) = limit {
+                body["limit"] = serde_json::json!(limit);
+            }
+            if let Some(principal) = principal {
+                body["principal"] = serde_json::json!(principal);
+            }
+            body
+        }
+        OntologyCatalogCommands::Verify {
+            namespace,
+            graph_iri,
+            source_id,
+            principal,
+        } => {
+            let mut body = serde_json::json!({
+                "namespace": namespace,
+                "action": "verify",
+            });
+            if let Some(graph_iri) = graph_iri {
+                body["graph_iri"] = serde_json::json!(graph_iri);
+            }
+            if let Some(source_id) = source_id {
+                body["source_id"] = serde_json::json!(source_id);
+            }
+            if let Some(principal) = principal {
+                body["principal"] = serde_json::json!(principal);
+            }
+            body
+        }
+        OntologyCatalogCommands::Project {
+            namespace,
+            mode,
+            source,
+            principal,
+        } => {
+            let mut body = serde_json::json!({
+                "namespace": namespace,
+                "action": "project",
+                "mode": mode,
+                "source": source,
+            });
+            if let Some(principal) = principal {
+                body["principal"] = serde_json::json!(principal);
+            }
+            body
+        }
+        OntologyCatalogCommands::Graphs {
+            namespace,
+            prefix,
+            limit,
+            principal,
+        } => {
+            let mut body = serde_json::json!({
+                "namespace": namespace,
+                "action": "graphs",
+            });
+            if let Some(prefix) = prefix {
+                body["prefix"] = serde_json::json!(prefix);
+            }
+            if let Some(limit) = limit {
+                body["limit"] = serde_json::json!(limit);
+            }
+            if let Some(principal) = principal {
+                body["principal"] = serde_json::json!(principal);
+            }
+            body
+        }
+    }
 }
 
 fn parse_inline_or_file_json(raw: &str) -> anyhow::Result<serde_json::Value> {
@@ -1930,18 +2214,32 @@ fn gate_verify_daemon(info: Option<&serde_json::Value>, own: (u64, u64)) -> Resu
     match skew_verdict(info, own) {
         Skew::InSync(_) => Ok(()),
         Skew::Stale(detail) => Err(format!(
-            "refusing to trust the daemon on 127.0.0.1:34343: this binary's build \
+            "refusing to trust the daemon on {}: this binary's build \
              fingerprint is {:016x}/{}, and the answering process is a different \
              build ({}) -- it may be a stale daemon or another process squatting \
              on the port",
-            own.0, own.1, detail
+            resolved_daemon_addr().addr(),
+            own.0,
+            own.1,
+            detail
         )),
     }
 }
 
+/// The identity probe is bounded independently of the 500 ms health probe:
+/// a daemon that answers /health but stalls on /info must not hold `root show`
+/// forever. On expiry this returns None, which the gate reads as stale and
+/// `root show` reports as an unknown cached root.
+const DAEMON_INFO_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+
 async fn fetch_daemon_info() -> Option<serde_json::Value> {
+    fetch_daemon_info_from(&resolved_daemon_addr().url("/info")).await
+}
+
+async fn fetch_daemon_info_from(url: &str) -> Option<serde_json::Value> {
     let res = daemon_http_client()
-        .get("http://127.0.0.1:34343/info")
+        .get(url)
+        .timeout(DAEMON_INFO_TIMEOUT)
         .send()
         .await
         .ok()?;
@@ -2029,7 +2327,7 @@ fn crash_dir() -> std::path::PathBuf {
             return parent.join("crash");
         }
     }
-    dirs::home_dir()
+    crate::util::home_dir()
         .unwrap_or_else(|| std::path::PathBuf::from("."))
         .join(".config")
         .join("neurostrata")
@@ -2040,6 +2338,9 @@ fn dispatch_project_context(
     action: &ProjectContextCommands,
     config_path: &std::path::Path,
 ) -> anyhow::Result<String> {
+    // Held across the read and the save so `root set --source-id` cannot
+    // check and write in between.
+    let _lock = crate::config::ConfigLock::acquire(config_path)?;
     let mut config = Config::load_from(config_path)?;
     let (output, changed) = match action {
         ProjectContextCommands::Bind {
@@ -2058,7 +2359,7 @@ fn dispatch_project_context(
         }
         ProjectContextCommands::List => {
             let mut entries: Vec<_> = config.project_contexts.iter().collect();
-            entries.sort_by(|(left, _), (right, _)| left.cmp(right));
+            entries.sort_by_key(|(left, _)| *left);
             let output = if entries.is_empty() {
                 "No project contexts configured.".to_string()
             } else {
@@ -2082,18 +2383,9 @@ fn dispatch_project_context(
     Ok(output)
 }
 
-/// The daemon creates its lock by appending ".daemon.lock" to the db_path
-/// (see daemon_lock_path in main.rs). with_extension would produce
-/// "db.db.daemon.lock" for a file named "db", which is wrong.
-fn lock_path_for(db_path: &str) -> std::path::PathBuf {
-    let mut os = std::ffi::OsString::from(db_path);
-    os.push(".daemon.lock");
-    std::path::PathBuf::from(os)
-}
-
 async fn probe_daemon() -> DaemonProbe {
     match daemon_http_client()
-        .get("http://127.0.0.1:34343/health")
+        .get(resolved_daemon_addr().health_url())
         .timeout(std::time::Duration::from_millis(500))
         .send()
         .await
@@ -2111,6 +2403,30 @@ async fn probe_daemon() -> DaemonProbe {
 /// process exits -- cleanly, killed or crashed -- so a held lock proves the
 /// daemon is still there, and a free one proves it is gone.
 fn daemon_lock_path(db_path: &std::path::Path) -> std::path::PathBuf {
+    // Canonicalize the parent directory so equivalent spellings of the
+    // same store (`a/../a/ladybug.store`, a symlinked directory, a `.`
+    // component) derive one lock file: flock is per-file, so two
+    // spellings of the lock path would be two different locks and a
+    // daemon could open the store while a restore holds its lock. The
+    // store file itself need not exist yet (a restore takes the lock
+    // before installing it), so only the parent is canonicalized and
+    // the file name is carried over verbatim. A parent that cannot be
+    // canonicalized yet (it does not exist) falls back to the verbatim
+    // spelling; `open_daemon_lock` creates that parent, and later
+    // callers canonicalize it once it exists.
+    if let Some(file_name) = db_path.file_name() {
+        let mut lock_name = file_name.to_owned();
+        lock_name.push(".daemon.lock");
+        let parent = db_path.parent().unwrap_or_else(|| std::path::Path::new(""));
+        let parent = if parent.as_os_str().is_empty() {
+            std::path::Path::new(".")
+        } else {
+            parent
+        };
+        if let Ok(canonical_parent) = std::fs::canonicalize(parent) {
+            return canonical_parent.join(std::path::PathBuf::from(lock_name));
+        }
+    }
     let mut path = db_path.as_os_str().to_owned();
     path.push(".daemon.lock");
     std::path::PathBuf::from(path)
@@ -2129,29 +2445,248 @@ fn open_daemon_lock(db_path: &std::path::Path) -> std::io::Result<std::fs::File>
         .open(path)
 }
 
+/// Takes the daemon lock if nobody holds it. `Ok(None)` means someone does: a
+/// daemon, or a CLI command working on the store. Every lock check and every
+/// holder goes through here.
+fn try_take_store_lock(db_path: &std::path::Path) -> std::io::Result<Option<std::fs::File>> {
+    let file = open_daemon_lock(db_path).map_err(|e| {
+        std::io::Error::new(
+            e.kind(),
+            format!(
+                "could not open {}: {e}",
+                daemon_lock_path(db_path).display()
+            ),
+        )
+    })?;
+    match file.try_lock() {
+        Ok(()) => Ok(Some(file)),
+        Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+        Err(std::fs::TryLockError::Error(e)) => Err(e),
+    }
+}
+
+/// The lock for a CLI command that opens the store itself, held until the
+/// guard drops, so no daemon can start while the command works. `None` when
+/// it cannot be taken; the command must not open the store then.
+fn hold_store_lock(db_path: &std::path::Path) -> Option<std::fs::File> {
+    try_take_store_lock(db_path).unwrap_or_else(|e| {
+        tracing::warn!(
+            "the store lock for {} could not be taken: {e}",
+            db_path.display()
+        );
+        None
+    })
+}
+
 /// Held for the life of the daemon process and never dropped, so the lock goes
 /// with the process rather than with anything that runs before the database
 /// has closed.
 static DAEMON_LOCK: std::sync::OnceLock<std::fs::File> = std::sync::OnceLock::new();
 
-/// What a stopping daemon leaves in its lock file for `shutdown` to read.
+/// What a stopping daemon leaves in its exit report for `shutdown` to read.
 const FINAL_CHECKPOINT_OK: &str = "checkpointed";
+
+/// Where a stopping daemon reports how its final checkpoint went. It is not
+/// the lock file: the next daemon rewrites that as soon as it takes the lock,
+/// which could erase the report before `shutdown` has read it.
+fn daemon_exit_report_path(db_path: &std::path::Path) -> std::path::PathBuf {
+    let mut path = db_path.as_os_str().to_owned();
+    path.push(".daemon.exit");
+    std::path::PathBuf::from(path)
+}
+
+/// Where a starting daemon parks a checkpoint report left in the lock file by
+/// a daemon built before the exit report had its own file. The lock file is
+/// emptied on takeover; without this stash `shutdown` loses the report when a
+/// replacement takes the lock before the old daemon's shutdown reads it.
+fn daemon_legacy_report_path(db_path: &std::path::Path) -> std::path::PathBuf {
+    let mut path = db_path.as_os_str().to_owned();
+    path.push(".daemon.legacy-report");
+    std::path::PathBuf::from(path)
+}
+
+/// Where a daemon writes its process id once it holds the lock. Not the lock
+/// file itself: on Windows the lock is mandatory, so no other process can read
+/// the lock file while a daemon holds it.
+fn daemon_pid_path(db_path: &std::path::Path) -> std::path::PathBuf {
+    let mut path = db_path.as_os_str().to_owned();
+    path.push(".daemon.pid");
+    std::path::PathBuf::from(path)
+}
+
+/// Who holds the daemon lock, as read from the pid file (see
+/// `take_daemon_lock`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LockHolder {
+    /// A current daemon, by process id.
+    Pid(u32),
+    /// No id: a daemon between taking the lock and writing its id, a daemon
+    /// built before the pid file existed, or a file that could not be read.
+    Starting,
+    /// A daemon built before the pid file existed, or anything other than a
+    /// process id in the pid file.
+    Legacy,
+}
+
+impl LockHolder {
+    fn read(db_path: &std::path::Path) -> Self {
+        let text = std::fs::read_to_string(daemon_pid_path(db_path)).unwrap_or_default();
+        let text = text.trim();
+        if text.is_empty() {
+            LockHolder::Starting
+        } else if let Ok(pid) = text.parse() {
+            LockHolder::Pid(pid)
+        } else {
+            LockHolder::Legacy
+        }
+    }
+
+    /// Whether `now` is a different daemon than `self`. Only a different
+    /// process id proves a new holder; a daemon that has not written its id
+    /// yet is not one.
+    fn replaced_by(self, now: LockHolder) -> bool {
+        match (self, now) {
+            (LockHolder::Pid(was), LockHolder::Pid(is)) => was != is,
+            (LockHolder::Legacy, LockHolder::Pid(_)) => true,
+            _ => false,
+        }
+    }
+}
+
+/// The exit report written by the daemon with process id `pid`, once it has
+/// written one. The report file starts with the id of the daemon that wrote
+/// it, so a report left by any other daemon is never taken for this one's.
+fn exit_report_of(db_path: &std::path::Path, pid: u32) -> Option<String> {
+    let text = std::fs::read_to_string(daemon_exit_report_path(db_path)).ok()?;
+    let (id, report) = text.split_once('\n')?;
+    (id.parse::<u32>().ok()? == pid).then(|| report.to_string())
+}
+
+/// The report of a daemon built before the exit report had its own file: it
+/// wrote the report into the lock file. A current daemon empties the lock
+/// file when it takes the lock and never writes a report there.
+fn report_in_lock_file(db_path: &std::path::Path) -> Option<String> {
+    legacy_report(std::fs::read_to_string(daemon_lock_path(db_path)).ok()?)
+}
+
+/// The same report, read through the handle that holds the lock. On Windows
+/// the lock refuses reads through any other handle, so the daemon that just
+/// took the lock must read the file through its own.
+fn report_in_held_lock(file: &std::fs::File) -> Option<String> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut file = file;
+    let mut text = String::new();
+    file.seek(SeekFrom::Start(0)).ok()?;
+    file.read_to_string(&mut text).ok()?;
+    legacy_report(text)
+}
+
+fn legacy_report(text: String) -> Option<String> {
+    (text == FINAL_CHECKPOINT_OK || text.starts_with("error: ")).then_some(text)
+}
+
+/// Consume a parked legacy report, but only for the daemon that parked it.
+/// The stash is one-shot so a later shutdown cannot mistake an old daemon's
+/// report for the one it is stopping.
+fn parked_legacy_report(db_path: &std::path::Path, current: LockHolder) -> Option<String> {
+    let path = daemon_legacy_report_path(db_path);
+    let text = std::fs::read_to_string(&path).ok()?;
+    let (pid, report) = text.split_once('\n')?;
+    let matches = match current {
+        LockHolder::Pid(holder) => pid.parse::<u32>().ok() == Some(holder),
+        LockHolder::Starting | LockHolder::Legacy => false,
+    };
+    if matches {
+        let _ = std::fs::remove_file(&path);
+        Some(report.to_string())
+    } else {
+        None
+    }
+}
+
+/// The final checkpoint report of the daemon `shutdown` stopped (`holder`),
+/// or empty when there is none. `current` is the lock holder now; `replaced`
+/// says a different daemon took the lock after `holder` exited.
+fn stopped_daemon_report(
+    db_path: &std::path::Path,
+    holder: LockHolder,
+    current: LockHolder,
+    replaced: bool,
+) -> String {
+    let own_report = match holder {
+        LockHolder::Pid(pid) => exit_report_of(db_path, pid),
+        _ => None,
+    };
+    own_report
+        .or_else(|| {
+            if replaced {
+                None
+            } else {
+                report_in_lock_file(db_path)
+            }
+        })
+        // A parked report belongs to the older daemon that `current` (the
+        // parker) found, never to the parker itself. So skip it when the
+        // stopped daemon is `current`: a parking daemon that crashed would be
+        // credited with the old one's checkpoint. Comparing holders instead
+        // of `replaced` also covers a replacement that took the lock just
+        // after the wait loop saw it free.
+        .or_else(|| {
+            if current != holder {
+                parked_legacy_report(db_path, current)
+            } else {
+                None
+            }
+        })
+        .unwrap_or_default()
+}
+
+/// How long a starting daemon keeps retrying a lock that someone else holds.
+/// `daemon_holds_lock` takes the lock for an instant when it finds it free, so
+/// a daemon starting at that instant would otherwise refuse to run.
+const DAEMON_LOCK_RETRY: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// Takes the daemon lock, or refuses: a second daemon would open the database
 /// while the first one is writing to it.
 fn take_daemon_lock(db_path: &std::path::Path) -> anyhow::Result<std::fs::File> {
-    let file = open_daemon_lock(db_path)?;
-    match file.try_lock() {
-        Ok(()) => {
-            // Whatever the last daemon reported is not about this one.
-            file.set_len(0)?;
-            Ok(file)
+    let deadline = std::time::Instant::now() + DAEMON_LOCK_RETRY;
+    loop {
+        match try_take_store_lock(db_path)? {
+            Some(file) => {
+                // A daemon built before the exit report file may have left
+                // its checkpoint in the lock file. Park it before emptying
+                // the file so `shutdown` can still report it after this
+                // daemon takes over. Tagged with this daemon's id so only the
+                // replacement this stash belongs to consumes it.
+                if let Some(report) = report_in_held_lock(&file) {
+                    let parked = format!("{}\n{}", std::process::id(), report);
+                    // Emptying the lock file anyway is deliberate: a report
+                    // left there could later be read as this daemon's own.
+                    // Losing it only means `shutdown` cannot confirm the old
+                    // daemon's checkpoint.
+                    if let Err(e) = std::fs::write(daemon_legacy_report_path(db_path), parked) {
+                        tracing::warn!(
+                            "could not park the previous daemon's checkpoint report: {e}"
+                        );
+                    }
+                }
+                // The process id identifies this daemon: `shutdown` uses it
+                // to tell this daemon from one that replaces it, and to pick
+                // out this daemon's exit report.
+                file.set_len(0)?;
+                std::fs::write(daemon_pid_path(db_path), std::process::id().to_string())?;
+                return Ok(file);
+            }
+            None if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            None => {
+                return Err(anyhow::anyhow!(
+                "Another NeuroStrata daemon, or a CLI command working on the store, holds {:?}.",
+                db_path
+            ))
+            }
         }
-        Err(std::fs::TryLockError::WouldBlock) => Err(anyhow::anyhow!(
-            "Another NeuroStrata daemon is already running against {:?}.",
-            db_path
-        )),
-        Err(std::fs::TryLockError::Error(e)) => Err(e.into()),
     }
 }
 
@@ -2202,22 +2737,97 @@ async fn prepare_fallback_write_store(
     vector_store.init(namespace).await
 }
 
+/// Whether the stdio proxy should wait for a daemon instead of spawning one.
+/// Only a live holder counts: the lock file outlives the daemon, so its mere
+/// presence says nothing about whether one is running.
+fn proxy_should_wait_for_daemon(db_path: Option<&str>) -> bool {
+    db_path.is_some_and(|p| daemon_holds_lock(std::path::Path::new(p)))
+}
+
+/// Whether a store is already present at `db_path`.
+///
+/// `Path::exists` follows symlinks, so a dangling store symlink would read as
+/// absent and a read route would happily recreate the file behind it. Use
+/// `symlink_metadata`: present-but-unparseable store shapes fail closed, they
+/// are never mistaken for a fresh install (#237, #390).
+fn store_path_present(db_path: &std::path::Path) -> bool {
+    std::fs::symlink_metadata(db_path).is_ok()
+}
+
+/// The #390 no-open guard: a read-only fallback command with no store on
+/// disk is answered without constructing one, because construction would
+/// mint a bare `ladybug.db` that voids the pending setup-time model choice.
+fn answers_without_opening_store(db_path: &std::path::Path, cmd: &Commands) -> bool {
+    !store_path_present(db_path) && fallback_read_only_command(cmd)
+}
+
+/// Commands whose daemon-stopped fallback only reads the store.
+///
+/// On a fresh install they have nothing to read. Constructing a store for
+/// them mints a bare `ladybug.db` with no birth record, which the next
+/// interactive command reads as "has data" and voids the pending setup-time
+/// model choice without ever offering it (issue #390).
+///
+/// Classification is per variant, never per command family: `insights
+/// define/remove` and `taxonomy set-thesis/upsert-concept` mutate the store,
+/// so treating the whole `Insights`/`Taxonomy` arm as a read silently reports
+/// success without applying them. `export-graph` only writes an output file,
+/// so it belongs in the no-open fallback alongside the other reads.
+fn fallback_read_only_command(cmd: &Commands) -> bool {
+    match cmd {
+        Commands::Insights { action, .. } => {
+            let action = action.trim().to_ascii_lowercase();
+            matches!(action.as_str(), "snapshot" | "series")
+        }
+        Commands::Taxonomy { taxonomy } => !matches!(
+            taxonomy,
+            TaxonomyCommands::SetThesis { .. } | TaxonomyCommands::UpsertConcept { .. }
+        ),
+        // The three catalog reads answer without opening a fresh store; the
+        // explicit project operator command must open (and may create) it.
+        Commands::OntologyCatalog { catalog } => {
+            !matches!(catalog, OntologyCatalogCommands::Project { .. })
+        }
+        Commands::Chat { .. }
+        | Commands::Metrics { .. }
+        | Commands::Graphql { .. }
+        | Commands::ObjectView { .. }
+        | Commands::Locate { .. }
+        | Commands::DiffTour { .. }
+        | Commands::ExportGraph { .. }
+        | Commands::Doctor { .. }
+        | Commands::Namespaces
+        | Commands::List { .. } => true,
+        _ => false,
+    }
+}
+
 /// Whether some process holds the daemon lock right now.
+///
+/// A lock file that exists but cannot be checked counts as held: like the
+/// `--no-open` gate (#209), "cannot show it is free" is not "free", and every
+/// caller is safer waiting or refusing than starting a second daemon or
+/// opening the store under a live one.
 fn daemon_holds_lock(db_path: &std::path::Path) -> bool {
     // Read-only status probes must not create the lock file: open_daemon_lock
     // opens with .create(true), so an absent-but-unheld lock would be
     // materialized just by asking about it.
-    if !daemon_lock_path(db_path).exists() {
-        return false;
-    }
-    match open_daemon_lock(db_path) {
-        Ok(file) => matches!(file.try_lock(), Err(std::fs::TryLockError::WouldBlock)),
+    // Only "no such file" means free: any other failure to look the file up
+    // is a lock that cannot be checked, which counts as held below.
+    let outcome = match std::fs::metadata(daemon_lock_path(db_path)) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return false,
+        Err(e) => Err(e),
+        Ok(_) => try_take_store_lock(db_path),
+    };
+    match outcome {
+        Ok(Some(_)) => false,
+        Ok(None) => true,
         Err(e) => {
             tracing::warn!(
-                "daemon_holds_lock probe failed for {}: {e}",
+                "daemon_holds_lock probe failed for {}, treating the lock as held: {e}",
                 db_path.display()
             );
-            false
+            true
         }
     }
 }
@@ -2239,22 +2849,637 @@ fn daemon_holds_lock(db_path: &std::path::Path) -> bool {
 /// A lock that cannot be taken is not evidence that the store is free, so
 /// the failure is closed: the caller refuses instead of copying.
 fn hold_store_lock_for_copy(db_path: &std::path::Path) -> anyhow::Result<std::fs::File> {
-    let lock_path = daemon_lock_path(db_path);
-    let file = open_daemon_lock(db_path).map_err(|e| {
-        anyhow::anyhow!(
-            "Refusing the uncoordinated file copy: the store lock could not be taken (could not open {}: {}), so it cannot be shown that no daemon holds the store. Take a coordinated backup with `neurostrata-mcp backup <dir>` (without --no-open), or run `neurostrata-mcp shutdown` first.",
-            lock_path.display(),
-            e
-        )
-    })?;
-    match file.try_lock() {
-        Ok(()) => Ok(file),
-        Err(std::fs::TryLockError::WouldBlock) => Err(anyhow::anyhow!("{}", NO_OPEN_LOCK_HELD_MESSAGE)),
-        Err(std::fs::TryLockError::Error(e)) => Err(anyhow::anyhow!(
+    match try_take_store_lock(db_path) {
+        Ok(Some(file)) => Ok(file),
+        Ok(None) => Err(anyhow::anyhow!("{}", NO_OPEN_LOCK_HELD_MESSAGE)),
+        Err(e) => Err(anyhow::anyhow!(
             "Refusing the uncoordinated file copy: the store lock could not be taken ({}), so it cannot be shown that no daemon holds the store. Take a coordinated backup with `neurostrata-mcp backup <dir>` (without --no-open), or run `neurostrata-mcp shutdown` first.",
             e
         )),
     }
+}
+
+/// The configured project contexts for `root show`. No user config file
+/// means no bindings; a file that exists but cannot be read or parsed is
+/// reported, not shown as "none".
+fn root_show_bindings() -> Result<std::collections::HashMap<String, std::path::PathBuf>, String> {
+    let path = Config::default_path().map_err(|e| format!("{e:#}"))?;
+    root_show_bindings_from(&path)
+}
+
+fn root_show_bindings_from(
+    path: &std::path::Path,
+) -> Result<std::collections::HashMap<String, std::path::PathBuf>, String> {
+    match std::fs::symlink_metadata(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(std::collections::HashMap::new())
+        }
+        Err(e) => return Err(format!("{}: {e}", path.display())),
+        Ok(_) => {}
+    }
+    Config::load_from(path)
+        .map(|c| c.project_contexts)
+        .map_err(|e| format!("{}: {e:#}", path.display()))
+}
+
+/// The Laya trust anchor for the `laya` CLI. A missing config file falls back
+/// to the shipped anchor so the fetch works before any config exists, while a
+/// file that exists but cannot be read or parsed still fails closed.
+fn laya_trust_anchor_from(
+    path: &std::path::Path,
+) -> anyhow::Result<crate::judgment::laya_onnx::LayaTrustAnchor> {
+    let deduplication = match std::fs::symlink_metadata(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            crate::config::DeduplicationConfig::default()
+        }
+        Err(e) => return Err(anyhow::anyhow!("{}: {e}", path.display())),
+        Ok(_) => Config::load_from(path)?.deduplication,
+    };
+    crate::judgment::laya_onnx::LayaTrustAnchor::from_config(&deduplication)
+}
+
+/// Where `root show` and `root audit` read the store: a daemon that answers
+/// (after the same identity check the gate makes), else the store opened here
+/// while this process holds the store lock (kept in `Direct` until the read
+/// is done). Never starts a daemon and never writes the store (it may create
+/// the empty lock file): the store is opened only when it has no write-ahead
+/// log to replay and no recovery copies an open would prune, is not
+/// initialized (`init` runs DDL and store-state sidecar writes), and is only
+/// read through `with_conn`, which leaves it clean, so drop does not
+/// checkpoint.
+enum CliReadStore {
+    Daemon,
+    /// The store and the held store lock.
+    Direct(Arc<dyn VectorStore>, std::fs::File),
+}
+
+/// The read source for the `root` commands, or why there is none.
+async fn open_cli_read_store(probe: DaemonProbe) -> Result<CliReadStore, String> {
+    if probe == DaemonProbe::Responsive {
+        gate_verify_daemon(
+            fetch_daemon_info().await.as_ref(),
+            daemon::exe_fingerprint(),
+        )?;
+        return Ok(CliReadStore::Daemon);
+    }
+    let config = Config::load().map_err(|e| format!("the config could not be read: {e}"))?;
+    if !config.db_path.exists() {
+        return Err(format!("no store at {}", config.db_path.display()));
+    }
+    // The store lock is taken and held until the read is done, as
+    // `hold_store_lock_for_copy` does: a daemon that starts after a mere probe
+    // could write a log between the checks below and the open. Taking it
+    // creates the empty lock file when it is missing.
+    let lock = match try_take_store_lock(&config.db_path) {
+        Ok(Some(file)) => file,
+        Ok(None) => return Err("no daemon, store locked".to_string()),
+        Err(e) => return Err(format!("the store lock could not be taken: {e}")),
+    };
+    if probe == DaemonProbe::Silent {
+        return Err(format!(
+            "nothing answered on {} within 500ms, so a daemon may be busy; not opening the store",
+            resolved_daemon_addr().addr()
+        ));
+    }
+    // Opening a store with a write-ahead log left behind replays it, which
+    // writes; only a store closed cleanly is opened here.
+    for suffix in [".wal", ".wal.checkpoint"] {
+        let mut wal = config.db_path.clone().into_os_string();
+        wal.push(suffix);
+        if std::fs::metadata(&wal).is_ok_and(|m| m.len() > 0) {
+            return Err(format!(
+                "the store has a write-ahead log to replay ({}); opening it would write",
+                std::path::Path::new(&wal).display()
+            ));
+        }
+    }
+    // Every open prunes old write-ahead-log recovery copies beyond the
+    // retention count; skip the open when it would remove one.
+    let keep = LadybugStore::configured_snapshot_retention_count().max(1);
+    if crate::storage::snapshot::list_wal_recovery_artifacts(&config.db_path).len() > keep {
+        return Err(
+            "opening the store would prune old write-ahead-log recovery copies".to_string(),
+        );
+    }
+    let dimensions =
+        embed::configured_dimensions().map_err(|e| format!("the store could not be read: {e}"))?;
+    let store = LadybugStore::new(config.db_path.to_string_lossy().to_string(), dimensions)
+        .map_err(|e| format!("the store could not be read: {e}"))?;
+    Ok(CliReadStore::Direct(Arc::new(store), lock))
+}
+
+/// One read op on the daemon's `/cli/read`.
+async fn cli_read_op(
+    body: serde_json::Value,
+    timeout: std::time::Duration,
+) -> Result<serde_json::Value, String> {
+    let res = daemon_http_client()
+        .post(resolved_daemon_addr().url("/cli/read"))
+        .json(&body)
+        .timeout(timeout)
+        .send()
+        .await
+        .map_err(|e| e.to_string())?;
+    if !res.status().is_success() {
+        return Err(format!("the daemon answered {} on /cli/read", res.status()));
+    }
+    res.json::<serde_json::Value>()
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// The registry's cached root for `root show`, read from [`open_cli_read_store`].
+async fn root_show_cached_root(
+    probe: DaemonProbe,
+    namespace: &str,
+) -> crate::root_marker::CachedRoot {
+    use crate::root_marker::CachedRoot;
+    match open_cli_read_store(probe).await {
+        Err(e) => CachedRoot::Unknown(e),
+        Ok(CliReadStore::Daemon) => match cli_read_op(
+            serde_json::json!({ "op": "project_root", "namespace": namespace }),
+            std::time::Duration::from_secs(10),
+        )
+        .await
+        {
+            Ok(v) => CachedRoot::Known(v["project_root"].as_str().map(str::to_string)),
+            Err(e) => CachedRoot::Unknown(format!("daemon: {e}")),
+        },
+        Ok(CliReadStore::Direct(store, _lock)) => {
+            let namespace = crate::server::resolve_namespace(&store, namespace).await;
+            match crate::registry::cached_project_root(&store, &namespace).await {
+                Ok(root) => CachedRoot::Known(root),
+                Err(e) => CachedRoot::Unknown(format!("the store could not be read: {e}")),
+            }
+        }
+    }
+}
+
+/// [`crate::root_marker::RootRegistry`] over an answering daemon: reads go
+/// through `/cli/read` (`project_root`, `list`), and the only write is
+/// `/cli/root`'s `cache_root`. All file work stays in this process.
+struct DaemonRootRegistry;
+
+impl DaemonRootRegistry {
+    /// The namespace as the store spells it (matched case-insensitively) and
+    /// its cached root.
+    async fn project_root(namespace: &str) -> Result<(String, Option<String>), String> {
+        let v = cli_read_op(
+            serde_json::json!({ "op": "project_root", "namespace": namespace }),
+            std::time::Duration::from_secs(10),
+        )
+        .await
+        .map_err(|e| format!("daemon: {e}"))?;
+        Ok((
+            v["namespace"].as_str().unwrap_or(namespace).to_string(),
+            v["project_root"].as_str().map(str::to_string),
+        ))
+    }
+}
+
+#[async_trait::async_trait]
+impl crate::root_marker::RootRegistry for DaemonRootRegistry {
+    async fn cached_root(&self, namespace: &str) -> Result<Option<String>, String> {
+        Ok(Self::project_root(namespace).await?.1)
+    }
+
+    async fn rows(&self, namespace: &str) -> Result<Vec<crate::traits::SearchResult>, String> {
+        let (namespace, _) = Self::project_root(namespace).await?;
+        let v = cli_read_op(
+            serde_json::json!({ "op": "list", "namespace": namespace }),
+            std::time::Duration::from_secs(120),
+        )
+        .await
+        .map_err(|e| format!("daemon: {e}"))?;
+        serde_json::from_value(v["rows"].clone()).map_err(|e| e.to_string())
+    }
+
+    async fn set_root(&self, namespace: &str, root: &std::path::Path) -> Result<(), String> {
+        let res = daemon_http_client()
+            .post(resolved_daemon_addr().url("/cli/root"))
+            .json(&serde_json::json!({
+                "op": "cache_root",
+                "namespace": namespace,
+                "root": root.to_string_lossy(),
+            }))
+            .timeout(std::time::Duration::from_secs(30))
+            .send()
+            .await
+            .map_err(|e| format!("daemon: {e}"))?;
+        let status = res.status();
+        if !status.is_success() {
+            let body = res.text().await.unwrap_or_default();
+            return Err(format!(
+                "the daemon answered {status} on /cli/root: {}",
+                body.trim()
+            ));
+        }
+        match res.json::<serde_json::Value>().await {
+            Ok(v) if v["ok"].as_bool() == Some(true) => Ok(()),
+            Ok(_) => Err("the daemon could not write the registry row".to_string()),
+            Err(e) => Err(format!("daemon: {e}")),
+        }
+    }
+}
+
+/// A registry that also owns the store lock. The lock is taken before the
+/// daemon probe and held until the registry is dropped, so a daemon that
+/// starts in the probe/open/write window cannot take its own lock and race
+/// the marker writer on the store (#382 ROOT-2).
+struct LockedRootRegistry {
+    inner: Box<dyn crate::root_marker::RootRegistry>,
+    /// Kept until `finish` and drop, then the OS releases it even on a crash.
+    _lock: Option<std::fs::File>,
+}
+
+#[async_trait::async_trait]
+impl crate::root_marker::RootRegistry for LockedRootRegistry {
+    async fn cached_root(&self, namespace: &str) -> Result<Option<String>, String> {
+        self.inner.cached_root(namespace).await
+    }
+    async fn rows(&self, namespace: &str) -> Result<Vec<crate::traits::SearchResult>, String> {
+        self.inner.rows(namespace).await
+    }
+    async fn set_root(&self, namespace: &str, root: &std::path::Path) -> Result<(), String> {
+        self.inner.set_root(namespace, root).await
+    }
+    async fn finish(&self) {
+        self.inner.finish().await;
+    }
+}
+
+/// The registry the marker writers (`root set`, `hooks install`) use: the
+/// answering daemon, else the store opened here under a held store lock.
+/// Never starts a daemon.
+async fn open_cli_root_registry(
+    probe: DaemonProbe,
+) -> Result<Box<dyn crate::root_marker::RootRegistry>, String> {
+    if probe == DaemonProbe::Responsive {
+        gate_verify_daemon(
+            fetch_daemon_info().await.as_ref(),
+            daemon::exe_fingerprint(),
+        )?;
+        return Ok(Box::new(DaemonRootRegistry));
+    }
+    let config = Config::load().map_err(|e| format!("the config could not be read: {e}"))?;
+    // Take the lock before probing/opening, not after: a daemon starting in
+    // between then fails to take its own lock and cannot write concurrently.
+    let lock = match open_daemon_lock(&config.db_path) {
+        Ok(file) => match file.try_lock() {
+            Ok(()) => Some(file),
+            Err(std::fs::TryLockError::WouldBlock) => {
+                return Err("no daemon answered and the store is locked".to_string())
+            }
+            Err(std::fs::TryLockError::Error(e)) => {
+                return Err(format!("the store lock could not be taken: {e}"))
+            }
+        },
+        Err(e) => {
+            return Err(format!(
+                "the store lock could not be opened ({}): {e}",
+                daemon_lock_path(&config.db_path).display()
+            ))
+        }
+    };
+    if probe == DaemonProbe::Silent {
+        return Err(format!(
+            "nothing answered on {} within 500ms, so a daemon may be busy; not opening the store",
+            resolved_daemon_addr().addr()
+        ));
+    }
+    let embedder = embed::build_embedder().ok();
+    if embedder.is_none() && !store_path_present(&config.db_path) {
+        // #390: with no embedder to bind, init cannot record a birth
+        // identity. Opening here would mint a bare store and void the
+        // pending setup choice before it is ever offered. The normal
+        // fresh-install path builds the embedder and records as designed.
+        return Err(
+            "the embedding model could not be built and no store exists yet; complete setup before writing root markers"
+                .to_string(),
+        );
+    }
+    let dimensions = embed::configured_dimensions()
+        .map_err(|e| format!("the store could not be opened: {e}"))?;
+    let store = LadybugStore::new(config.db_path.to_string_lossy().to_string(), dimensions)
+        .map_err(|e| format!("the store could not be opened: {e}"))?;
+    let store: Arc<dyn VectorStore> = Arc::new(store);
+    // A pristine database has no schema: `new` opens it but leaves `init` to
+    // create the tables. Registry calls query Memory immediately, so prepare
+    // the direct writer the same way the fallback write arms do before
+    // handing it to a registry.
+    if let Some(emb) = &embedder {
+        bind_fallback_serving_descriptor(&store, emb);
+    }
+    store
+        .init("global")
+        .await
+        .map_err(|e| format!("the store could not be initialized: {e}"))?;
+    Ok(Box::new(LockedRootRegistry {
+        inner: Box::new(crate::root_marker::StoreRegistry {
+            store,
+            emb: embedder,
+            checkpoint: true,
+        }),
+        _lock: lock,
+    }))
+}
+
+/// `root set`: the file work here, the cache through the daemon or the store.
+async fn run_root_set(args: &crate::root_marker::RootSetArgs) -> Result<Vec<String>, String> {
+    let registry = open_cli_root_registry(probe_daemon().await).await?;
+    let result = crate::root_marker::root_set_with(registry.as_ref(), args, None).await;
+    registry.finish().await;
+    result
+}
+
+/// What `hooks install` printed and its exit code.
+#[derive(Debug, Default)]
+struct HooksInstallReport {
+    code: i32,
+    out: Vec<String>,
+    err: Vec<String>,
+}
+
+/// `hooks install` in the git checkout `root`, run from `caller_dir`: the
+/// marker step (the namespace resolved from this process's environment; the
+/// registry opened by `open_registry` only when a namespace is known), then
+/// the hooks and plugins. Another namespace's marker, or a split subfolder
+/// of another namespace around `caller_dir`, installs nothing (exit 1); every
+/// other marker outcome still installs the hooks. A cached root that could
+/// not be set exits 1 after installing.
+async fn run_hooks_install<F>(
+    root: &std::path::Path,
+    caller_dir: &std::path::Path,
+    force: bool,
+    namespace: Option<&str>,
+    open_registry: impl FnOnce() -> F,
+) -> HooksInstallReport
+where
+    F: std::future::Future<Output = Result<Box<dyn crate::root_marker::RootRegistry>, String>>,
+{
+    use crate::root_marker::SetupMarker;
+    use crate::task::harness_plugins::ConfigNamespace;
+    let mut report = HooksInstallReport::default();
+    let named = namespace.is_some();
+    let namespace = match namespace {
+        Some(ns) => Ok(ns.to_string()),
+        None => crate::task::harness_plugins::explicit_namespace(root),
+    };
+    // A split subfolder around the caller (a deeper marker than the checkout
+    // top's) whose namespace is not the one being installed, or whose
+    // checkout top belongs to another namespace: the hooks are the checkout
+    // top's, so the caller is sent there (replacing a marker would not help).
+    if let (Ok(ns), Ok(Some(split))) =
+        (&namespace, crate::root_marker::find_root_marker(caller_dir))
+    {
+        // `relative_to_on_disk` answers only for a folder strictly below.
+        let deeper = crate::paths::relative_to_on_disk(
+            &split.root.to_string_lossy(),
+            &root.to_string_lossy(),
+        )
+        .is_some();
+        let top_is_other = matches!(
+            crate::root_marker::find_root_marker(root),
+            Ok(Some(top)) if !top.config.namespace.eq_ignore_ascii_case(ns)
+        );
+        if deeper && (!split.config.namespace.eq_ignore_ascii_case(ns) || top_is_other) {
+            report.err.push(format!(
+                "{} is inside {}, a split subfolder of namespace {} ({}). `hooks install` works on the \
+                 checkout top {}, so nothing was installed for {ns}. Run `neurostrata-mcp hooks install` from {}.",
+                caller_dir.display(),
+                split.root.display(),
+                split.config.namespace,
+                split.root.join(crate::root_marker::ROOT_CONFIG_REL).display(),
+                root.display(),
+                root.display()
+            ));
+            report.code = 1;
+            return report;
+        }
+    }
+    // The marker step refuses with OtherNamespace when a marker of a different
+    // namespace already applies here, and that refusal installs nothing (no
+    // hooks, no plugins). Decide that before installing hooks so moving the
+    // hook install earlier does not leave hooks behind on that refusal.
+    if let Ok(ns) = &namespace {
+        if let Ok(Some(found)) = crate::root_marker::find_root_marker(root) {
+            if !found.config.namespace.eq_ignore_ascii_case(ns) {
+                report.err.push(
+                    SetupMarker::OtherNamespace(found.config.namespace.clone())
+                        .message(ns, root)
+                        .unwrap_or_default(),
+                );
+                report.code = 1;
+                return report;
+            }
+        }
+    }
+    // Install the hooks BEFORE publishing a marker. A linked worktree whose
+    // hooks cannot be installed must not be left with a marker and a cache
+    // already moved to it (#381 F2).
+    let target = match install_pre_push_hook(root, force) {
+        Ok(target) => target,
+        Err(e) => {
+            report.err.push(e.to_string());
+            report.code = 1;
+            return report;
+        }
+    };
+    let _ = install_pre_commit_hook(root);
+    let chosen: Option<String> = namespace.as_ref().ok().cloned();
+    let (message, marker_root, failed) = match namespace {
+        Err(candidates) => (
+            SetupMarker::AskNamespace(candidates).message("", root),
+            None,
+            false,
+        ),
+        Ok(ns) => match open_registry().await {
+            Err(why) => (
+                Some(format!("No .NeuroStrata/config.json written: {why}.")),
+                None,
+                false,
+            ),
+            Ok(registry) => {
+                let outcome =
+                    crate::root_marker::ensure_marker_with(registry.as_ref(), root, Some(&ns))
+                        .await;
+                registry.finish().await;
+                if !outcome.installs_plugins() {
+                    report.err.extend(outcome.message(&ns, root));
+                    report.code = 1;
+                    return report;
+                }
+                (
+                    outcome.message(&ns, root),
+                    outcome.root().map(std::path::Path::to_path_buf),
+                    outcome.failed(),
+                )
+            }
+        },
+    };
+    // The harness configs get the namespace the marker step used:
+    // `--namespace` goes into every config; a namespace a marker now covers
+    // the checkout for goes into configs that name none. Otherwise (the step
+    // asked, or wrote no marker) a config gets a namespace only from an
+    // explicit source, never the ledger or the folder name.
+    let refreshed: Option<String>;
+    let config_namespace = match (&chosen, named, marker_root.is_some()) {
+        (Some(ns), true, _) => ConfigNamespace::Set(ns),
+        (Some(ns), false, true) => ConfigNamespace::Keep(Some(ns)),
+        _ => {
+            refreshed = match crate::task::harness_plugins::namespace_for_refresh(root, true) {
+                Ok(ns) => ns,
+                Err(e) => {
+                    report
+                        .err
+                        .push(format!("warning: harness configs left as they are: {e}"));
+                    None
+                }
+            };
+            ConfigNamespace::Keep(refreshed.as_deref())
+        }
+    };
+    let _ =
+        crate::task::harness_plugins::auto_install_detected_plugins(root, config_namespace, None);
+    report.out.push(format!(
+        "Installed the NeuroStrata task gate at {} (plus pre-commit ledger and detected harness plugins).",
+        target.display()
+    ));
+    if failed {
+        report.err.extend(message);
+        report.code = 1;
+    } else {
+        report.out.extend(message);
+    }
+    report.out.extend(
+        marker_root
+            .as_deref()
+            .and_then(crate::root_marker::commit_advice),
+    );
+    report
+}
+
+/// `root audit`: the root is the marker's when it names the audited
+/// namespace, else the namespace's cached root; the rows come from the daemon
+/// or the store opened read-only, as `root show` reads them. Returns the exit
+/// code.
+async fn run_root_audit(
+    dir: Option<&std::path::PathBuf>,
+    namespace: Option<&str>,
+    for_root: Option<&std::path::PathBuf>,
+    json: bool,
+) -> anyhow::Result<i32> {
+    let cwd = std::env::current_dir()?;
+    let planned = match for_root {
+        Some(p) => {
+            let p = cwd.join(p);
+            if !p.is_dir() {
+                anyhow::bail!("--for-root {} is not an existing folder", p.display());
+            }
+            Some(dunce::canonicalize(&p).unwrap_or(p))
+        }
+        None => None,
+    };
+    let dir = dir.map(|d| cwd.join(d)).unwrap_or(cwd);
+    if !dir.exists() {
+        anyhow::bail!("{} does not exist", dir.display());
+    }
+    let dir = dunce::canonicalize(&dir).unwrap_or(dir);
+    let folder = match dir.parent() {
+        Some(parent) if dir.is_file() => parent.to_path_buf(),
+        _ => dir.clone(),
+    };
+    let found = match crate::root_marker::find_root_marker(&folder) {
+        Ok(found) => found,
+        Err((path, reason)) => {
+            anyhow::bail!("the root marker {} is unreadable: {reason}", path.display())
+        }
+    };
+    let requested = match (namespace, &found) {
+        (Some(ns), _) => ns.to_string(),
+        (None, Some(found)) => found.config.namespace.clone(),
+        (None, None) => crate::task::harness_plugins::resolve_namespace(&folder)
+            .map(|resolved| resolved.namespace)
+            .map_err(|e| anyhow::anyhow!("root audit: {e}"))?,
+    };
+    let source = open_cli_read_store(probe_daemon().await)
+        .await
+        .map_err(|e| anyhow::anyhow!("root audit cannot read the store: {e}"))?;
+    // The namespace as stored (matched case-insensitively) and its cached root.
+    let (namespace, cached) = match &source {
+        CliReadStore::Daemon => {
+            let v = cli_read_op(
+                serde_json::json!({ "op": "project_root", "namespace": requested }),
+                std::time::Duration::from_secs(10),
+            )
+            .await
+            .map_err(|e| anyhow::anyhow!("root audit cannot read the store: daemon: {e}"))?;
+            (
+                v["namespace"].as_str().unwrap_or(&requested).to_string(),
+                v["project_root"].as_str().map(str::to_string),
+            )
+        }
+        CliReadStore::Direct(store, _) => {
+            let ns = crate::server::resolve_namespace(store, &requested).await;
+            let cached = crate::registry::cached_project_root(store, &ns).await?;
+            (ns, cached)
+        }
+    };
+    let root = match &found {
+        Some(found) if found.config.namespace.eq_ignore_ascii_case(&namespace) => found.root.clone(),
+        _ => match cached.filter(|r| crate::paths::is_usable_root(r)) {
+            Some(root) => std::path::PathBuf::from(root),
+            None => anyhow::bail!(
+                "no root for namespace '{namespace}': no .NeuroStrata/config.json for it applies to {} \
+                 and it has no usable cached root. Run `neurostrata-mcp root show` to see what applies.",
+                folder.display()
+            ),
+        },
+    };
+    // A config that cannot be read is an error: dropping its bindings would
+    // turn refs bound to another root into fixable rows. A missing one has
+    // no bindings.
+    let bindings = root_show_bindings()
+        .map_err(|e| anyhow::anyhow!("root audit cannot read the config: {e}"))?;
+    let report = match source {
+        CliReadStore::Daemon => {
+            let v = cli_read_op(
+                serde_json::json!({ "op": "list", "namespace": namespace }),
+                std::time::Duration::from_secs(120),
+            )
+            .await
+            .map_err(|e| anyhow::anyhow!("root audit cannot read the store: daemon: {e}"))?;
+            let rows: Vec<crate::traits::SearchResult> = serde_json::from_value(v["rows"].clone())?;
+            crate::root_audit::audit_rows_for(
+                &rows,
+                &namespace,
+                &root,
+                planned.as_deref(),
+                &bindings,
+            )
+        }
+        CliReadStore::Direct(store, _lock) => {
+            crate::root_audit::audit_namespace(
+                &store,
+                &namespace,
+                &root,
+                planned.as_deref(),
+                &bindings,
+            )
+            .await?
+        }
+    };
+    if json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        println!("root: {}", root.display());
+        if let Some(planned) = &planned {
+            println!("planned root: {}", planned.display());
+        }
+        println!("namespace: {namespace}\n");
+        println!("{}", report.to_text());
+    }
+    Ok(report.exit_code())
 }
 
 /// A daemon that holds the database but did not answer the probe is busy, not
@@ -2328,6 +3553,14 @@ async fn direct_report(
     namespace: &str,
     scope: Option<&crate::task::gate::GateScope>,
 ) -> Result<crate::task::gate::GateReport, String> {
+    // #390: the hook gate/report path is metadata-only and must work on a
+    // fresh install without minting a bare store file. No store means no
+    // tasks to judge, so an empty (passing) report is the truthful answer.
+    // This check precedes even the dimension lookup so nothing on this path
+    // touches the store or loads a model.
+    if !store_path_present(&config.db_path) {
+        return Ok(crate::task::gate::GateReport::default());
+    }
     let dimensions = embed::configured_dimensions().map_err(|e| {
         format!(
             "the configured embedding dimensions could not be read: {}",
@@ -2368,6 +3601,81 @@ fn cli_ingest_root(dir: &str) -> String {
 }
 
 const DAEMON_BUSY_MESSAGE: &str = "A NeuroStrata daemon holds the database but did not answer within 500ms, so it is busy rather than gone, and opening the database from here would contend with it. Retry in a moment, or run `neurostrata-mcp shutdown` and let it finish.";
+
+/// Refuse a destination that belongs to the internal ingest staging machinery.
+///
+/// Shared by every CLI ingest arm so the refusal carries the same message
+/// wherever the destination is named (issue #417).
+fn reject_reserved_ingest_destination(namespace: &str) -> anyhow::Result<()> {
+    if crate::traits::is_reserved_ingest_destination(namespace) {
+        anyhow::bail!(
+            "ingest destination uses the reserved internal staging namespace '{}'; choose a different namespace",
+            namespace
+        );
+    }
+    Ok(())
+}
+
+/// The `ingest --dry-run` arm: a read-only preview that never opens a store.
+///
+/// The reserved-destination guard runs before the schema or the operator's
+/// tree is read, so a reserved namespace is refused identically whether or not
+/// that tree exists (issue #417).
+async fn run_ingest_dry_run(
+    namespace: &str,
+    dir: &str,
+    schema_path: Option<&str>,
+    dry_run_mode: &str,
+) -> anyhow::Result<()> {
+    run_ingest_dry_run_with(
+        namespace,
+        dir,
+        schema_path,
+        dry_run_mode,
+        |path, schema, mode| async move {
+            crate::parser::ingest::dry_run_directory(&path, &schema, &mode).await
+        },
+    )
+    .await
+}
+
+/// Same dry-run path with an injectable tree walk. The injection exists so a
+/// test can observe whether the walk was invoked; the reserved-destination
+/// refusal still runs before any schema read or filesystem access.
+async fn run_ingest_dry_run_with<F, Fut>(
+    namespace: &str,
+    dir: &str,
+    schema_path: Option<&str>,
+    dry_run_mode: &str,
+    walk: F,
+) -> anyhow::Result<()>
+where
+    F: FnOnce(std::path::PathBuf, crate::parser::schema::ParserSchema, String) -> Fut,
+    Fut: std::future::Future<Output = anyhow::Result<String>>,
+{
+    reject_reserved_ingest_destination(namespace)?;
+    let dir_str = cli_ingest_root(dir);
+    let dir_path_owned = std::path::PathBuf::from(&dir_str);
+    let schema_str = if let Some(path) = schema_path {
+        std::fs::read_to_string(path).unwrap_or_else(|e| {
+            eprintln!("Failed to read schema from {}: {}", path, e);
+            std::process::exit(1);
+        })
+    } else {
+        include_str!("schema.json").to_string()
+    };
+    let schema = match crate::parser::schema::ParserSchema::load(&schema_str) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("Failed to load schema: {}", e);
+            return Err(e);
+        }
+    };
+    let report = walk(dir_path_owned, schema, dry_run_mode.to_string()).await?;
+    println!("Namespace: {}", namespace);
+    println!("{}", report);
+    Ok(())
+}
 
 /// Refusal for `backup --no-open` while the daemon lock is held (#209). The
 /// copy is uncoordinated: the mmapped database, its WAL, and the checkpoint
@@ -2469,22 +3777,58 @@ fn install_pre_commit_hook(root: &std::path::Path) -> anyhow::Result<std::path::
 }
 
 /// Records how the daemon's final checkpoint went, for `shutdown` to report.
-fn record_final_checkpoint(outcome: &anyhow::Result<()>) {
+/// Written while the lock is still held, so the report is in place before
+/// `shutdown` can see the lock go.
+fn record_final_checkpoint(db_path: &std::path::Path, outcome: &anyhow::Result<()>) {
+    if DAEMON_LOCK.get().is_none() {
+        return;
+    }
+    let report = match outcome {
+        Ok(()) => FINAL_CHECKPOINT_OK.to_string(),
+        Err(e) => format!("error: {}", e),
+    };
+    // A current daemon's own report supersedes any legacy report parked by
+    // an earlier takeover; leaving it would let a later shutdown read a
+    // checkpoint from a daemon that is long gone.
+    let _ = std::fs::remove_file(daemon_legacy_report_path(db_path));
+    write_final_checkpoint_report(db_path, &report);
+    // Still holding the lock: no other daemon has written its id yet. With the
+    // id gone, the next daemon reads as starting until it writes its own,
+    // instead of as this one.
+    let _ = std::fs::remove_file(daemon_pid_path(db_path));
+}
+
+/// Replace the exit report with `<pid>\n<report>` as its whole content.
+/// `File::create` truncates, so a shorter report never inherits the tail of a
+/// longer earlier one; `sync_all` makes it durable before `shutdown` reads it.
+fn write_final_checkpoint_report(db_path: &std::path::Path, report: &str) {
     use std::io::Write;
-    if let Some(file) = DAEMON_LOCK.get() {
-        let report = match outcome {
-            Ok(()) => FINAL_CHECKPOINT_OK.to_string(),
-            Err(e) => format!("error: {}", e),
-        };
-        if let Err(e) = file.set_len(0) {
-            tracing::warn!("final checkpoint report truncate failed: {e}");
-        }
-        if let Err(e) = (&*file).write_all(report.as_bytes()) {
-            tracing::warn!("final checkpoint report write failed: {e}");
-        }
-        if let Err(e) = file.sync_all() {
-            tracing::warn!("final checkpoint report sync failed: {e}");
-        }
+    let report = format!("{}\n{}", std::process::id(), report);
+    let path = daemon_exit_report_path(db_path);
+    let written = std::fs::File::create(&path).and_then(|mut file| {
+        file.write_all(report.as_bytes())
+            .and_then(|()| file.sync_all())
+    });
+    if let Err(e) = written {
+        tracing::warn!(
+            "final checkpoint report write to {} failed: {e}",
+            path.display()
+        );
+    }
+}
+
+/// Rows from a plain listing, with no generation pinning: they may include
+/// superseded history. The newtype is the guardrail -- a caller holding these
+/// cannot mistake them for a pinned snapshot (N-D2).
+struct UnpinnedRows(Vec<SearchResult>);
+
+impl UnpinnedRows {
+    fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    fn into_rows(self) -> Vec<SearchResult> {
+        self.0
     }
 }
 
@@ -2503,7 +3847,7 @@ impl ReadSource {
             ReadSource::Direct(s) => s.list_namespaces().await,
             ReadSource::Daemon => {
                 let res = daemon_http_client()
-                    .post("http://127.0.0.1:34343/cli/read")
+                    .post(resolved_daemon_addr().url("/cli/read"))
                     .json(&serde_json::json!({ "op": "namespaces" }))
                     .send()
                     .await?;
@@ -2516,22 +3860,230 @@ impl ReadSource {
         }
     }
 
-    async fn list(&self, namespace: &str) -> anyhow::Result<Vec<SearchResult>> {
+    /// Plain rows from the store, with no generation pinning: superseded
+    /// history may be among them. A distinct type so a caller cannot pass
+    /// them where a pinned snapshot is required (N-D2) -- use
+    /// [`ReadSource::list_with_active_generations`] for that.
+    async fn list(&self, namespace: &str) -> anyhow::Result<UnpinnedRows> {
         match self {
-            ReadSource::Direct(s) => s.list(namespace, None, None).await,
+            ReadSource::Direct(s) => Ok(UnpinnedRows(s.list(namespace, None, None).await?)),
+            // A plain listing needs only the rows: it never reads the
+            // generation set, so it must not fail on that extra field (A-N2).
             ReadSource::Daemon => {
-                let res = daemon_http_client()
-                    .post("http://127.0.0.1:34343/cli/read")
-                    .json(&serde_json::json!({ "op": "list", "namespace": namespace }))
-                    .send()
-                    .await?;
-                if !res.status().is_success() {
-                    anyhow::bail!("daemon /cli/read returned HTTP {}", res.status());
-                }
-                let v: serde_json::Value = res.json().await?;
-                Ok(serde_json::from_value(v["rows"].clone())?)
+                let reply = daemon_list_reply(namespace).await?;
+                Ok(UnpinnedRows(daemon_rows_from_reply(&reply)?))
             }
         }
+    }
+
+    async fn list_with_active_generations(
+        &self,
+        namespace: &str,
+    ) -> anyhow::Result<(Vec<SearchResult>, std::collections::HashSet<u64>)> {
+        match self {
+            ReadSource::Direct(s) => {
+                // Bracket the row read with the generation set (bounded
+                // retries, then fail closed) so a concurrent publication
+                // cannot make doctor print a transient view (F1).
+                crate::diagnostic::classify::read_pinned_snapshot(s.as_ref(), namespace).await
+            }
+            ReadSource::Daemon => {
+                let reply = daemon_list_reply(namespace).await?;
+                let rows = daemon_rows_from_reply(&reply)?;
+                let active = pinned_generations_from_daemon_list(namespace, &reply)?;
+                Ok((rows, active))
+            }
+        }
+    }
+}
+
+/// The daemon `/cli/read` `list` reply, shared by callers that need only the
+/// rows and by those that also pin the live generation set.
+async fn daemon_list_reply(namespace: &str) -> anyhow::Result<serde_json::Value> {
+    let res = daemon_http_client()
+        .post(resolved_daemon_addr().url("/cli/read"))
+        .json(&serde_json::json!({ "op": "list", "namespace": namespace }))
+        .send()
+        .await?;
+    if !res.status().is_success() {
+        anyhow::bail!("daemon /cli/read returned HTTP {}", res.status());
+    }
+    Ok(res.json().await?)
+}
+
+fn daemon_rows_from_reply(reply: &serde_json::Value) -> anyhow::Result<Vec<SearchResult>> {
+    serde_json::from_value(reply["rows"].clone())
+        .map_err(|e| anyhow::anyhow!("daemon /cli/read list rows could not be parsed: {e}"))
+}
+
+/// Read the pinned generation set out of a daemon `list` reply.
+///
+/// Field presence and parseability are the contract, not emptiness: an
+/// absent field means a stale daemon that cannot pin the live set, and an
+/// unparseable one means a broken reply. Collapsing either to an empty set
+/// would make `KnownIds::build` skip generation filtering and silently index
+/// superseded history (#632, PR #671 F2). A present-but-empty set is a
+/// legitimate answer (the namespace has no active generation) and is accepted.
+fn pinned_generations_from_daemon_list(
+    namespace: &str,
+    reply: &serde_json::Value,
+) -> anyhow::Result<std::collections::HashSet<u64>> {
+    let field = reply.get("active_generations").ok_or_else(|| {
+        anyhow::anyhow!(
+            "daemon /cli/read list reply for '{namespace}' is missing 'active_generations'; \
+             refusing to treat unpinned rows as live (stale daemon?)"
+        )
+    })?;
+    serde_json::from_value(field.clone()).map_err(|e| {
+        anyhow::anyhow!(
+            "daemon /cli/read list reply for '{namespace}' has malformed \
+             'active_generations': {e}"
+        )
+    })
+}
+
+#[cfg(test)]
+mod runtime_tests {
+    use lbug::{Connection, Database, PreparedStatement, SystemConfig};
+    use std::cell::RefCell;
+    use std::collections::{HashMap, HashSet};
+    use std::sync::{Arc, Barrier};
+
+    const THREADS: usize = 4;
+
+    thread_local! {
+        // One connection per thread and database, with each query prepared
+        // once. Reusing the same prepared statement keeps the engine's
+        // per-thread result-set allocation (keyed by statement descriptor)
+        // stable instead of swapping in a fresh one for every query.
+        static PER_THREAD: RefCell<HashMap<usize, ThreadDb>> = RefCell::new(HashMap::new());
+    }
+
+    struct ThreadDb {
+        // Drop the prepared statements before the connection that owns them.
+        statements: HashMap<String, PreparedStatement>,
+        conn: Connection<'static>,
+    }
+
+    fn run(db: &Database, query: &str) -> Vec<Vec<lbug::Value>> {
+        let conn = Connection::new(db).unwrap();
+        let rows = conn.query(query).unwrap();
+        rows.map(|row| row.unwrap()).collect()
+    }
+
+    fn run_prepared(db: &Arc<Database>, query: &str) -> Vec<Vec<lbug::Value>> {
+        let key = Arc::as_ptr(db) as usize;
+        PER_THREAD.with(|cell| {
+            let mut dbs = cell.borrow_mut();
+            let entry = dbs.entry(key).or_insert_with(|| {
+                // The test database outlives every thread that reads it, so a
+                // leaked strong reference gives its connection a 'static
+                // lifetime for the thread-local.
+                let leaked: &'static Arc<Database> = Box::leak(Box::new(Arc::clone(db)));
+                let leaked: &'static Database = leaked;
+                ThreadDb {
+                    statements: HashMap::new(),
+                    conn: Connection::new(leaked).unwrap(),
+                }
+            });
+            if !entry.statements.contains_key(query) {
+                let statement = entry.conn.prepare(query).unwrap();
+                entry.statements.insert(query.to_string(), statement);
+            }
+            let statement = entry.statements.get_mut(query).unwrap();
+            let rows = entry.conn.execute(statement, vec![]).unwrap();
+            rows.map(|row| row.unwrap()).collect()
+        })
+    }
+
+    fn pool_bytes(db: &Arc<Database>) -> u64 {
+        let rows = run_prepared(db, "CALL bm_info() RETURN mem_usage");
+        rows[0][0].to_string().parse().unwrap()
+    }
+
+    /// Reads every row, sorted, on `THREADS` blocking threads at once. The
+    /// barrier keeps one thread from serving two of the reads.
+    async fn read_on_all_threads(db: &Arc<Database>) -> HashSet<std::thread::ThreadId> {
+        let barrier = Arc::new(Barrier::new(THREADS));
+        let mut reads = tokio::task::JoinSet::new();
+        for _ in 0..THREADS {
+            let (db, barrier) = (db.clone(), barrier.clone());
+            reads.spawn_blocking(move || {
+                barrier.wait();
+                let rows = run_prepared(&db, "MATCH (n:N) RETURN n.id, n.text ORDER BY n.id");
+                assert_eq!(rows.len(), 1000);
+                std::thread::current().id()
+            });
+        }
+        reads.join_all().await.into_iter().collect()
+    }
+
+    /// The engine never drops the memory of a thread that has ended, so the
+    /// runtime must reuse its blocking threads. The wait is longer than
+    /// Tokio's default of ten seconds, after which it would start new ones.
+    #[test]
+    fn reads_after_an_idle_pause_reuse_threads_and_their_memory() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = SystemConfig::default()
+            .buffer_pool_size(64 * 1024 * 1024)
+            .max_db_size(512 * 1024 * 1024);
+        let db = Arc::new(Database::new(dir.path().join("db"), config).unwrap());
+        run(
+            &db,
+            "CREATE NODE TABLE N(id INT64 PRIMARY KEY, text STRING)",
+        );
+        run(
+            &db,
+            "UNWIND range(1, 1000) AS i CREATE (:N {id: i, text: repeat('x', 1000)})",
+        );
+        run(&db, "CHECKPOINT");
+
+        let runtime = super::runtime().unwrap();
+        runtime.block_on(async {
+            let threads = read_on_all_threads(&db).await;
+            assert_eq!(threads.len(), THREADS);
+            // Each thread reuses its prepared statement and result set, so a
+            // live thread adds no pool memory across the pause; an expired
+            // thread would allocate fresh result sets after the pause.
+            let before = pool_bytes(&db);
+            tokio::time::sleep(std::time::Duration::from_secs(12)).await;
+            assert_eq!(read_on_all_threads(&db).await, threads);
+            let after = pool_bytes(&db);
+            assert!(
+                after < before + 1024 * 1024,
+                "the pool grew from {before} to {after} bytes"
+            );
+        });
+    }
+}
+
+#[cfg(test)]
+mod daemon_list_generation_tests {
+    use super::pinned_generations_from_daemon_list;
+
+    /// PR #671 F2: an absent or unparseable `active_generations` must be
+    /// refused, not collapsed to an empty set that disables generation
+    /// filtering. A present-but-empty set stays legitimate.
+    #[test]
+    fn daemon_list_generations_require_presence_and_parseability_not_emptiness() {
+        let missing = serde_json::json!({ "rows": [] });
+        let err = pinned_generations_from_daemon_list("ns", &missing)
+            .expect_err("missing active_generations must be refused");
+        assert!(err.to_string().contains("missing"), "{err}");
+
+        let malformed = serde_json::json!({ "rows": [], "active_generations": ["4"] });
+        let err = pinned_generations_from_daemon_list("ns", &malformed)
+            .expect_err("malformed active_generations must be refused");
+        assert!(err.to_string().contains("malformed"), "{err}");
+
+        let empty = serde_json::json!({ "rows": [], "active_generations": [] });
+        let got = pinned_generations_from_daemon_list("ns", &empty)
+            .expect("a present-but-empty generation set is legitimate");
+        assert!(got.is_empty());
+
+        let pinned = serde_json::json!({ "rows": [], "active_generations": [3, 7] });
+        let got = pinned_generations_from_daemon_list("ns", &pinned).unwrap();
+        assert_eq!(got, std::collections::HashSet::from([3, 7]));
     }
 }
 
@@ -2548,9 +4100,36 @@ fn print_learn_control(req: crate::learning::control::LearningControlRequest) {
     }
 }
 
+/// One async lock per normalized candidate version. Two `learn train`
+/// commands whose versions differ only by whitespace target the same
+/// directory; their artifact writes and promotion must not interleave.
+static TRAIN_VERSION_LOCKS: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashMap<String, std::sync::Arc<tokio::sync::Mutex<()>>>>,
+> = std::sync::OnceLock::new();
+
+fn train_lock_for(version: &str) -> std::sync::Arc<tokio::sync::Mutex<()>> {
+    let map =
+        TRAIN_VERSION_LOCKS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    let mut map = map.lock().unwrap_or_else(|e| e.into_inner());
+    map.entry(version.to_string())
+        .or_insert_with(|| std::sync::Arc::new(tokio::sync::Mutex::new(())))
+        .clone()
+}
+
 /// Build the dedup dataset, train a candidate, evaluate it fail-closed, and
 /// promote it when the real eval report carries numeric metrics.
 async fn run_learn_train(version: &str) -> anyhow::Result<()> {
+    // Normalize once at the boundary: the serving provider trims the manifest
+    // identity and promotion persists this exact string for the gating
+    // exact-match, so all three must see the same normalized version.
+    let version = crate::learning::trainer::normalize_version(version);
+    if version.is_empty() {
+        return Err(anyhow::anyhow!(
+            "learn train requires a non-blank version; refusing before writing any candidate artifacts"
+        ));
+    }
+    let version_lock = train_lock_for(&version);
+    let _version_guard = version_lock.lock().await;
     let root = crate::learning::control::default_learning_dir();
     let paths = crate::judgment::laya_onnx::LearningPaths::new(root.clone());
     let mgr = crate::judgment::laya_onnx::LearningRuntimeManager::new(paths.clone());
@@ -2566,20 +4145,21 @@ async fn run_learn_train(version: &str) -> anyhow::Result<()> {
 
     let policy = crate::learning::dataset::DistancePolicy::load_from(&paths.root_dir());
     policy.save_to(&paths.root_dir())?;
-    let dataset_report = crate::learning::dataset::build_dedup_dataset(
-        &paths.root_dir(),
-        &paths.root_dir().join("dataset"),
-    )
-    .await?;
+    // Thread 9: version-specific dataset dir so concurrent trainings for
+    // different versions do not overwrite shared `root/dataset` files.
+    let versioned_dataset_dir = paths.root_dir().join("dataset").join(&version);
+    let dataset_report =
+        crate::learning::dataset::build_dedup_dataset(&paths.root_dir(), &versioned_dataset_dir)
+            .await?;
 
-    trainer.train_candidate(&version.to_string()).await?;
+    trainer.train_candidate(&version).await?;
     job_state = trainer.transition(
         &job_state,
         crate::learning::trainer::TrainingJobState::ProxyShadow,
     )?;
 
     // The builtin train path writes under runtime model_cache, not LearningPaths.
-    let candidate_dir = model_cache.join("candidates").join(version);
+    let candidate_dir = model_cache.join("candidates").join(&version);
     let eval_path = candidate_dir.join("eval_report.json");
     let eval_raw = std::fs::read_to_string(&eval_path).map_err(|_| {
         anyhow::anyhow!(
@@ -2600,28 +4180,18 @@ async fn run_learn_train(version: &str) -> anyhow::Result<()> {
 
     let bundle = crate::learning::model_bundle::ModelBundle::load(&candidate_dir, "laya")?;
 
+    // A report score alone cannot qualify promotion: both the evaluated
+    // candidate and the bundle that will be served must be the requested one.
+    crate::learning::trainer::assert_candidate_identity(&version, &eval_report, &bundle.version)?;
+
+    // Serialize the manifest read-modify-write with `learn control rollback`.
+    let manifest_lock = crate::learning::trainer::active_manifest_lock(&paths.root_dir());
+    let _manifest_guard = manifest_lock.lock().unwrap_or_else(|e| e.into_inner());
+
     // Promote in the active manifest and persist it.
     let manifest_path = paths.root_dir().join("active_manifest.json");
-    let mut manifest: crate::learning::trainer::ActiveManifest = if manifest_path.exists() {
-        match std::fs::read_to_string(&manifest_path)
-            .map_err(|e| e.to_string())
-            .and_then(|raw| {
-                serde_json::from_str::<crate::learning::trainer::ActiveManifest>(&raw)
-                    .map_err(|e| e.to_string())
-            }) {
-            Ok(m) => m,
-            Err(e) => {
-                tracing::warn!(
-                    "active manifest at {} unreadable or unparseable, using defaults: {e}",
-                    manifest_path.display()
-                );
-                crate::learning::trainer::ActiveManifest::default()
-            }
-        }
-    } else {
-        crate::learning::trainer::ActiveManifest::default()
-    };
-    trainer.promote(&mut manifest, &version.to_string(), score)?;
+    let mut manifest = crate::learning::control::load_manifest(&paths.root_dir());
+    trainer.promote(&mut manifest, &version, score)?;
     job_state = trainer.transition(
         &job_state,
         crate::learning::trainer::TrainingJobState::Promoted,
@@ -2650,11 +4220,34 @@ async fn run_learn_train(version: &str) -> anyhow::Result<()> {
         serde_json::to_string_pretty(&status)?,
     )?;
 
+    // Mirror promoted bundle to serving location so `learn train` (and serving) loads the correct bundle.
+    let _ = std::fs::create_dir_all(paths.root_dir().join("artifacts").join("laya-bundle"));
+    if manifest.active_version.is_some() {
+        // Copy active bundle files to serving location for live access.
+        let cand_bundle = paths.root_dir().join("candidates").join(&version);
+        let root_model = paths
+            .root_dir()
+            .join("artifacts")
+            .join("laya-bundle")
+            .join("model.onnx");
+        let root_manifest = paths
+            .root_dir()
+            .join("artifacts")
+            .join("laya-bundle")
+            .join("manifest.json");
+        if let Err(e) = std::fs::copy(cand_bundle.join("model.onnx"), &root_model) {
+            tracing::warn!(?e, "failed to copy promoted model to serving location");
+        }
+        if let Err(e) = std::fs::copy(cand_bundle.join("manifest.json"), &root_manifest) {
+            tracing::warn!(?e, "failed to copy promoted manifest to serving location");
+        }
+    }
+
     println!(
         "{}",
         serde_json::json!({
             "ok": true,
-            "version": version,
+            "version": version.clone(),
             "rt_state": format!("{:?}", rt_state),
             "score": score,
             "active_version": manifest.active_version,
@@ -2665,10 +4258,203 @@ async fn run_learn_train(version: &str) -> anyhow::Result<()> {
             "train_jsonl": paths.train_jsonl(),
             "proxy_eval_jsonl": paths.proxy_eval_jsonl(),
             "base_model_dir": paths.base_model_dir(),
-            "candidate_dir": paths.candidate_dir(&version.to_string()),
+            "candidate_dir": paths.candidate_dir(&version).map(|p| p.to_string_lossy().to_string()).unwrap_or_else(|e| format!("ERROR: {e}")),
         })
     );
     Ok(())
+}
+
+async fn run_migrate_taxonomy_ids(
+    store: Arc<dyn crate::traits::VectorStore>,
+    scope: Option<&str>,
+    dry_run: bool,
+) -> anyhow::Result<()> {
+    let ls = crate::traits::VectorStore::as_any(&*store)
+        .downcast_ref::<crate::store::ladybug::LadybugStore>()
+        .ok_or_else(|| {
+            anyhow::anyhow!("migrate-taxonomy-ids requires the local LadybugDB store")
+        })?;
+
+    let mut namespaces = ls.list_namespaces().await?;
+    namespaces.sort();
+    if let Some(want) = scope {
+        if !namespaces.iter().any(|n| n.eq_ignore_ascii_case(want)) {
+            anyhow::bail!(
+                "no namespace '{}' here; known: {:?}. Refusing unscoped migration.",
+                want,
+                namespaces
+            );
+        }
+        namespaces.retain(|n| n.eq_ignore_ascii_case(want));
+    }
+
+    let mut summary = crate::rdf::taxonomy::LegacyTaxonomyMigrationSummary::default();
+    for ns in &namespaces {
+        let report = crate::rdf::taxonomy::migrate_legacy_taxonomy_row_ids(ls, ns, dry_run)
+            .await
+            .map_err(|e| anyhow::anyhow!(e))?;
+        summary.scanned += report.scanned;
+        summary.migrated += report.migrated;
+        summary.skipped += report.skipped;
+        summary.conflicts += report.conflicts;
+        summary.failed += report.failed;
+        println!(
+            "namespace={} scanned={} migrated={} skipped={} conflicts={} failed={}{}",
+            report.namespace,
+            report.scanned,
+            report.migrated,
+            report.skipped,
+            report.conflicts,
+            report.failed,
+            if dry_run { " (dry-run)" } else { "" }
+        );
+        for detail in &report.details {
+            println!("  - {}", flatten_detail_for_display(detail));
+        }
+        summary.namespaces.push(report);
+    }
+    println!(
+        "TOTAL scanned={} migrated={} skipped={} conflicts={} failed={}",
+        summary.scanned, summary.migrated, summary.skipped, summary.conflicts, summary.failed
+    );
+    // F0456: pure read/census conflicts are reported but do not make a
+    // read-only/partial run exit non-zero; only hard write/runtime failures do.
+    match migrate_taxonomy_outcome(&summary) {
+        Err(msg) => anyhow::bail!("{msg}"),
+        Ok(Some(msg)) => eprintln!("{msg}"),
+        Ok(None) => {}
+    }
+    Ok(())
+}
+
+/// F0451: report details may contain raw ids/errors. Flatten every character
+/// that could break a single-line terminal/log record -- control characters
+/// plus the Unicode line and paragraph separators -- before printing.
+fn flatten_detail_for_display(detail: &str) -> String {
+    detail
+        .chars()
+        .map(|c| {
+            if c.is_control() || matches!(c, '\u{2028}' | '\u{2029}') {
+                ' '
+            } else {
+                c
+            }
+        })
+        .collect()
+}
+
+/// F0456: exit policy for `migrate-taxonomy-ids`. Pure conflicts are reported
+/// on stderr and exit zero; any hard failure exits nonzero.
+fn migrate_taxonomy_outcome(
+    summary: &crate::rdf::taxonomy::LegacyTaxonomyMigrationSummary,
+) -> Result<Option<&'static str>, &'static str> {
+    if summary.failed > 0 {
+        Err("taxonomy id migration completed with failures")
+    } else if summary.conflicts > 0 {
+        Ok(Some(
+            "taxonomy id migration completed with conflicts (review details above); no hard failures",
+        ))
+    } else {
+        Ok(None)
+    }
+}
+
+/// The doctor's pinned-list gate: `None` means the namespace is skipped and
+/// the reason already reported (fail-closed), `Some` means its rows may be
+/// classified. Extracted so the call site's policy is testable without HTTP.
+fn doctor_pin_outcome<T>(ns: &str, loaded: anyhow::Result<T>) -> Option<T> {
+    match loaded {
+        Ok(pair) => Some(pair),
+        Err(e) => {
+            eprintln!("doctor skipped '{ns}': cannot list/pin live generation set: {e}");
+            None
+        }
+    }
+}
+
+/// One namespace's doctor findings, rendered on its own so the report can be
+/// golden-checked without the CLI or a stdout capture (P3-5).
+struct DoctorNamespaceReport<'a> {
+    ns: &'a str,
+    memories: usize,
+    ingested: usize,
+    unqualified: &'a [String],
+    raw_declared: &'a [String],
+    missing: &'a [String],
+    never_read: usize,
+    enrichment: &'a [(String, String)],
+}
+
+fn render_doctor_namespace(report: &DoctorNamespaceReport<'_>) -> String {
+    use std::fmt::Write;
+    let mut out = String::new();
+    let _ = writeln!(out, "[{}] {} memories", report.ns, report.memories);
+    let _ = writeln!(
+        out,
+        "  [{}] ingested nodes carrying this namespace in their id: {} of {}",
+        report.ns,
+        report.ingested - report.unqualified.len(),
+        report.ingested
+    );
+    if !report.unqualified.is_empty() {
+        let _ = writeln!(
+            out,
+            "    {} predate namespace qualification. They resolve, but the next",
+            report.unqualified.len()
+        );
+        let _ = writeln!(out, "    project ingesting a shared path takes them.");
+        for id in report.unqualified.iter().take(3) {
+            let _ = writeln!(out, "      {id}");
+        }
+        let _ = writeln!(
+            out,
+            "    Migrate: neurostrata-mcp ingest <dir> {}",
+            report.ns
+        );
+        let _ = writeln!(out, "    Backup first: re-ingest rewrites every id.");
+    }
+    let _ = writeln!(
+        out,
+        "  [{}] declared targets that need the older absolute form resolved: {}",
+        report.ns,
+        report.raw_declared.len()
+    );
+    for target in report.raw_declared.iter().take(3) {
+        let _ = writeln!(out, "    {target}");
+    }
+    let _ = writeln!(
+        out,
+        "  [{}] declared targets that match nothing ingested: {}",
+        report.ns,
+        report.missing.len()
+    );
+    for target in report.missing.iter().take(3) {
+        let _ = writeln!(out, "    {target}");
+    }
+    let _ = writeln!(
+        out,
+        "  [{}] memories never counted as read: {} of {}",
+        report.ns, report.never_read, report.memories
+    );
+    if report.never_read == report.memories && report.memories > 0 {
+        let _ = writeln!(
+            out,
+            "    Every one. Before the embedding decode was fixed, each retrieval tried to"
+        );
+        let _ = writeln!(
+            out,
+            "    write an empty vector and was refused, so the Neural Gain Filter had nothing"
+        );
+        let _ = writeln!(
+            out,
+            "    to rank by. Counts start rising again from the next search."
+        );
+    }
+    for (key, value) in report.enrichment {
+        let _ = writeln!(out, "  [{}] {}: {}", report.ns, key, value);
+    }
+    let _ = writeln!(out);
+    out
 }
 
 async fn run_doctor(read: &ReadSource, scope: Option<&str>) -> anyhow::Result<()> {
@@ -2727,15 +4513,28 @@ async fn run_doctor(read: &ReadSource, scope: Option<&str>) -> anyhow::Result<()
         println!("No namespaces differ only by case.\n");
     }
 
+    let mut skipped = 0usize;
     for ns in &namespaces {
-        let memories = read.list(ns).await?;
-        let known = crate::store::ladybug::KnownIds::new(memories.iter().map(|m| m.id.as_str()));
-
-        let mut resolvable = Vec::new();
-        let mut missing = Vec::new();
+        // Pinning needs the live generation set. If it cannot be read (or a
+        // stale daemon does not send it), skip this namespace rather than
+        // classifying unpinned and counting superseded history as live -- the
+        // same fail-closed choice the snapshot doctor makes (#632, #671 F2).
+        let loaded = read.list_with_active_generations(ns).await;
+        let Some((memories, active_generations)) = doctor_pin_outcome(ns, loaded) else {
+            skipped += 1;
+            continue;
+        };
+        let targets = crate::diagnostic::classify::classify_namespace_targets(
+            ns,
+            &memories,
+            &active_generations,
+        );
+        let raw_declared = targets.raw_declared_targets;
+        let missing = targets.orphaned_targets;
         let mut never_read = 0;
         let mut ingested = 0;
         let mut unqualified = Vec::new();
+        let mut enrichment: Vec<(String, String)> = Vec::new();
 
         for memory in &memories {
             // Ingested ids carry the namespace that owns them.
@@ -2760,81 +4559,46 @@ async fn run_doctor(read: &ReadSource, scope: Option<&str>) -> anyhow::Result<()
             {
                 never_read += 1;
             }
-            for edge in crate::store::ladybug::edge_specs(&memory.payload.metadata) {
-                if known.contains(&edge.target_id) {
-                    continue;
-                }
-                match known.resolve(&edge.target_id) {
-                    Some(_) => resolvable.push(edge.target_id.clone()),
-                    None => missing.push(edge.target_id.clone()),
-                }
-            }
-        }
-
-        println!("[{}] {} memories", ns, memories.len());
-        println!(
-            "  [{}] ingested nodes carrying this namespace in their id: {} of {}",
-            ns,
-            ingested - unqualified.len(),
-            ingested
-        );
-        if !unqualified.is_empty() {
-            println!(
-                "    {} predate namespace qualification. They resolve, but the next",
-                unqualified.len()
-            );
-            println!("    project ingesting a shared path takes them.");
-            for id in unqualified.iter().take(3) {
-                println!("      {}", id);
-            }
-            println!("    Migrate: neurostrata-mcp ingest <dir> {}", ns);
-            println!("    Backup first: re-ingest rewrites every id.");
-        }
-        println!(
-            "  [{}] declared targets that need the older absolute form resolved: {}",
-            ns,
-            resolvable.len()
-        );
-        for target in resolvable.iter().take(3) {
-            println!("    {}", target);
-        }
-        println!(
-            "  [{}] declared targets that match nothing ingested: {}",
-            ns,
-            missing.len()
-        );
-        for target in missing.iter().take(3) {
-            println!("    {}", target);
-        }
-        println!(
-            "  [{}] memories never counted as read: {} of {}",
-            ns,
-            never_read,
-            memories.len()
-        );
-        if never_read == memories.len() && !memories.is_empty() {
-            println!(
-                "    Every one. Before the embedding decode was fixed, each retrieval tried to"
-            );
-            println!(
-                "    write an empty vector and was refused, so the Neural Gain Filter had nothing"
-            );
-            println!("    to rank by. Counts start rising again from the next search.");
-        }
-        // F11: surface enrichment_state and ontology_warnings from registry row.
-        for memory in &memories {
+            // F11: collect enrichment_state and ontology_warnings from a
+            // registry row in this same pass, never a second walk.
             if crate::registry::is_registry_row(&memory.payload.metadata) {
                 if let Some(es) = memory.payload.metadata.get("enrichment_state") {
-                    println!("  [{}] enrichment_state: {}", ns, es);
+                    enrichment.push(("enrichment_state".to_string(), es.to_string()));
                 }
                 if let Some(ow) = memory.payload.metadata.get("ontology_warnings") {
-                    println!("  [{}] ontology_warnings: {}", ns, ow);
+                    enrichment.push(("ontology_warnings".to_string(), ow.to_string()));
                 }
             }
         }
-        println!();
+
+        print!(
+            "{}",
+            render_doctor_namespace(&DoctorNamespaceReport {
+                ns,
+                memories: memories.len(),
+                ingested,
+                unqualified: &unqualified,
+                raw_declared: &raw_declared,
+                missing: &missing,
+                never_read,
+                enrichment: &enrichment,
+            })
+        );
     }
 
+    if skipped > 0 {
+        eprintln!("doctor: skipped {skipped} namespace(s); results are incomplete.");
+    }
+    doctor_outcome(namespaces.len(), skipped)
+}
+
+/// The doctor's exit outcome. A run where every namespace was skipped
+/// classified nothing: printing a warning and returning success would let a
+/// script treat an empty report as a clean bill of health (N-D1).
+fn doctor_outcome(namespaces: usize, skipped: usize) -> anyhow::Result<()> {
+    if namespaces > 0 && skipped == namespaces {
+        anyhow::bail!("doctor: every namespace was skipped; nothing could be classified");
+    }
     Ok(())
 }
 
@@ -2849,7 +4613,9 @@ async fn run_namespaces(read: &ReadSource) -> anyhow::Result<()> {
 }
 
 async fn run_list(read: &ReadSource, namespace: &str) -> anyhow::Result<()> {
-    let results: Vec<SearchResult> = read.list(namespace).await?;
+    // A plain listing is unpinned by construction: superseded history may be
+    // among the rows, which is why it is only used for display and counts.
+    let results = read.list(namespace).await?.into_rows();
     println!(
         "Found {} memories in namespace '{}':\n",
         results.len(),
@@ -2871,8 +4637,471 @@ async fn run_list(read: &ReadSource, namespace: &str) -> anyhow::Result<()> {
 }
 
 #[cfg(test)]
+#[allow(clippy::await_holding_lock)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn whitespace_equivalent_versions_share_one_train_lock() {
+        let normalized = |raw: &str| crate::learning::trainer::normalize_version(raw);
+        let first = train_lock_for(&normalized("  v1  "));
+        let second = train_lock_for(&normalized("v1"));
+        let other = train_lock_for(&normalized("v2"));
+        assert!(Arc::ptr_eq(&first, &second));
+        assert!(!Arc::ptr_eq(&first, &other));
+    }
+
+    #[test]
+    fn fallback_read_only_command_census_is_explicit() {
+        assert!(fallback_read_only_command(&Commands::Namespaces));
+        assert!(fallback_read_only_command(&Commands::Doctor {
+            namespace: None
+        }));
+        assert!(fallback_read_only_command(&Commands::List {
+            namespace: "NeuroStrata".to_string()
+        }));
+        // A command that writes must still be allowed to open (and create)
+        // the store; only read/report arms take the #390 guard.
+        assert!(!fallback_read_only_command(&Commands::Status));
+    }
+
+    /// F0451: a report detail is flattened to one display line: control
+    /// characters and U+2028/U+2029 line/paragraph separators become spaces.
+    #[test]
+    fn migrate_taxonomy_detail_display_flattens_line_separators() {
+        assert_eq!(
+            flatten_detail_for_display("a\u{2028}b\u{2029}c\nd\re\tf"),
+            "a b c d e f"
+        );
+        assert_eq!(flatten_detail_for_display("plain detail"), "plain detail");
+    }
+
+    /// F0456: a pure conflict is reported, not a nonzero exit; any hard
+    /// failure dominates and exits nonzero.
+    #[test]
+    fn migrate_taxonomy_outcome_reports_conflicts_without_failing() {
+        use crate::rdf::taxonomy::LegacyTaxonomyMigrationSummary;
+        let summary = |conflicts, failed| LegacyTaxonomyMigrationSummary {
+            conflicts,
+            failed,
+            ..Default::default()
+        };
+        assert_eq!(migrate_taxonomy_outcome(&summary(0, 0)), Ok(None));
+        assert_eq!(
+            migrate_taxonomy_outcome(&summary(2, 0)),
+            Ok(Some(
+                "taxonomy id migration completed with conflicts (review details above); no hard failures"
+            ))
+        );
+        assert_eq!(
+            migrate_taxonomy_outcome(&summary(0, 1)),
+            Err("taxonomy id migration completed with failures")
+        );
+        assert_eq!(
+            migrate_taxonomy_outcome(&summary(2, 1)),
+            Err("taxonomy id migration completed with failures")
+        );
+    }
+
+    /// F0456: a real read-only conflict run (duplicate legacy rows competing
+    /// for one canonical id) returns Ok from the CLI entry point instead of
+    /// bailing, leaving both rows untouched for review.
+    #[tokio::test]
+    async fn run_migrate_taxonomy_ids_succeeds_on_a_pure_conflict() {
+        use crate::traits::VectorStore as _;
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let store = crate::store::ladybug::LadybugStore::for_testing(tmp.path().join("db"), 4)
+            .expect("store");
+        let ns = "team.proj";
+        store.init(ns).await.expect("init");
+        for id in ["thesis-team~2eproj--v1", "thesis-v1"] {
+            let metadata = serde_json::json!({"thesis_version": 1, "valid_from": 0});
+            let query = format!(
+                "CREATE (:Memory {{id: '{}', namespace: '{}', content: 'seeded thesis', user_id: 'alice', memory_type: 'thesis', agent_name: '', location: '', location_lines: '', metadata: '{}'}})",
+                crate::store::ladybug::escape_ladybug_string(id),
+                crate::store::ladybug::escape_ladybug_string(ns),
+                crate::store::ladybug::escape_ladybug_string(&metadata.to_string()),
+            );
+            store
+                .with_conn(move |conn| {
+                    conn.query(&query)?;
+                    Ok(())
+                })
+                .await
+                .expect("seed the legacy thesis row");
+        }
+        run_migrate_taxonomy_ids(Arc::new(store), Some(ns), false)
+            .await
+            .expect("pure conflicts are reported, not fatal");
+    }
+
+    /// The dry-run arm must refuse a reserved destination before it reads any
+    /// directory. The path below deliberately does not exist: with the guard
+    /// after the walk, `dry_run_directory` would treat the missing root as an
+    /// empty tree and return a report instead of the reserved-destination
+    /// error (issue #417).
+    #[tokio::test]
+    async fn cli_ingest_dry_run_refuses_reserved_destination_before_reading_the_tree() {
+        let missing = std::env::temp_dir().join(format!(
+            "ns-dry-run-reserved-missing-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let missing_str = missing.to_str().expect("utf-8 path");
+
+        // Inject the tree walk so an actual probe is observable: the missing
+        // directory alone would stay missing even if the walk ran first.
+        let probed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let probe_flag = probed.clone();
+        let error = run_ingest_dry_run_with(
+            "  __NEUROSTRATA_INGEST_STAGE__probe ",
+            missing_str,
+            None,
+            "estimate",
+            move |_, _, _| {
+                probe_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                async { Ok(String::new()) }
+            },
+        )
+        .await
+        .expect_err("a reserved destination is refused");
+
+        assert!(
+            error
+                .to_string()
+                .contains("ingest destination uses the reserved internal staging namespace"),
+            "the refusal names the reserved staging namespace: {error}"
+        );
+        assert!(
+            !probed.load(std::sync::atomic::Ordering::SeqCst),
+            "the refusal must happen before the dry-run tree walk is invoked"
+        );
+        assert!(
+            !missing.exists(),
+            "the refusal happens before the dry-run walk touches the tree"
+        );
+    }
+
+    /// The `action` and `scenario` examples in the CLI reference parse as
+    /// written: optional `[...]` parts left out, each `<placeholder>` one
+    /// word. A changed argument order breaks this test, not the reader.
+    #[test]
+    fn the_cli_reference_action_and_scenario_examples_parse() {
+        let doc = include_str!("../docs/features-api/cli-reference.md");
+        // One word (`1`) per `<placeholder>`; optional `[...]` parts left out, or
+        // kept so a renamed flag fails too.
+        let argv = |line: &str, optional: bool| {
+            let (mut out, mut depth, mut placeholder) = (String::new(), 0, false);
+            for c in line.chars() {
+                match c {
+                    '[' => depth += 1,
+                    ']' => depth -= 1,
+                    _ if depth > 0 && !optional => {}
+                    '<' => {
+                        placeholder = true;
+                        // A digit reads as a number and as text.
+                        out.push('1');
+                    }
+                    '>' => placeholder = false,
+                    '\'' => {}
+                    _ if placeholder => {}
+                    _ => out.push(c),
+                }
+            }
+            out
+        };
+        let mut checked = 0;
+        for line in doc.lines() {
+            let line = line.split("  #").next().unwrap_or_default().trim();
+            let ours = line.starts_with("neurostrata-mcp action ")
+                || line.starts_with("neurostrata-mcp scenario ");
+            if !ours || line.ends_with('\\') {
+                continue;
+            }
+            for optional in [false, true] {
+                let words = argv(line, optional);
+                let words: Vec<&str> = words.split_whitespace().collect();
+                if let Err(e) = Cli::try_parse_from(&words) {
+                    panic!("{line} (optional parts: {optional})\n{e}");
+                }
+            }
+            checked += 1;
+        }
+        assert!(checked >= 12, "only {checked} examples found");
+    }
+
+    #[test]
+    fn fallback_read_only_command_splits_insights_taxonomy_and_export_variants() {
+        let parsed = |argv: &[&str]| -> Commands {
+            let cli = Cli::try_parse_from(argv).expect("valid CLI surface");
+            cli.command.expect("a command")
+        };
+
+        // Read arms: no store is minted, so a fresh install answers without
+        // creating a bare ladybug.db (#390). export-graph only writes a file.
+        for argv in [
+            &["neurostrata-mcp", "insights", "ns"][..],
+            &["neurostrata-mcp", "insights", "ns", "series"][..],
+            &["neurostrata-mcp", "taxonomy", "tree", "ns"][..],
+            &["neurostrata-mcp", "taxonomy", "briefing", "ns"][..],
+            &[
+                "neurostrata-mcp",
+                "taxonomy",
+                "compare",
+                "ns",
+                "--slugs",
+                "a,b",
+            ][..],
+            &["neurostrata-mcp", "taxonomy", "gaps", "ns"][..],
+            &["neurostrata-mcp", "taxonomy", "advise", "ns"][..],
+            &["neurostrata-mcp", "export-graph"][..],
+        ] {
+            let cmd = parsed(argv);
+            assert!(
+                fallback_read_only_command(&cmd),
+                "expected read-only fallback for {argv:?}"
+            );
+        }
+
+        // Write arms must open (and, on a fresh path, create) the store so the
+        // mutation is applied. A false "read" answer claims success without
+        // doing the work.
+        for argv in [
+            &["neurostrata-mcp", "insights", "ns", "define"][..],
+            &["neurostrata-mcp", "insights", "ns", "remove"][..],
+            &["neurostrata-mcp", "taxonomy", "set-thesis", "ns"][..],
+            &["neurostrata-mcp", "taxonomy", "upsert-concept", "ns"][..],
+        ] {
+            let cmd = parsed(argv);
+            assert!(
+                !fallback_read_only_command(&cmd),
+                "expected write fallback for {argv:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn fallback_read_only_command_includes_ontology_catalog_reads_only() {
+        let parsed = |argv: &[&str]| -> Commands {
+            let cli = Cli::try_parse_from(argv).expect("valid CLI surface");
+            cli.command.expect("a command")
+        };
+        for argv in [
+            &["neurostrata-mcp", "ontology-catalog", "status", "ns"][..],
+            &["neurostrata-mcp", "ontology-catalog", "verify", "ns"][..],
+            &["neurostrata-mcp", "ontology-catalog", "graphs", "ns"][..],
+        ] {
+            let cmd = parsed(argv);
+            assert!(
+                fallback_read_only_command(&cmd),
+                "expected read-only fallback for {argv:?}"
+            );
+        }
+        // Explicit project is the one catalog action that mutates: it must
+        // open the store so the write is actually applied.
+        assert!(!fallback_read_only_command(&parsed(&[
+            "neurostrata-mcp",
+            "ontology-catalog",
+            "project",
+            "ns"
+        ])));
+    }
+
+    #[tokio::test]
+    async fn ontology_catalog_status_verify_graphs_do_not_mint_ladybug_db() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let db = dir.path().join("ladybug.db");
+        let parsed = |argv: &[&str]| -> Commands {
+            let cli = Cli::try_parse_from(argv).expect("valid CLI surface");
+            cli.command.expect("a command")
+        };
+        for argv in [
+            &["neurostrata-mcp", "ontology-catalog", "status", "ns"][..],
+            &["neurostrata-mcp", "ontology-catalog", "verify", "ns"][..],
+            &["neurostrata-mcp", "ontology-catalog", "graphs", "ns"][..],
+        ] {
+            let cmd = parsed(argv);
+            assert!(
+                answers_without_opening_store(&db, &cmd),
+                "a fresh path must answer {argv:?} without opening the store"
+            );
+            assert!(
+                !store_path_present(&db),
+                "no catalog read may mint a bare ladybug.db"
+            );
+        }
+        assert!(
+            !db.exists(),
+            "the read fallback leaves the database path absent"
+        );
+        assert!(
+            !answers_without_opening_store(
+                &db,
+                &parsed(&["neurostrata-mcp", "ontology-catalog", "project", "ns"])
+            ),
+            "project is a mutation: it must open (and may create) the store"
+        );
+    }
+
+    #[tokio::test]
+    async fn direct_report_on_absent_store_creates_no_store_file() {
+        let root = std::env::temp_dir().join(format!("ns-gate-absent-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).expect("create fixture root");
+        let db = root.join("ladybug.db");
+        let config: Config = serde_json::from_value(serde_json::json!({
+            "db_path": db.to_string_lossy()
+        }))
+        .expect("minimal config with only a db path");
+        assert!(!store_path_present(&db));
+        let report = direct_report(&config, "NeuroStrata", None)
+            .await
+            .expect("a fresh install has no tasks to judge");
+        assert!(report.ok(), "an empty store yields a passing gate report");
+        assert!(
+            !store_path_present(&db),
+            "#390: the metadata-only gate must not mint a bare store file"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A valid config with no database yet and no usable embedder: the CLI's
+    /// direct root registry must NOT mint a bare store, which would void the
+    /// pending setup-time model choice before it is ever offered (#390).
+    #[tokio::test]
+    async fn cli_root_registry_refuses_a_pristine_store_without_an_embedder() {
+        let _model_env = crate::model_choice::model_env_test_lock().await;
+        let _env = crate::daemon::project_root_env_test_lock();
+        let _home = crate::rebac::tests::HomeGuard::empty();
+        let _model = crate::rebac::tests::EnvGuard::unset("NEUROSTRATA_MODEL");
+        let _key = crate::rebac::tests::EnvGuard::unset("NS_TEST_MISSING_KEY");
+        let root =
+            std::env::temp_dir().join(format!("ns-cli-root-registry-{}", uuid::Uuid::new_v4()));
+        let config_dir = _home.home().join(".config").join("neurostrata");
+        std::fs::create_dir_all(&config_dir).unwrap();
+        // A remote model with no API key makes build_embedder fail fast; the
+        // registry still needs only the configured dimensions.
+        std::fs::write(
+            config_dir.join("embedders.json"),
+            r#"[{"model_name":"TestRemote","dimensions":4,"base_url":"http://127.0.0.1:1/mcp","api_key_env":"NS_TEST_MISSING_KEY"}]"#,
+        )
+        .unwrap();
+        let db = root.join("db").join("ladybug.db");
+        std::fs::create_dir_all(db.parent().unwrap()).unwrap();
+        _home.publish_config(&serde_json::json!({ "db_path": db.to_string_lossy() }).to_string());
+        assert_eq!(
+            crate::config::Config::default_path().unwrap(),
+            config_dir.join("config.json"),
+            "config resolution must read the isolated home"
+        );
+        _home.assert_isolated();
+        let err = match open_cli_root_registry(DaemonProbe::Absent).await {
+            Ok(_) => panic!("#390: a pristine store with no embedder must not be minted"),
+            Err(e) => e,
+        };
+        assert!(
+            err.contains("complete setup before writing root markers"),
+            "{err}"
+        );
+        assert!(
+            !store_path_present(&db),
+            "#390: the refused open left no bare store file"
+        );
+    }
+
+    /// `#212a`: the staging step creates its destination exclusively and
+    /// refuses a symlink there rather than writing through it.
+    #[cfg(unix)]
+    #[test]
+    fn stage_snapshot_member_refuses_a_symlinked_destination() {
+        let root = std::env::temp_dir().join(format!("mcp-stage-symlink-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let from = root.join("member");
+        std::fs::write(&from, b"store-bytes").unwrap();
+        let victim = root.join("victim");
+        std::fs::write(&victim, b"untouched").unwrap();
+        let stage = root.join("member-0");
+        std::os::unix::fs::symlink(&victim, &stage).unwrap();
+
+        let err = stage_snapshot_member(&from, &stage)
+            .expect_err("a symlinked stage destination is refused");
+        assert!(
+            err.to_string().contains("symlink"),
+            "the refusal names the symlink: {err}"
+        );
+        assert_eq!(
+            std::fs::read(&victim).unwrap(),
+            b"untouched",
+            "nothing is written through the rejected link"
+        );
+        assert!(
+            std::fs::symlink_metadata(&stage)
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "the refused entry is left in place, not unlinked"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Every entry in `parent` named like a staging directory for
+    /// `target_name` (`.<name>.restore-*`).
+    fn restore_stage_leftovers(
+        parent: &std::path::Path,
+        target_name: &str,
+    ) -> Vec<std::path::PathBuf> {
+        let prefix = format!(".{target_name}.restore-");
+        std::fs::read_dir(parent)
+            .map(|entries| {
+                entries
+                    .flatten()
+                    .map(|entry| entry.path())
+                    .filter(|path| {
+                        path.file_name()
+                            .map(|name| name.to_string_lossy().starts_with(&prefix))
+                            .unwrap_or(false)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// `#212a` review finding: a refused restore must not delete a foreign
+    /// entry at a stage path. Staging now lives inside a private directory, so
+    /// a link planted at the old sibling path is neither followed nor removed.
+    #[cfg(unix)]
+    #[test]
+    fn restore_copy_leaves_a_foreign_stage_symlink_alone() {
+        let root = std::env::temp_dir().join(format!("mcp-restore-foreign-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let snapshot = root.join("snapshot");
+        std::fs::create_dir_all(&snapshot).unwrap();
+        std::fs::write(snapshot.join("ladybug.store"), b"store-bytes").unwrap();
+        // A directory where the WAL companion belongs fails the staging step.
+        std::fs::create_dir_all(snapshot.join("ladybug.store.wal")).unwrap();
+
+        let target = root.join("restored");
+        let victim = root.join("victim");
+        std::fs::write(&victim, b"untouched").unwrap();
+        let foreign = root.join(format!(".restored.restore-{}-foreign", std::process::id()));
+        std::os::unix::fs::symlink(&victim, &foreign).unwrap();
+
+        let _ = copy_snapshot_into_place(&snapshot, &target)
+            .expect_err("the WAL member is a directory");
+        assert!(
+            std::fs::symlink_metadata(&foreign)
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "a foreign entry at the legacy stage path survives the failed restore"
+        );
+        assert_eq!(
+            std::fs::read(&victim).unwrap(),
+            b"untouched",
+            "the foreign link's target is never written"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
     #[test]
     fn copy_snapshot_into_place_is_failure_atomic_and_cleans_up_on_error() {
@@ -2903,16 +5132,8 @@ mod tests {
             "no staged WAL survives a failed companion copy"
         );
         assert!(
-            !root
-                .join(format!("restored.restore-tmp-{}", std::process::id()))
-                .exists(),
-            "the staged store copy is removed on failure"
-        );
-        assert!(
-            !root
-                .join(format!("restored.wal.restore-tmp-{}", std::process::id()))
-                .exists(),
-            "the staged WAL copy is removed on failure"
+            restore_stage_leftovers(&root, "restored").is_empty(),
+            "the private staging directory is removed on failure"
         );
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -2956,6 +5177,1572 @@ mod tests {
             "the staged store copy is removed on refusal"
         );
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// N-D1: a fully-skipped doctor run is an error, not a success.
+    #[test]
+    fn a_fully_skipped_doctor_run_is_an_error() {
+        assert!(doctor_outcome(2, 2).is_err());
+        assert!(doctor_outcome(2, 1).is_ok());
+        assert!(doctor_outcome(0, 0).is_ok());
+    }
+
+    /// P2-8: the doctor's call site skips a namespace whose daemon reply does
+    /// not carry the live generation set, and classifies a healthy one.
+    #[test]
+    fn a_daemon_reply_without_generations_skips_the_doctor_namespace() {
+        let missing = serde_json::json!({ "rows": [] });
+        assert!(
+            doctor_pin_outcome("ns", pinned_generations_from_daemon_list("ns", &missing)).is_none(),
+            "a reply without active_generations must skip, never classify unpinned"
+        );
+
+        let healthy = serde_json::json!({ "rows": [], "active_generations": [3] });
+        let pinned = doctor_pin_outcome("ns", pinned_generations_from_daemon_list("ns", &healthy))
+            .expect("a healthy reply is classified");
+        assert_eq!(pinned, std::collections::HashSet::from([3]));
+        let targets = crate::diagnostic::classify::classify_namespace_targets("ns", &[], &pinned);
+        assert!(targets.raw_declared_targets.is_empty());
+    }
+
+    /// P3-5: the doctor report is rendered on its own, so its exact shape is
+    /// golden-checked here instead of only existing on the CLI's stdout.
+    #[test]
+    fn the_doctor_namespace_report_is_stable() {
+        let unqualified = vec!["bare-id".to_string()];
+        let raw_declared = vec!["/raw/target".to_string()];
+        let missing = vec!["/missing/target".to_string()];
+        let enrichment = vec![("enrichment_state".to_string(), "complete".to_string())];
+        let rendered = render_doctor_namespace(&DoctorNamespaceReport {
+            ns: "ns",
+            memories: 2,
+            ingested: 2,
+            unqualified: &unqualified,
+            raw_declared: &raw_declared,
+            missing: &missing,
+            never_read: 2,
+            enrichment: &enrichment,
+        });
+        let expected = "\
+[ns] 2 memories
+  [ns] ingested nodes carrying this namespace in their id: 1 of 2
+    1 predate namespace qualification. They resolve, but the next
+    project ingesting a shared path takes them.
+      bare-id
+    Migrate: neurostrata-mcp ingest <dir> ns
+    Backup first: re-ingest rewrites every id.
+  [ns] declared targets that need the older absolute form resolved: 1
+    /raw/target
+  [ns] declared targets that match nothing ingested: 1
+    /missing/target
+  [ns] memories never counted as read: 2 of 2
+    Every one. Before the embedding decode was fixed, each retrieval tried to
+    write an empty vector and was refused, so the Neural Gain Filter had nothing
+    to rank by. Counts start rising again from the next search.
+  [ns] enrichment_state: complete
+
+";
+        assert_eq!(rendered, expected);
+    }
+
+    /// P3-2: no entropy source fails closed; a predictable clock^pid nonce is
+    /// never used for a stage directory name.
+    #[test]
+    fn a_restore_stage_nonce_fails_closed_without_entropy() {
+        let err = restore_stage_nonce_with(|_| None).expect_err("no fallback nonce");
+        assert!(err.to_string().contains("entropy"), "{err}");
+        let nonce = restore_stage_nonce_with(|bytes| {
+            bytes.copy_from_slice(&7u64.to_le_bytes());
+            Some(())
+        })
+        .expect("a drawn nonce");
+        assert_eq!(nonce, 7);
+    }
+
+    #[test]
+    fn copy_snapshot_into_place_leaves_a_foreign_stage_directory_alone() {
+        // A directory already sitting at a staging-shaped path is not ours
+        // by construction: it carries no creator marker, so the sweep leaves
+        // it (and its contents) exactly as found, and the restore simply uses
+        // a different random stage name instead of being wedged by it (J-3,
+        // J-4, J-5, J-7).
+        let root =
+            std::env::temp_dir().join(format!("mcp-restore-stage-dir-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let snapshot = root.join("snapshot");
+        std::fs::create_dir_all(&snapshot).unwrap();
+        std::fs::write(snapshot.join("ladybug.store"), b"store-bytes").unwrap();
+
+        let target = root.join("restored");
+        let stage_dir = root.join(format!(".restored.restore-{}-planted", std::process::id()));
+        std::fs::create_dir_all(&stage_dir).unwrap();
+        let foreign = stage_dir.join("foreign.txt");
+        std::fs::write(&foreign, b"not yours").unwrap();
+
+        copy_snapshot_into_place(&snapshot, &target)
+            .expect("a planted staging-shaped directory does not wedge the restore");
+        assert_eq!(
+            std::fs::read(&foreign).unwrap(),
+            b"not yours",
+            "the foreign file inside the planted directory survives untouched"
+        );
+        assert!(
+            target.exists(),
+            "the restore succeeds despite the planted directory"
+        );
+        assert!(
+            restore_stage_leftovers(&root, "restored")
+                .iter()
+                .all(|path| path == &stage_dir),
+            "the restore's own staging directory is cleaned up, the planted one remains"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn copy_snapshot_into_place_refuses_a_symlinked_stage_path() {
+        // #212a review finding (Codex P1): a symlink at the staging
+        // path is a pre-existing entry too. `Path::exists` follows the
+        // link, so the old code passed the path to `remove_dir_all`;
+        // the refusal must key on `symlink_metadata` and leave both
+        // the link and its target alone.
+        let root =
+            std::env::temp_dir().join(format!("mcp-restore-stage-link-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let snapshot = root.join("snapshot");
+        std::fs::create_dir_all(&snapshot).unwrap();
+        std::fs::write(snapshot.join("ladybug.store"), b"store-bytes").unwrap();
+
+        let target = root.join("restored");
+        let victim = root.join("victim");
+        std::fs::create_dir_all(&victim).unwrap();
+        std::fs::write(victim.join("precious.txt"), b"untouched").unwrap();
+        let stage_link = root.join(format!(".restored.restore-{}-planted", std::process::id()));
+        std::os::unix::fs::symlink(&victim, &stage_link).unwrap();
+
+        copy_snapshot_into_place(&snapshot, &target)
+            .expect("a planted staging-shaped symlink does not wedge the restore");
+        assert_eq!(
+            std::fs::read(victim.join("precious.txt")).unwrap(),
+            b"untouched",
+            "nothing is deleted through the planted link"
+        );
+        assert!(
+            std::fs::symlink_metadata(&stage_link)
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "the planted link is left in place, not unlinked"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn copy_snapshot_into_place_refuses_a_file_at_the_stage_path() {
+        // #212a review finding (Codex P1): a regular file at the
+        // staging path is refused with the same message, not passed
+        // to a deletion attempt that fails with a misleading error.
+        let root =
+            std::env::temp_dir().join(format!("mcp-restore-stage-file-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let snapshot = root.join("snapshot");
+        std::fs::create_dir_all(&snapshot).unwrap();
+        std::fs::write(snapshot.join("ladybug.store"), b"store-bytes").unwrap();
+
+        let target = root.join("restored");
+        let stage_file = root.join(format!(".restored.restore-{}-planted", std::process::id()));
+        std::fs::write(&stage_file, b"someone else's file").unwrap();
+
+        copy_snapshot_into_place(&snapshot, &target)
+            .expect("a planted staging-shaped file does not wedge the restore");
+        assert_eq!(
+            std::fs::read(&stage_file).unwrap(),
+            b"someone else's file",
+            "the planted file is left byte-identical"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn copy_snapshot_into_place_reclaims_a_dead_restores_stage_directory() {
+        // A crashed restore leaves its staging directory behind with the
+        // creator marker. A later restore must reclaim it (dead pid, our
+        // marker, only our entry shapes) instead of accumulating leftovers or
+        // refusing forever (J-3, J-5).
+        let root = std::env::temp_dir().join(format!("mcp-restore-reclaim-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let snapshot = root.join("snapshot");
+        std::fs::create_dir_all(&snapshot).unwrap();
+        std::fs::write(snapshot.join("ladybug.store"), b"store-bytes").unwrap();
+
+        let target = root.join("restored");
+        // pid 0 is never a live userspace process, so /proc/0 is absent.
+        let leftover = root.join(".restored.restore-0-deadbeef");
+        std::fs::create_dir_all(&leftover).unwrap();
+        std::fs::write(leftover.join("creator-pid"), b"0").unwrap();
+        std::fs::write(leftover.join("member-0"), b"partial copy").unwrap();
+
+        copy_snapshot_into_place(&snapshot, &target)
+            .expect("a dead restore's leftover does not wedge the next restore");
+        assert!(
+            !leftover.exists(),
+            "the dead restore's staging directory is reclaimed"
+        );
+        assert!(target.exists(), "the restore succeeds");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn dead_stage_reclaim_restores_the_only_copy_of_a_stashed_companion() {
+        let root =
+            std::env::temp_dir().join(format!("mcp-restore-reclaim-stash-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        let stage = root.join(".restored.restore-0-deadbeef");
+        std::fs::create_dir_all(&stage).unwrap();
+        std::fs::write(stage.join("creator-pid"), b"0").unwrap();
+        std::fs::write(stage.join("stash-0"), b"only-copy-wal").unwrap();
+
+        let reclaimed = reclaim_dead_stage_dir(&stage).expect("reclaim should not error");
+        assert!(
+            reclaimed,
+            "dead stage with sole-copy stash must be reclaimed"
+        );
+        assert!(!stage.exists(), "stage dir must be removed after recovery");
+        let wal = {
+            let mut os = root.join("restored").as_os_str().to_os_string();
+            os.push(".wal");
+            std::path::PathBuf::from(os)
+        };
+        assert_eq!(
+            std::fs::read(&wal).unwrap(),
+            b"only-copy-wal",
+            "the only copy of the stashed companion must be restored to its dest"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn dead_stage_reclaim_refuses_when_companion_dest_is_occupied() {
+        let root = std::env::temp_dir().join(format!(
+            "mcp-restore-reclaim-stash-occupied-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        let stage = root.join(".restored.restore-0-deadbeef");
+        std::fs::create_dir_all(&stage).unwrap();
+        std::fs::write(stage.join("creator-pid"), b"0").unwrap();
+        std::fs::write(stage.join("stash-0"), b"only-copy-wal").unwrap();
+
+        let wal = {
+            let mut os = root.join("restored").as_os_str().to_os_string();
+            os.push(".wal");
+            std::path::PathBuf::from(os)
+        };
+        std::fs::write(&wal, b"newer-wal").unwrap();
+
+        let reclaimed = reclaim_dead_stage_dir(&stage).expect("reclaim should not error");
+        assert!(
+            !reclaimed,
+            "must not reclaim when a companion dest already exists"
+        );
+        assert!(stage.exists(), "stage dir must remain for manual recovery");
+        assert_eq!(
+            std::fs::read(stage.join("stash-0")).unwrap(),
+            b"only-copy-wal",
+            "stash bytes must remain intact"
+        );
+        assert_eq!(
+            std::fs::read(&wal).unwrap(),
+            b"newer-wal",
+            "existing dest must not be overwritten"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn dead_stage_reclaim_refuses_an_unknown_stash_index() {
+        let root = std::env::temp_dir().join(format!(
+            "mcp-restore-reclaim-stash-badidx-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        let stage = root.join(".restored.restore-0-deadbeef");
+        std::fs::create_dir_all(&stage).unwrap();
+        std::fs::write(stage.join("creator-pid"), b"0").unwrap();
+        std::fs::write(stage.join("stash-99"), b"unknown").unwrap();
+
+        let reclaimed = reclaim_dead_stage_dir(&stage).expect("reclaim should not error");
+        assert!(
+            !reclaimed,
+            "must not reclaim when stash index is out of range"
+        );
+        assert!(stage.exists(), "stage dir must remain intact");
+        assert_eq!(
+            std::fs::read(stage.join("stash-99")).unwrap(),
+            b"unknown",
+            "unknown stash must not be deleted"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn rollback_helper_removes_an_unchanged_installed_member() {
+        let root =
+            std::env::temp_dir().join(format!("mcp-restore-rollback-ours-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        let stage = root.join("stage");
+        std::fs::create_dir_all(&stage).unwrap();
+        let dest = root.join("dest");
+        std::fs::write(&dest, b"ours").unwrap();
+        let meta = std::fs::symlink_metadata(&dest).unwrap();
+        assert!(
+            remove_installed_member_if_ours(&dest, Some(&meta), None, &stage, 0),
+            "an unchanged installed member is ours to remove"
+        );
+        assert!(
+            !dest.exists(),
+            "unchanged installed member must be removed on rollback"
+        );
+        assert!(
+            !stage.join("discard-0").exists(),
+            "a verified member must not be left in quarantine"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn rollback_helper_preserves_a_foreign_replacement() {
+        let root = std::env::temp_dir().join(format!(
+            "mcp-restore-rollback-foreign-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        let installed = root.join("installed");
+        std::fs::write(&installed, b"installed").unwrap();
+        let meta = std::fs::symlink_metadata(&installed).unwrap();
+
+        let stage = root.join("stage");
+        std::fs::create_dir_all(&stage).unwrap();
+        let dest = root.join("dest");
+        std::fs::write(&dest, b"foreign").unwrap();
+        // ensure dest is a different inode than the installed identity
+        let dest_meta = std::fs::symlink_metadata(&dest).unwrap();
+        assert!(
+            !same_staged_identity(&meta, &dest_meta),
+            "test setup must produce a different inode for the foreign replacement"
+        );
+
+        assert!(
+            !remove_installed_member_if_ours(&dest, Some(&meta), None, &stage, 0),
+            "a foreign replacement is not ours to remove"
+        );
+        assert_eq!(
+            std::fs::read(&dest).unwrap(),
+            b"foreign",
+            "foreign replacement must be preserved byte-identical"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn rollback_helper_treats_an_absent_dest_as_removed() {
+        let root = std::env::temp_dir().join(format!(
+            "mcp-restore-rollback-absent-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let stage = root.join("stage");
+        std::fs::create_dir_all(&stage).unwrap();
+        let identity = root.join("identity");
+        std::fs::write(&identity, b"ours").unwrap();
+        let meta = std::fs::symlink_metadata(&identity).unwrap();
+        let missing = root.join("missing");
+        assert!(
+            remove_installed_member_if_ours(&missing, Some(&meta), None, &stage, 0),
+            "an absent destination is already not ours"
+        );
+        assert!(!stage.join("discard-0").exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn rollback_helper_never_overwrites_an_earlier_quarantine() {
+        let root = std::env::temp_dir().join(format!(
+            "mcp-restore-rollback-discard-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let stage = root.join("stage");
+        std::fs::create_dir_all(&stage).unwrap();
+        let quarantined = stage.join("discard-0");
+        std::fs::write(&quarantined, b"first-foreign").unwrap();
+        let dest = root.join("dest");
+        std::fs::write(&dest, b"installed-ours").unwrap();
+        let meta = std::fs::symlink_metadata(&dest).unwrap();
+
+        assert!(
+            !remove_installed_member_if_ours(&dest, Some(&meta), None, &stage, 0),
+            "an occupied quarantine slot must refuse the removal"
+        );
+        assert_eq!(
+            std::fs::read(&quarantined).unwrap(),
+            b"first-foreign",
+            "the earlier quarantined foreign entry must never be overwritten"
+        );
+        assert_eq!(std::fs::read(&dest).unwrap(), b"installed-ours");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn restore_hooks_reach_the_commit_loop() {
+        let root =
+            std::env::temp_dir().join(format!("mcp-restore-hooks-reach-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let snapshot = root.join("snapshot");
+        std::fs::create_dir_all(&snapshot).unwrap();
+        std::fs::write(snapshot.join("ladybug.store"), b"store-bytes").unwrap();
+        std::fs::write(snapshot.join("ladybug.store.wal"), b"wal-bytes").unwrap();
+        let target = root.join("restored");
+
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorder = seen.clone();
+        restore_commit_hook::arm(&root, move |phase, index, _path| {
+            recorder
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push((phase.to_string(), index));
+        });
+        copy_snapshot_into_place(&snapshot, &target).expect("the restore should succeed");
+        restore_commit_hook::disarm(&root);
+
+        let seen = seen.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        for index in 0..2 {
+            assert!(
+                seen.contains(&("before_install".to_string(), index)),
+                "the install hook must fire for member {index}: {seen:?}"
+            );
+            assert!(
+                seen.contains(&("installed".to_string(), index)),
+                "the installed hook must fire for member {index}: {seen:?}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn dead_stage_reclaim_multi_stash_is_all_or_nothing() {
+        let root =
+            std::env::temp_dir().join(format!("mcp-restore-reclaim-multi-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        let stage = root.join(".restored.restore-0-deadbeef");
+        std::fs::create_dir_all(&stage).unwrap();
+        std::fs::write(stage.join("creator-pid"), b"0").unwrap();
+        std::fs::write(stage.join("stash-0"), b"zero-only-copy").unwrap();
+        std::fs::write(stage.join("stash-1"), b"one-only-copy").unwrap();
+
+        let wal0 = {
+            let mut os = root.join("restored").as_os_str().to_os_string();
+            os.push(RESTORE_COMPANION_SUFFIXES[0]);
+            std::path::PathBuf::from(os)
+        };
+        let wal1 = {
+            let mut os = root.join("restored").as_os_str().to_os_string();
+            os.push(RESTORE_COMPANION_SUFFIXES[1]);
+            std::path::PathBuf::from(os)
+        };
+        std::fs::write(&wal1, b"foreign").unwrap();
+
+        let reclaimed = reclaim_dead_stage_dir(&stage).expect("reclaim should not error");
+        assert!(!reclaimed, "a blocked stash must refuse the whole reclaim");
+        assert_eq!(
+            std::fs::read(stage.join("stash-0")).unwrap(),
+            b"zero-only-copy",
+            "an earlier stash must stay in the stage when a later one is blocked"
+        );
+        assert_eq!(
+            std::fs::read(stage.join("stash-1")).unwrap(),
+            b"one-only-copy"
+        );
+        assert!(
+            !wal0.exists(),
+            "the undo of an earlier reservation must leave the dest empty"
+        );
+        assert_eq!(std::fs::read(&wal1).unwrap(), b"foreign");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn dead_stage_reclaim_undo_pins_a_symlink_stash_without_following_it() {
+        // Codex P2: the undo opened the stash with `File::open`, following a
+        // symlink stash to its target. The reservation at the companion path
+        // is a hard link to the symlink itself, so comparing it against the
+        // target's inode rejected our own reservation and left the companion
+        // occupied. The identity must be pinned without following the link.
+        let root = std::env::temp_dir().join(format!(
+            "mcp-restore-reclaim-symlink-stash-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        let stage = root.join(".restored.restore-0-deadbeef");
+        std::fs::create_dir_all(&stage).unwrap();
+        std::fs::write(stage.join("creator-pid"), b"0").unwrap();
+        let link_target = root.join("stash-target");
+        std::fs::write(&link_target, b"target-bytes").unwrap();
+        std::os::unix::fs::symlink(&link_target, stage.join("stash-0")).unwrap();
+        std::fs::write(stage.join("stash-1"), b"one-only-copy").unwrap();
+
+        let wal0 = {
+            let mut os = root.join("restored").as_os_str().to_os_string();
+            os.push(RESTORE_COMPANION_SUFFIXES[0]);
+            std::path::PathBuf::from(os)
+        };
+        let wal1 = {
+            let mut os = root.join("restored").as_os_str().to_os_string();
+            os.push(RESTORE_COMPANION_SUFFIXES[1]);
+            std::path::PathBuf::from(os)
+        };
+        // Block the second reservation so the first one is undone.
+        std::fs::write(&wal1, b"foreign").unwrap();
+
+        let reclaimed = reclaim_dead_stage_dir(&stage).expect("reclaim should not error");
+        assert!(!reclaimed, "a blocked stash must refuse the whole reclaim");
+        assert!(
+            std::fs::symlink_metadata(&wal0).is_err(),
+            "the undo must remove the reservation it made for a symlink stash"
+        );
+        assert_eq!(
+            std::fs::read(&wal1).unwrap(),
+            b"foreign",
+            "a foreign companion is never overwritten"
+        );
+        assert!(
+            stage.join("stash-0").symlink_metadata().is_ok(),
+            "the stash keeps the only copy of the symlink"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn open_pinned_nofollow_pins_a_symlink_itself_on_windows() {
+        use std::os::windows::fs::MetadataExt;
+        let root =
+            std::env::temp_dir().join(format!("mcp-restore-nofollow-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let target = root.join("target");
+        std::fs::write(&target, b"target-bytes").unwrap();
+        let link = root.join("link");
+        std::os::windows::fs::symlink_file(&target, &link)
+            .expect("the Windows fixture must create a symlink");
+        let pinned = open_pinned_nofollow(&link).expect("the link opens as itself");
+        let pinned_meta = pinned.metadata().unwrap();
+        let link_meta = std::fs::symlink_metadata(&link).unwrap();
+        assert_ne!(
+            pinned_meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT,
+            0,
+            "the pinned handle must be the reparse point, not its target"
+        );
+        assert_eq!(
+            pinned_meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT,
+            link_meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT,
+            "the pinned identity must match symlink_metadata of the link"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn stage_cleanup_sort_puts_stashes_last() {
+        let mut names: Vec<std::ffi::OsString> = vec![
+            "stash-0".into(),
+            "member-0".into(),
+            "creator-pid".into(),
+            "stash-1".into(),
+            "member-1".into(),
+        ];
+        names.sort_by_key(|n| stage_cleanup_sort_key(n.as_os_str()));
+        let names: Vec<String> = names
+            .into_iter()
+            .map(|n| n.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            names,
+            vec!["member-0", "creator-pid", "member-1", "stash-0", "stash-1"]
+        );
+    }
+
+    /// P2-5: an entry swapped in after validation but before removal is
+    /// renamed back, never deleted -- the quarantine step makes the removal
+    /// identity-bound instead of check-then-unlink.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn dead_stage_reclaim_never_deletes_an_entry_swapped_in_after_validation() {
+        let root = std::env::temp_dir().join(format!(
+            "mcp-restore-reclaim-swap-window-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let stage = root.join(".restored.restore-0-deadbeef");
+        std::fs::create_dir_all(&stage).unwrap();
+        std::fs::write(stage.join("creator-pid"), b"0").unwrap();
+        std::fs::write(stage.join("member-0"), b"staged").unwrap();
+
+        let swapped = stage.join("member-0");
+        restore_commit_hook::arm(&stage, move |phase, _, path| {
+            if phase == "reclaim_before_quarantine" && path == swapped.as_path() {
+                std::fs::remove_file(path).unwrap();
+                std::fs::write(path, b"foreign").unwrap();
+            }
+        });
+        let reclaimed = reclaim_dead_stage_dir(&stage).expect("reclaim should not error");
+        restore_commit_hook::disarm(&stage);
+
+        assert!(!reclaimed, "a changed entry must stop the reclaim");
+        assert_eq!(
+            std::fs::read(stage.join("member-0")).unwrap(),
+            b"foreign",
+            "the swapped-in entry is renamed back, never deleted"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// P3-3: a stage whose marker write never landed is reclaimed after the
+    /// grace period, and a fresh marker-less one is left alone.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn dead_stage_reclaim_takes_a_markerless_dir_only_after_grace() {
+        let root = std::env::temp_dir().join(format!(
+            "mcp-restore-reclaim-markerless-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let stage = root.join(".restored.restore-0-deadbeef");
+        std::fs::create_dir_all(&stage).unwrap();
+        std::fs::write(stage.join("member-0"), b"staged").unwrap();
+
+        assert!(
+            !reclaim_dead_stage_dir(&stage).expect("fresh marker-less scan"),
+            "a fresh marker-less dir may be a live restore"
+        );
+        assert!(stage.exists());
+
+        let old = std::time::SystemTime::now()
+            - RESTORE_STAGE_MARKER_GRACE
+            - std::time::Duration::from_secs(60);
+        std::fs::File::open(&stage)
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+        assert!(
+            reclaim_dead_stage_dir(&stage).expect("old marker-less reclaim"),
+            "a marker-less dir older than the grace period is a crash leftover"
+        );
+        assert!(!stage.exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// P2-6: a crash between two renames is recovered from the journal --
+    /// the fully installed set is kept, a partial one is undone.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_crashed_commit_is_recovered_from_its_journal() {
+        let root =
+            std::env::temp_dir().join(format!("mcp-restore-journal-replay-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let target = root.join("restored");
+        std::fs::write(&target, b"store").unwrap();
+        let wal = {
+            let mut os = target.as_os_str().to_os_string();
+            os.push(".wal");
+            std::path::PathBuf::from(os)
+        };
+        std::fs::write(&wal, b"new-wal").unwrap();
+        let store_id = JournalIdentity::of(&std::fs::symlink_metadata(&target).unwrap());
+
+        // Every member recorded installed: the set is kept.
+        let stage = root.join(".restored.restore-0-deadbeef");
+        std::fs::create_dir_all(&stage).unwrap();
+        std::fs::write(stage.join("creator-pid"), b"0").unwrap();
+        std::fs::write(stage.join("stash-0"), b"old-wal").unwrap();
+        let wal_id = JournalIdentity::of(&std::fs::symlink_metadata(&wal).unwrap());
+        std::fs::write(
+            stage.join("commit-journal"),
+            format!(
+                "set 2\nm 0 0 {}\ni 0\nm 1 1 {}\ni 1\n",
+                store_id.encode(),
+                wal_id.encode()
+            ),
+        )
+        .unwrap();
+        assert!(
+            reclaim_dead_stage_dir(&stage).expect("journal replay"),
+            "a fully installed set is kept"
+        );
+        assert_eq!(std::fs::read(&target).unwrap(), b"store");
+        assert_eq!(std::fs::read(&wal).unwrap(), b"new-wal");
+        assert!(!stage.exists());
+
+        // The second rename never landed: the partial set is undone.
+        std::fs::remove_file(&wal).unwrap();
+        let stage = root.join(".restored.restore-0-feedface");
+        std::fs::create_dir_all(&stage).unwrap();
+        std::fs::write(stage.join("creator-pid"), b"0").unwrap();
+        std::fs::write(stage.join("stash-0"), b"old-wal").unwrap();
+        std::fs::write(stage.join("member-1"), b"staged-wal").unwrap();
+        let member_id =
+            JournalIdentity::of(&std::fs::symlink_metadata(stage.join("member-1")).unwrap());
+        std::fs::write(
+            stage.join("commit-journal"),
+            format!(
+                "set 2\nm 0 0 {}\ni 0\nm 1 1 {}\n",
+                store_id.encode(),
+                member_id.encode()
+            ),
+        )
+        .unwrap();
+        assert!(
+            reclaim_dead_stage_dir(&stage).expect("journal replay"),
+            "a partial set is undone"
+        );
+        assert!(!target.exists(), "the installed store is removed again");
+        assert_eq!(
+            std::fs::read(&wal).unwrap(),
+            b"old-wal",
+            "the stashed companion is put back"
+        );
+        assert!(!stage.exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn dead_stage_reclaim_releases_reservations_when_cleanup_changes() {
+        let root = std::env::temp_dir().join(format!(
+            "mcp-restore-reclaim-changed-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let stage = root.join(".restored.restore-0-deadbeef");
+        std::fs::create_dir_all(&stage).unwrap();
+        std::fs::write(stage.join("creator-pid"), b"0").unwrap();
+        std::fs::write(stage.join("stash-0"), b"only-copy").unwrap();
+        std::fs::write(stage.join("member-0"), b"staged").unwrap();
+        let wal0 = {
+            let mut os = root.join("restored").as_os_str().to_os_string();
+            os.push(RESTORE_COMPANION_SUFFIXES[0]);
+            std::path::PathBuf::from(os)
+        };
+
+        let swapped = stage.join("member-0");
+        restore_commit_hook::arm(&stage, move |phase, _, path| {
+            if phase == "reclaim_before_unlink" && path == swapped.as_path() {
+                // Same name, different inode: cleanup must notice and stop.
+                std::fs::remove_file(path).unwrap();
+                std::fs::write(path, b"swapped").unwrap();
+            }
+        });
+        let reclaimed = reclaim_dead_stage_dir(&stage).expect("reclaim should not error");
+        restore_commit_hook::disarm(&stage);
+
+        assert!(!reclaimed, "a changed stage must not be reclaimed");
+        assert!(
+            !wal0.exists(),
+            "the reservation must be released when cleanup stops"
+        );
+        assert_eq!(std::fs::read(stage.join("stash-0")).unwrap(), b"only-copy");
+        assert_eq!(std::fs::read(stage.join("member-0")).unwrap(), b"swapped");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn dead_stage_reclaim_self_heals_a_crashed_reservation() {
+        let root = std::env::temp_dir().join(format!(
+            "mcp-restore-reclaim-crash-reserved-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        let stage = root.join(".restored.restore-0-deadbeef");
+        std::fs::create_dir_all(&stage).unwrap();
+        std::fs::write(stage.join("creator-pid"), b"0").unwrap();
+        std::fs::write(stage.join("stash-0"), b"only-copy").unwrap();
+
+        let wal0 = {
+            let mut os = root.join("restored").as_os_str().to_os_string();
+            os.push(RESTORE_COMPANION_SUFFIXES[0]);
+            std::path::PathBuf::from(os)
+        };
+        // Simulate crash after reservation hard_link but before cleanup.
+        std::fs::hard_link(stage.join("stash-0"), &wal0).unwrap();
+
+        let reclaimed = reclaim_dead_stage_dir(&stage).expect("reclaim should not error");
+        assert!(reclaimed, "a crashed reservation should be self-healed");
+        assert_eq!(std::fs::read(&wal0).unwrap(), b"only-copy");
+        assert!(!stage.exists(), "stage should be removed after self-heal");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn dead_stage_reclaim_preserves_sole_copy_when_stash_missing_before_undo() {
+        let root = std::env::temp_dir().join(format!(
+            "mcp-restore-reclaim-missing-stash-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let stage = root.join(".restored.restore-0-deadbeef");
+        std::fs::create_dir_all(&stage).unwrap();
+        std::fs::write(stage.join("creator-pid"), b"0").unwrap();
+        std::fs::write(stage.join("stash-0"), b"only-copy").unwrap();
+        std::fs::write(stage.join("member-0"), b"staged").unwrap();
+        let wal0 = {
+            let mut os = root.join("restored").as_os_str().to_os_string();
+            os.push(RESTORE_COMPANION_SUFFIXES[0]);
+            std::path::PathBuf::from(os)
+        };
+
+        let stash0 = stage.join("stash-0");
+        restore_commit_hook::arm(&stage, move |phase, _pos, path| {
+            if phase == "reclaim_before_unlink" && path == stash0.as_path() {
+                // Simulate crash window: stash already gone, then validation fails.
+                std::fs::remove_file(path).unwrap();
+            }
+        });
+        let reclaimed = reclaim_dead_stage_dir(&stage).expect("reclaim should not error");
+        restore_commit_hook::disarm(&stage);
+
+        assert!(!reclaimed, "missing stash must fail closed");
+        assert_eq!(
+            std::fs::read(&wal0).unwrap(),
+            b"only-copy",
+            "destination hard link is the sole remaining copy and must be preserved"
+        );
+        assert!(
+            !stage.join("stash-0").exists(),
+            "stash was already gone in the simulated crash window"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn dead_stage_reclaim_preserves_all_companions_when_multi_stash_missing_before_undo() {
+        let root = std::env::temp_dir().join(format!(
+            "mcp-restore-reclaim-multi-missing-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let stage = root.join(".restored.restore-0-deadbeef");
+        std::fs::create_dir_all(&stage).unwrap();
+        std::fs::write(stage.join("creator-pid"), b"0").unwrap();
+        std::fs::write(stage.join("stash-0"), b"copy-0").unwrap();
+        std::fs::write(stage.join("stash-1"), b"copy-1").unwrap();
+        std::fs::write(stage.join("member-0"), b"staged").unwrap();
+        let wal0 = {
+            let mut os = root.join("restored").as_os_str().to_os_string();
+            os.push(RESTORE_COMPANION_SUFFIXES[0]);
+            std::path::PathBuf::from(os)
+        };
+        let wal1 = {
+            let mut os = root.join("restored").as_os_str().to_os_string();
+            os.push(RESTORE_COMPANION_SUFFIXES[1]);
+            std::path::PathBuf::from(os)
+        };
+
+        let stash_seen = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        restore_commit_hook::arm(&stage, move |phase, _pos, path| {
+            if phase != "reclaim_before_unlink" {
+                return;
+            }
+            let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            if !name.starts_with("stash-") {
+                return;
+            }
+            let seen = stash_seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if seen == 1 {
+                // First stash was already unlinked by normal cleanup; delete the
+                // second stash to force the missing-stash undo path with both gone.
+                let _ = std::fs::remove_file(path);
+            }
+        });
+        let reclaimed = reclaim_dead_stage_dir(&stage).expect("reclaim should not error");
+        restore_commit_hook::disarm(&stage);
+
+        assert!(!reclaimed, "missing stash must fail closed");
+        assert_eq!(
+            std::fs::read(&wal0).unwrap(),
+            b"copy-0",
+            "stash-0 sole copy preserved"
+        );
+        assert_eq!(
+            std::fs::read(&wal1).unwrap(),
+            b"copy-1",
+            "stash-1 sole copy preserved"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn dead_stage_reclaim_preserves_foreign_dest_when_stash_missing_before_undo() {
+        let root = std::env::temp_dir().join(format!(
+            "mcp-restore-reclaim-foreign-missing-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let stage = root.join(".restored.restore-0-deadbeef");
+        std::fs::create_dir_all(&stage).unwrap();
+        std::fs::write(stage.join("creator-pid"), b"0").unwrap();
+        std::fs::write(stage.join("stash-0"), b"only-copy").unwrap();
+        std::fs::write(stage.join("member-0"), b"staged").unwrap();
+        let wal0 = {
+            let mut os = root.join("restored").as_os_str().to_os_string();
+            os.push(RESTORE_COMPANION_SUFFIXES[0]);
+            std::path::PathBuf::from(os)
+        };
+
+        let stash0 = stage.join("stash-0");
+        let foreign = wal0.clone();
+        restore_commit_hook::arm(&stage, move |phase, _pos, path| {
+            if phase == "reclaim_before_unlink" && path == stash0.as_path() {
+                // Replace destination with foreign content, then remove stash so
+                // undo takes the missing-stash path.
+                std::fs::remove_file(&foreign).unwrap();
+                std::fs::write(&foreign, b"foreign").unwrap();
+                std::fs::remove_file(path).unwrap();
+            }
+        });
+        let reclaimed = reclaim_dead_stage_dir(&stage).expect("reclaim should not error");
+        restore_commit_hook::disarm(&stage);
+
+        assert!(!reclaimed, "missing stash must fail closed");
+        assert_eq!(
+            std::fs::read(&wal0).unwrap(),
+            b"foreign",
+            "foreign destination must never be overwritten or deleted"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn dead_stage_reclaim_never_deletes_an_entry_planted_after_scan() {
+        let root = std::env::temp_dir().join(format!(
+            "mcp-restore-reclaim-planted-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        let stage = root.join(".restored.restore-0-deadbeef");
+        std::fs::create_dir_all(&stage).unwrap();
+        std::fs::write(stage.join("creator-pid"), b"0").unwrap();
+        std::fs::write(stage.join("stash-0"), b"only-copy").unwrap();
+
+        let planted_stage = stage.clone();
+        restore_commit_hook::arm(&stage, move |phase, _, _| {
+            if phase == "reclaim_scanned" {
+                std::fs::write(planted_stage.join("intruder"), b"planted after scan").unwrap();
+            }
+        });
+        let reclaimed = reclaim_dead_stage_dir(&stage).expect("reclaim should not error");
+        restore_commit_hook::disarm(&stage);
+        assert!(!reclaimed, "a changed stage must not be reclaimed");
+        assert_eq!(
+            std::fs::read(stage.join("intruder")).unwrap(),
+            b"planted after scan",
+            "an entry that appeared after the scan must never be deleted"
+        );
+        assert_eq!(std::fs::read(stage.join("stash-0")).unwrap(), b"only-copy");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn dead_stage_reclaim_reclaims_a_retained_same_process_stage() {
+        let root =
+            std::env::temp_dir().join(format!("mcp-restore-reclaim-self-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let stage = root.join(format!(".restored.restore-{}-deadbeef", std::process::id()));
+        std::fs::create_dir_all(&stage).unwrap();
+        std::fs::write(stage.join("creator-pid"), std::process::id().to_string()).unwrap();
+
+        assert!(
+            reclaim_dead_stage_dir(&stage).expect("reclaim should not error"),
+            "a stage this process retained (not live) must be reclaimable"
+        );
+        assert!(!stage.exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn dead_stage_reclaim_refuses_a_live_same_process_stage() {
+        let root = std::env::temp_dir().join(format!(
+            "mcp-restore-reclaim-self-live-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let stage = root.join(format!(".restored.restore-{}-cafebabe", std::process::id()));
+        std::fs::create_dir_all(&stage).unwrap();
+        std::fs::write(stage.join("creator-pid"), std::process::id().to_string()).unwrap();
+        register_live_stage(&stage);
+
+        let reclaimed = reclaim_dead_stage_dir(&stage).expect("reclaim should not error");
+        forget_live_stage(&stage);
+        assert!(
+            !reclaimed,
+            "a live same-process stage must not be reclaimed"
+        );
+        assert!(stage.exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn retained_stage_warning_names_the_stage_dir() {
+        let stage = std::env::temp_dir().join("mcp-restore-warning-visible");
+        let warning = retained_stage_warning(&stage);
+        assert!(
+            warning.contains(&stage.display().to_string()),
+            "the warning must name the retained stage: {warning}"
+        );
+        assert!(warning.contains("manual recovery"));
+    }
+
+    #[test]
+    fn restore_commit_rollback_preserves_a_swapped_foreign_dest() {
+        let root =
+            std::env::temp_dir().join(format!("mcp-restore-commit-swap-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let snapshot = root.join("snapshot");
+        std::fs::create_dir_all(&snapshot).unwrap();
+        std::fs::write(snapshot.join("ladybug.store"), b"store-bytes").unwrap();
+        std::fs::write(snapshot.join("ladybug.store.wal"), b"wal-bytes").unwrap();
+        let target = root.join("restored");
+
+        restore_commit_hook::arm(&root, move |phase, index, path| {
+            if phase == "installed" && index == 0 {
+                // A same-account actor swaps the just-installed member.
+                std::fs::remove_file(path).unwrap();
+                std::fs::write(path, b"foreign").unwrap();
+            }
+            if phase == "before_install" && index == 1 {
+                // Block the second install so the first one is rolled back.
+                std::fs::create_dir_all(path).unwrap();
+            }
+        });
+        let result = copy_snapshot_into_place(&snapshot, &target);
+        restore_commit_hook::disarm(&root);
+
+        assert!(result.is_err(), "the blocked second install must roll back");
+        assert_eq!(
+            std::fs::read(&target).unwrap(),
+            b"foreign",
+            "the foreign replacement must survive the real rollback path"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn restore_commit_rejects_a_staged_rewrite_after_hashing() {
+        // Codex P2: the install check compared a fresh `handle.metadata()`
+        // against the installed path, so an in-place rewrite of the staged
+        // file after hashing (same inode, same length) still matched and the
+        // unverified bytes were installed. The metadata captured at hashing
+        // time must be what the install is validated against.
+        let root =
+            std::env::temp_dir().join(format!("mcp-restore-staged-rewrite-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let snapshot = root.join("snapshot");
+        std::fs::create_dir_all(&snapshot).unwrap();
+        std::fs::write(snapshot.join("ladybug.store"), b"AAAA").unwrap();
+        std::fs::write(snapshot.join("ladybug.store.wal"), b"wal-bytes").unwrap();
+        let target = root.join("restored");
+
+        restore_commit_hook::arm(&root, move |phase, index, path| {
+            if phase == "before_install" && index == 0 {
+                // Rewrite the staged copy in place: same inode, same length,
+                // new bytes -- exactly what a fresh handle.metadata() cannot
+                // tell apart from the file that was hashed.
+                let parent = path.parent().unwrap();
+                for entry in std::fs::read_dir(parent).unwrap().flatten() {
+                    let member = entry.path().join("member-0");
+                    if member.is_file() {
+                        std::fs::write(&member, b"BBBB").unwrap();
+                    }
+                }
+            }
+        });
+        let result = copy_snapshot_into_place(&snapshot, &target);
+        restore_commit_hook::disarm(&root);
+
+        assert!(
+            result.is_err(),
+            "a staged member rewritten after hashing must not be installed: {result:?}"
+        );
+        assert!(
+            !target.exists() || std::fs::read(&target).unwrap() != b"BBBB",
+            "the unverified bytes must never be installed"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn restore_stashing_unwind_restores_already_stashed_companions() {
+        let root =
+            std::env::temp_dir().join(format!("mcp-restore-stash-unwind-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let snapshot = root.join("snapshot");
+        std::fs::create_dir_all(&snapshot).unwrap();
+        std::fs::write(snapshot.join("ladybug.store"), b"store-bytes").unwrap();
+        std::fs::write(snapshot.join("ladybug.store.wal"), b"wal-bytes").unwrap();
+        let target = root.join("restored");
+        let first = {
+            let mut os = target.as_os_str().to_os_string();
+            os.push(RESTORE_COMPANION_SUFFIXES[0]);
+            std::path::PathBuf::from(os)
+        };
+        let second = {
+            let mut os = target.as_os_str().to_os_string();
+            os.push(RESTORE_COMPANION_SUFFIXES[1]);
+            std::path::PathBuf::from(os)
+        };
+        std::fs::write(&first, b"original-first").unwrap();
+        std::fs::write(&second, b"original-second").unwrap();
+
+        restore_commit_hook::arm(&root, move |phase, index, path| {
+            if phase == "before_stash" && index == 1 {
+                // Make the second stash rename fail after the first succeeded.
+                std::fs::create_dir_all(path).unwrap();
+            }
+        });
+        let result = copy_snapshot_into_place(&snapshot, &target);
+        restore_commit_hook::disarm(&root);
+
+        assert!(result.is_err(), "a failed stash must abort the restore");
+        assert_eq!(
+            std::fs::read(&first).unwrap(),
+            b"original-first",
+            "an already-stashed companion must be put back"
+        );
+        assert_eq!(std::fs::read(&second).unwrap(), b"original-second");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn staged_identity_oracle_rejects_a_ctime_only_change() {
+        let base = StagedIdentity {
+            dev: 1,
+            ino: 2,
+            len: 3,
+            ctime: 10,
+            ctime_nsec: 20,
+        };
+        assert!(staged_identities_match(&base, &base));
+        assert!(
+            !staged_identities_match(&base, &StagedIdentity { ctime: 11, ..base }),
+            "a changed ctime must change the identity"
+        );
+        assert!(
+            !staged_identities_match(
+                &base,
+                &StagedIdentity {
+                    ctime_nsec: 21,
+                    ..base
+                }
+            ),
+            "a changed ctime nanosecond must change the identity"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pinned_identity_oracle_rejects_a_file_type_change() {
+        let base = PinnedIdentity {
+            dev: 1,
+            ino: 2,
+            len: 3,
+            mode_kind: u64::from(libc::S_IFREG),
+        };
+        assert!(pinned_identities_match(&base, &base));
+        assert!(
+            !pinned_identities_match(
+                &base,
+                &PinnedIdentity {
+                    mode_kind: u64::from(libc::S_IFDIR),
+                    ..base
+                }
+            ),
+            "a file-type change must fail closed"
+        );
+    }
+
+    #[test]
+    fn rollback_stash_restore_refuses_an_occupied_dest() {
+        let root =
+            std::env::temp_dir().join(format!("mcp-restore-stash-occupied-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        let stage = root.join("stage");
+        std::fs::create_dir_all(&stage).unwrap();
+        let prev = stage.join("stash-0");
+        std::fs::write(&prev, b"only-copy-wal").unwrap();
+        let dest = root.join("restored.wal");
+        std::fs::write(&dest, b"foreign-wal").unwrap();
+
+        assert!(
+            !restore_stashed_companion_if_empty(&prev, &dest),
+            "an occupied destination must refuse the stash restore"
+        );
+        assert_eq!(
+            std::fs::read(&dest).unwrap(),
+            b"foreign-wal",
+            "foreign companion must survive byte-identical"
+        );
+        assert_eq!(
+            std::fs::read(&prev).unwrap(),
+            b"only-copy-wal",
+            "stash must stay intact for manual recovery"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn rollback_stash_restore_restores_an_empty_dest() {
+        let root =
+            std::env::temp_dir().join(format!("mcp-restore-stash-empty-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        let stage = root.join("stage");
+        std::fs::create_dir_all(&stage).unwrap();
+        let prev = stage.join("stash-0");
+        std::fs::write(&prev, b"only-copy-wal").unwrap();
+        let dest = root.join("restored.wal");
+
+        assert!(
+            restore_stashed_companion_if_empty(&prev, &dest),
+            "an empty destination must receive the stashed companion"
+        );
+        assert_eq!(
+            std::fs::read(&dest).unwrap(),
+            b"only-copy-wal",
+            "sole-copy companion must be restored"
+        );
+        assert!(!prev.exists(), "restored stash must no longer exist");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn stash_restore_multi_keeps_stage_when_one_dest_is_occupied() {
+        let root =
+            std::env::temp_dir().join(format!("mcp-restore-stash-multi-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let stage = root.join("stage");
+        std::fs::create_dir_all(&stage).unwrap();
+
+        let prev0 = stage.join("stash-0");
+        std::fs::write(&prev0, b"zero-only-copy").unwrap();
+        let prev1 = stage.join("stash-1");
+        std::fs::write(&prev1, b"one-only-copy").unwrap();
+        let dest0 = root.join("dest0");
+        std::fs::write(&dest0, b"foreign").unwrap();
+        let dest1 = root.join("dest1");
+
+        let stashed = vec![
+            (prev0.clone(), dest0.clone()),
+            (prev1.clone(), dest1.clone()),
+        ];
+        assert!(
+            !restore_stashed_companions(&stashed, &stage),
+            "an occupied stash dest must leave the stage intact"
+        );
+        assert_eq!(
+            std::fs::read(&dest0).unwrap(),
+            b"foreign",
+            "foreign companion must not be overwritten"
+        );
+        assert_eq!(
+            std::fs::read(&dest1).unwrap(),
+            b"one-only-copy",
+            "the unblocked stash must still be restored"
+        );
+        assert_eq!(
+            std::fs::read(&prev0).unwrap(),
+            b"zero-only-copy",
+            "blocked stash must survive in the kept stage dir"
+        );
+        assert!(
+            stage.exists(),
+            "stage dir must be kept with the blocked stash"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn rename_noreplace_concurrent_writers_never_clobber_dest() {
+        // Strict RED/GREEN: old check-then-rename lets multiple winners overwrite
+        // dest. rename_noreplace must yield exactly one winner and never clobber.
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{Arc, Barrier};
+
+        let root =
+            std::env::temp_dir().join(format!("mcp-restore-noreplace-race-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let dest = root.join("dest");
+
+        let n: usize = 8;
+        let barrier = Arc::new(Barrier::new(n));
+        let ok_count = Arc::new(AtomicUsize::new(0));
+        let mut handles = Vec::new();
+        for i in 0..n {
+            let barrier = Arc::clone(&barrier);
+            let ok_count = Arc::clone(&ok_count);
+            let dest = dest.clone();
+            let src = root.join(format!("src-{i}"));
+            let payload = format!("payload-{i}").into_bytes();
+            std::fs::write(&src, &payload).unwrap();
+            handles.push(std::thread::spawn(move || {
+                barrier.wait();
+                match rename_noreplace(&src, &dest) {
+                    Ok(()) => {
+                        ok_count.fetch_add(1, Ordering::SeqCst);
+                        (i, true, payload)
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => (i, false, payload),
+                    Err(e) => panic!("unexpected rename_noreplace error: {e}"),
+                }
+            }));
+        }
+
+        let mut winner = None;
+        for h in handles {
+            let (i, won, payload) = h.join().unwrap();
+            let src = root.join(format!("src-{i}"));
+            if won {
+                assert!(winner.is_none(), "more than one winner clobbered dest");
+                winner = Some(payload);
+                assert!(!src.exists(), "winning src must be moved away");
+            } else {
+                assert!(
+                    src.exists(),
+                    "loser src must remain intact when dest was occupied"
+                );
+                assert_eq!(
+                    std::fs::read(&src).unwrap(),
+                    format!("payload-{i}").into_bytes()
+                );
+            }
+        }
+
+        assert_eq!(
+            ok_count.load(Ordering::SeqCst),
+            1,
+            "exactly one writer must win"
+        );
+        let winner = winner.expect("one winner");
+        assert_eq!(
+            std::fs::read(&dest).unwrap(),
+            winner,
+            "dest must contain the winner's bytes untouched"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn restore_stashed_companion_if_empty_concurrent_writer_never_clobbers() {
+        // Strict RED/GREEN for the real call site: when a writer occupies dest,
+        // restore_stashed_companion_if_empty must refuse (false) and must not
+        // overwrite the writer's bytes or lose the stash.
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{Arc, Barrier};
+
+        let root =
+            std::env::temp_dir().join(format!("mcp-restore-stash-race-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let dest = root.join("dest.wal");
+
+        let n: usize = 8;
+        let barrier = Arc::new(Barrier::new(n + 1));
+        let restored_count = Arc::new(AtomicUsize::new(0));
+        let mut handles = Vec::new();
+
+        // One stash restorer.
+        let stash = root.join("stash-0");
+        std::fs::write(&stash, b"STASH-PAYLOAD").unwrap();
+        {
+            let barrier = Arc::clone(&barrier);
+            let restored_count = Arc::clone(&restored_count);
+            let dest = dest.clone();
+            let stash = stash.clone();
+            handles.push(std::thread::spawn(move || {
+                barrier.wait();
+                if restore_stashed_companion_if_empty(&stash, &dest) {
+                    restored_count.fetch_add(1, Ordering::SeqCst);
+                }
+            }));
+        }
+
+        // N concurrent writers racing to occupy dest with distinct bytes.
+        for i in 0..n {
+            let barrier = Arc::clone(&barrier);
+            let dest = dest.clone();
+            let src = root.join(format!("writer-{i}"));
+            let payload = format!("FOREIGN-{i}").into_bytes();
+            std::fs::write(&src, &payload).unwrap();
+            handles.push(std::thread::spawn(move || {
+                barrier.wait();
+                // Writer uses the same no-replace primitive (models a safe writer).
+                let _ = rename_noreplace(&src, &dest);
+            }));
+        }
+
+        for h in handles {
+            h.join().unwrap();
+        }
+
+        let dest_bytes = std::fs::read(&dest).expect("dest must exist");
+        let stash_exists = stash.exists();
+        let restored = restored_count.load(Ordering::SeqCst);
+
+        // Exactly one actor (restorer or one writer) won the dest.
+        assert!(
+            restored <= 1,
+            "restore_stashed_companion_if_empty must not report success more than once"
+        );
+        let dest_is_stash = dest_bytes == b"STASH-PAYLOAD";
+        let dest_is_foreign = dest_bytes.starts_with(b"FOREIGN-");
+        assert!(
+            dest_is_stash || dest_is_foreign,
+            "dest corrupted/clobbered: {:?}",
+            String::from_utf8_lossy(&dest_bytes)
+        );
+        if dest_is_stash {
+            assert_eq!(restored, 1, "stash bytes present but restore not counted");
+            assert!(!stash_exists, "stash must be consumed when restore wins");
+        } else {
+            assert_eq!(
+                restored, 0,
+                "foreign bytes present but restore reported success"
+            );
+            assert!(stash_exists, "stash must remain when writer won");
+            assert_eq!(
+                std::fs::read(&stash).unwrap(),
+                b"STASH-PAYLOAD",
+                "stash bytes must be intact when writer won"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn stash_restore_multi_drops_stage_when_all_dests_are_empty() {
+        let root =
+            std::env::temp_dir().join(format!("mcp-restore-stash-all-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let stage = root.join("stage");
+        std::fs::create_dir_all(&stage).unwrap();
+
+        let prev0 = stage.join("stash-0");
+        std::fs::write(&prev0, b"zero").unwrap();
+        let prev1 = stage.join("stash-1");
+        std::fs::write(&prev1, b"one").unwrap();
+        let dest0 = root.join("dest0");
+        let dest1 = root.join("dest1");
+
+        let stashed = vec![(prev0, dest0.clone()), (prev1, dest1.clone())];
+        assert!(
+            restore_stashed_companions(&stashed, &stage),
+            "all-empty destinations must restore every stash"
+        );
+        assert_eq!(std::fs::read(&dest0).unwrap(), b"zero");
+        assert_eq!(std::fs::read(&dest1).unwrap(), b"one");
+        assert!(!stage.exists(), "fully restored stage dir must be dropped");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn global_addr_flag_parses_before_and_after_subcommand() {
+        let before =
+            Cli::try_parse_from(["neurostrata-mcp", "--addr", "127.0.0.2:34444", "daemon"])
+                .expect("global flag before the subcommand parses");
+        assert_eq!(before.addr.as_deref(), Some("127.0.0.2:34444"));
+        assert!(matches!(before.command, Some(Commands::Daemon { .. })));
+
+        let after = Cli::try_parse_from(["neurostrata-mcp", "status", "--addr", "127.0.0.3:35555"])
+            .expect("global flag after the subcommand parses");
+        assert_eq!(after.addr.as_deref(), Some("127.0.0.3:35555"));
+        assert!(matches!(after.command, Some(Commands::Status)));
+
+        let default = Cli::try_parse_from(["neurostrata-mcp", "status"])
+            .expect("status parses without --addr");
+        assert_eq!(default.addr, None);
+
+        let passthrough = Cli::try_parse_from([
+            "neurostrata-mcp",
+            "run",
+            "my-plugin",
+            "--",
+            "--addr",
+            "127.0.0.9:1",
+        ])
+        .expect("run still accepts arbitrary trailing arguments");
+        assert_eq!(passthrough.addr, None);
+        match passthrough.command {
+            Some(Commands::Run { program, args }) => {
+                assert_eq!(program, "my-plugin");
+                assert_eq!(args, vec!["--addr".to_string(), "127.0.0.9:1".to_string()]);
+            }
+            other => panic!("expected Run, got {:?}", other),
+        }
     }
 
     #[test]
@@ -3180,6 +6967,41 @@ mod tests {
     }
 
     #[test]
+    fn equivalent_store_spellings_share_one_daemon_lock_path() {
+        let root = std::env::temp_dir().join(format!("ns-lock-canon-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(root.join("store")).unwrap();
+        let direct = root.join("store").join("ladybug.db");
+        let dotted = root.join(".").join("store").join("ladybug.db");
+        let detoured = root
+            .join("store")
+            .join("..")
+            .join("store")
+            .join("ladybug.db");
+        assert_eq!(
+            daemon_lock_path(&direct),
+            daemon_lock_path(&dotted),
+            "a `.` spelling derives the same lock file"
+        );
+        assert_eq!(
+            daemon_lock_path(&direct),
+            daemon_lock_path(&detoured),
+            "a `..` spelling derives the same lock file"
+        );
+        // The lock for one spelling excludes a holder through another.
+        let held = try_take_store_lock(&direct)
+            .expect("the lock file can be opened")
+            .expect("the first holder takes the lock");
+        assert!(
+            try_take_store_lock(&detoured)
+                .expect("the lock file can be probed")
+                .is_none(),
+            "the detoured spelling probes the same, held lock"
+        );
+        drop(held);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn a_held_daemon_lock_is_seen_and_goes_with_its_holder() {
         let db = std::env::temp_dir()
             .join(format!("ns-daemon-lock-{}", uuid::Uuid::new_v4()))
@@ -3198,6 +7020,201 @@ mod tests {
             !daemon_holds_lock(&db),
             "the lock is free once its holder is gone"
         );
+    }
+
+    #[test]
+    fn a_starting_daemon_waits_out_a_brief_holder() {
+        let root = std::env::temp_dir().join(format!("ns-brief-lock-{}", uuid::Uuid::new_v4()));
+        let db = root.join("ladybug.db");
+        // Stands in for a status probe that took the free lock for a moment.
+        let probe = take_daemon_lock(&db).expect("the probe takes the lock");
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            drop(probe);
+        });
+        let daemon = take_daemon_lock(&db);
+        release.join().unwrap();
+        assert!(
+            daemon.is_ok(),
+            "the daemon gets the lock once the probe lets go"
+        );
+        drop(daemon);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn shutdown_reads_only_the_exit_report_of_the_daemon_it_stops() {
+        let root = std::env::temp_dir().join(format!("ns-exit-report-{}", uuid::Uuid::new_v4()));
+        let db = root.join("ladybug.db");
+
+        let first = take_daemon_lock(&db).expect("the first daemon takes the lock");
+        let first_pid = match LockHolder::read(&db) {
+            LockHolder::Pid(pid) => pid,
+            other => panic!("taking the lock writes the process id, got {other:?}"),
+        };
+        assert_eq!(exit_report_of(&db, first_pid), None, "no report yet");
+        std::fs::write(
+            daemon_exit_report_path(&db),
+            format!("{first_pid}\n{FINAL_CHECKPOINT_OK}"),
+        )
+        .unwrap();
+        drop(first);
+
+        // A new daemon takes the lock: the old report stays, and stays the old one's.
+        let second = take_daemon_lock(&db).expect("a new daemon takes the lock");
+        assert_eq!(
+            exit_report_of(&db, first_pid).as_deref(),
+            Some(FINAL_CHECKPOINT_OK),
+            "shutdown still reads the stopped daemon's report"
+        );
+        assert_eq!(
+            exit_report_of(&db, first_pid.wrapping_add(1)),
+            None,
+            "a report is never taken for another daemon's"
+        );
+        drop(second);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn shutdown_still_reads_a_report_an_older_daemon_left_in_the_lock_file() {
+        let root = std::env::temp_dir().join(format!("ns-legacy-report-{}", uuid::Uuid::new_v4()));
+        let db = root.join("ladybug.db");
+        std::fs::create_dir_all(&root).unwrap();
+        // What a daemon built before the separate exit report leaves behind.
+        std::fs::write(daemon_lock_path(&db), FINAL_CHECKPOINT_OK).unwrap();
+        assert_eq!(
+            report_in_lock_file(&db).as_deref(),
+            Some(FINAL_CHECKPOINT_OK)
+        );
+
+        // A current daemon empties the lock file, but parks the legacy
+        // report so `shutdown` can read it even though it sees a replacement.
+        let lock = take_daemon_lock(&db).expect("take the lock");
+        assert_eq!(report_in_lock_file(&db), None);
+        let current = LockHolder::Pid(std::process::id());
+        assert_eq!(
+            parked_legacy_report(&db, current).as_deref(),
+            Some(FINAL_CHECKPOINT_OK)
+        );
+        assert_eq!(
+            parked_legacy_report(&db, current),
+            None,
+            "stash is one-shot"
+        );
+        drop(lock);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// `shutdown` stops the daemon that parked an older daemon's report, and
+    /// it exits without a report of its own: the parked report is the older
+    /// daemon's and must not be taken for this one's final checkpoint.
+    #[test]
+    fn shutdown_does_not_credit_a_parked_report_to_the_daemon_that_parked_it() {
+        let root = std::env::temp_dir().join(format!("ns-parked-crash-{}", uuid::Uuid::new_v4()));
+        let db = root.join("ladybug.db");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(daemon_lock_path(&db), FINAL_CHECKPOINT_OK).unwrap();
+        let lock = take_daemon_lock(&db).expect("take the lock");
+        drop(lock); // exits without writing an exit report
+        let me = LockHolder::Pid(std::process::id());
+        assert_eq!(stopped_daemon_report(&db, me, me, false), "");
+        // The older daemon still gets its parked report, also when the wait
+        // loop saw the lock free before the replacement took it.
+        assert_eq!(
+            stopped_daemon_report(&db, LockHolder::Legacy, me, false),
+            FINAL_CHECKPOINT_OK
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn only_a_different_process_id_is_a_replacement() {
+        let root = std::env::temp_dir().join(format!("ns-lock-holder-{}", uuid::Uuid::new_v4()));
+        let db = root.join("ladybug.db");
+        std::fs::create_dir_all(&root).unwrap();
+        let pid_file = daemon_pid_path(&db);
+        let holder_after = |text: &str| {
+            std::fs::write(&pid_file, text).unwrap();
+            LockHolder::read(&db)
+        };
+
+        let stopping = holder_after("4242");
+        assert_eq!(stopping, LockHolder::Pid(4242));
+        // Something that is not a process id.
+        assert!(!stopping.replaced_by(holder_after(FINAL_CHECKPOINT_OK)));
+        // A daemon that took the lock but has not written its id yet.
+        assert!(!stopping.replaced_by(holder_after("")));
+        // The same daemon.
+        assert!(!stopping.replaced_by(holder_after("4242")));
+        // A new daemon.
+        assert!(stopping.replaced_by(holder_after("4343")));
+        // Stopping an older daemon: the first process id seen is a new one.
+        assert!(LockHolder::Legacy.replaced_by(holder_after("4343")));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_cli_command_holding_the_store_keeps_the_proxy_from_starting_a_daemon() {
+        let root = std::env::temp_dir().join(format!("ns-cli-holds-{}", uuid::Uuid::new_v4()));
+        let db = root.join("ladybug.db");
+        let db_str = db.to_str().unwrap().to_string();
+
+        let command = hold_store_lock(&db).expect("a CLI command takes the lock");
+        assert!(
+            proxy_should_wait_for_daemon(Some(&db_str)),
+            "the proxy waits"
+        );
+        assert!(take_daemon_lock(&db).is_err(), "a daemon is refused");
+        drop(command);
+        assert!(
+            !proxy_should_wait_for_daemon(Some(&db_str)),
+            "free again once the command ends"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_lock_that_cannot_be_checked_counts_as_held() {
+        let root =
+            std::env::temp_dir().join(format!("ns-unreadable-lock-{}", uuid::Uuid::new_v4()));
+        let db = root.join("ladybug.db");
+        // A directory where the lock file belongs: it exists but cannot be locked.
+        std::fs::create_dir_all(daemon_lock_path(&db)).unwrap();
+        assert!(
+            daemon_holds_lock(&db),
+            "an unreadable lock is not a free one"
+        );
+        assert!(
+            proxy_should_wait_for_daemon(db.to_str()),
+            "the proxy waits instead of starting a second daemon"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_stale_lock_file_does_not_make_the_proxy_wait() {
+        let root = std::env::temp_dir().join(format!("ns-stale-lock-{}", uuid::Uuid::new_v4()));
+        let db = root.join("ladybug.db");
+        let db_str = db.to_str().expect("temp path is utf-8");
+        assert!(!proxy_should_wait_for_daemon(Some(db_str)), "no file");
+        assert!(!proxy_should_wait_for_daemon(None), "no configured path");
+
+        // A daemon that has exited leaves its lock file behind.
+        drop(take_daemon_lock(&db).expect("take the lock"));
+        assert!(
+            daemon_lock_path(&db).exists(),
+            "the file outlives its holder"
+        );
+        assert!(
+            !proxy_should_wait_for_daemon(Some(db_str)),
+            "a stale file must not be mistaken for a live daemon"
+        );
+
+        let held = take_daemon_lock(&db).expect("retake the lock");
+        assert!(proxy_should_wait_for_daemon(Some(db_str)), "a live holder");
+        drop(held);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -3745,8 +7762,13 @@ mod tests {
         );
         for behavior in [
             "command -v neurostrata-mcp",
-            "NAMESPACE=$(neurostrata-mcp namespace resolve) || { echo \"error: neurostrata-mcp namespace resolve failed — gate NOT run for this push",
+            "PUSH_REFS=$(cat)",
             "FOLDER_NAMESPACE=$(basename \"$(git rev-parse --show-toplevel)\")",
+            "PUSHED_NAMESPACES=$(printf '%s\\n' \"$PUSH_REFS\" | neurostrata-mcp namespace resolve --pushed) || {",
+            "echo \"error: neurostrata-mcp namespace resolve --pushed failed — gate NOT run for this push\" >&2",
+            "(neurostrata-mcp is too old for this hook; upgrade it)",
+            "GATE_NAMESPACES=(\"$FOLDER_NAMESPACE\")",
+            "done <<< \"$PUSHED_NAMESPACES\"",
             "neurostrata-mcp task gate \"$GATE_NAMESPACE\" --strict",
             "code=$?",
             "if [ $code -eq 1 ]; then",
@@ -3878,8 +7900,11 @@ mod tests {
             .expect("hooks install parses");
         match cli.command {
             Some(Commands::Hooks {
-                action: HooksCommands::Install { force },
-            }) => assert!(force),
+                action: HooksCommands::Install { force, namespace },
+            }) => {
+                assert!(force);
+                assert_eq!(namespace, None);
+            }
             other => panic!("expected Hooks/Install, got {:?}", other),
         }
 
@@ -3888,18 +7913,182 @@ mod tests {
             .expect("hooks install parses bare");
         match cli.command {
             Some(Commands::Hooks {
-                action: HooksCommands::Install { force },
+                action: HooksCommands::Install { force, .. },
             }) => assert!(!force),
+            other => panic!("expected Hooks/Install, got {:?}", other),
+        }
+
+        let cli = Cli::try_parse_from([
+            "neurostrata-mcp",
+            "hooks",
+            "install",
+            "--namespace",
+            "example-project",
+        ])
+        .expect("hooks install parses --namespace");
+        match cli.command {
+            Some(Commands::Hooks {
+                action: HooksCommands::Install { namespace, .. },
+            }) => assert_eq!(namespace.as_deref(), Some("example-project")),
             other => panic!("expected Hooks/Install, got {:?}", other),
         }
     }
 
     #[test]
+    fn root_set_command_parses() {
+        let cli = Cli::try_parse_from([
+            "neurostrata-mcp",
+            "root",
+            "set",
+            "some/dir",
+            "--namespace",
+            "example-project",
+            "--source-id",
+            "example-src",
+            "--replace",
+            "--force",
+        ])
+        .expect("parses");
+        match cli.command {
+            Some(Commands::Root { action }) => assert_eq!(
+                action,
+                RootCommands::Set {
+                    dir: "some/dir".into(),
+                    namespace: "example-project".to_string(),
+                    source_id: Some("example-src".to_string()),
+                    replace: true,
+                    force: true,
+                }
+            ),
+            other => panic!("expected Root/Set, got {:?}", other),
+        }
+        assert!(Cli::try_parse_from(["neurostrata-mcp", "root", "set", "some/dir"]).is_err());
+    }
+
+    #[test]
+    fn root_show_command_parses() {
+        let cli = Cli::try_parse_from(["neurostrata-mcp", "root", "show"]).expect("parses bare");
+        match cli.command {
+            Some(Commands::Root { action }) => assert_eq!(action, RootCommands::Show { dir: None }),
+            other => panic!("expected Root/Show, got {:?}", other),
+        }
+        let cli = Cli::try_parse_from(["neurostrata-mcp", "root", "show", "some/dir"])
+            .expect("parses with a dir");
+        match cli.command {
+            Some(Commands::Root { action }) => {
+                assert_eq!(
+                    action,
+                    RootCommands::Show {
+                        dir: Some("some/dir".into())
+                    }
+                )
+            }
+            other => panic!("expected Root/Show, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn root_show_bindings_missing_config_is_none_unreadable_is_an_error() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("config.json");
+        assert_eq!(
+            root_show_bindings_from(&path),
+            Ok(std::collections::HashMap::new())
+        );
+        std::fs::write(&path, b"{ not json").unwrap();
+        let err = root_show_bindings_from(&path).unwrap_err();
+        assert!(err.contains(&path.display().to_string()), "{err}");
+    }
+
+    #[test]
+    fn laya_anchor_missing_config_uses_shipped_default_and_invalid_config_fails() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("config.json");
+        assert_eq!(
+            laya_trust_anchor_from(&path).unwrap(),
+            crate::judgment::laya_onnx::LayaTrustAnchor::default()
+        );
+        std::fs::write(&path, b"{ not json").unwrap();
+        assert!(
+            laya_trust_anchor_from(&path).is_err(),
+            "a present but malformed config fails closed"
+        );
+        // A present config that pins an unusable anchor still fails closed.
+        std::fs::write(
+            &path,
+            r#"{"db_path":"test.db","deduplication":{"laya_model_sha256":"not-a-sha"}}"#,
+        )
+        .unwrap();
+        let err = laya_trust_anchor_from(&path).unwrap_err().to_string();
+        assert!(err.contains("model_sha256"), "{err}");
+    }
+
+    #[test]
+    fn root_audit_command_parses() {
+        let cli = Cli::try_parse_from(["neurostrata-mcp", "root", "audit"]).expect("parses bare");
+        match cli.command {
+            Some(Commands::Root { action }) => assert_eq!(
+                action,
+                RootCommands::Audit {
+                    dir: None,
+                    namespace: None,
+                    for_root: None,
+                    json: false
+                }
+            ),
+            other => panic!("expected Root/Audit, got {:?}", other),
+        }
+        let cli = Cli::try_parse_from([
+            "neurostrata-mcp",
+            "root",
+            "audit",
+            "some/dir",
+            "--namespace",
+            "example-project",
+            "--json",
+        ])
+        .expect("parses with a dir, a namespace and --json");
+        match cli.command {
+            Some(Commands::Root { action }) => assert_eq!(
+                action,
+                RootCommands::Audit {
+                    dir: Some("some/dir".into()),
+                    namespace: Some("example-project".to_string()),
+                    for_root: None,
+                    json: true,
+                }
+            ),
+            other => panic!("expected Root/Audit, got {:?}", other),
+        }
+        let cli = Cli::try_parse_from(["neurostrata-mcp", "root", "audit", "--for-root", "/repo"])
+            .expect("parses --for-root");
+        match cli.command {
+            Some(Commands::Root { action }) => assert_eq!(
+                action,
+                RootCommands::Audit {
+                    dir: None,
+                    namespace: None,
+                    for_root: Some("/repo".into()),
+                    json: false
+                }
+            ),
+            other => panic!("expected Root/Audit, got {:?}", other),
+        }
+    }
+
+    #[test]
     fn the_namespace_resolve_command_parses() {
-        let cli = Cli::try_parse_from(["neurostrata-mcp", "namespace", "resolve"]).expect("parses bare");
+        let cli =
+            Cli::try_parse_from(["neurostrata-mcp", "namespace", "resolve"]).expect("parses bare");
         match cli.command {
             Some(Commands::Namespace { action }) => {
-                assert_eq!(action, NamespaceCommands::Resolve { dir: None })
+                assert_eq!(
+                    action,
+                    NamespaceCommands::Resolve {
+                        dir: None,
+                        pushed: false
+                    }
+                )
             }
             other => panic!("expected Namespace/Resolve, got {:?}", other),
         }
@@ -3907,7 +8096,27 @@ mod tests {
             .expect("parses with a dir");
         match cli.command {
             Some(Commands::Namespace { action }) => {
-                assert_eq!(action, NamespaceCommands::Resolve { dir: Some("some/dir".into()) })
+                assert_eq!(
+                    action,
+                    NamespaceCommands::Resolve {
+                        dir: Some("some/dir".into()),
+                        pushed: false
+                    }
+                )
+            }
+            other => panic!("expected Namespace/Resolve, got {:?}", other),
+        }
+        let cli = Cli::try_parse_from(["neurostrata-mcp", "namespace", "resolve", "--pushed"])
+            .expect("parses --pushed");
+        match cli.command {
+            Some(Commands::Namespace { action }) => {
+                assert_eq!(
+                    action,
+                    NamespaceCommands::Resolve {
+                        dir: None,
+                        pushed: true
+                    }
+                )
             }
             other => panic!("expected Namespace/Resolve, got {:?}", other),
         }
@@ -3940,6 +8149,56 @@ mod tests {
         assert!(
             Cli::try_parse_from(["neurostrata-mcp", "archive", "MyProj"]).is_err(),
             "an archive with no id names nothing to archive"
+        );
+    }
+
+    /// The CLI archive path has no request scope, so it must run as the
+    /// trusted local principal the config names -- otherwise a visible_to row
+    /// its principal may write is refused as `anonymous`. Strict ReBAC still
+    /// wins: it forces `anonymous`, and the same row is then refused.
+    #[tokio::test]
+    async fn cli_archive_runs_as_the_configured_principal_and_strict_rebac_still_denies() {
+        let _lock = crate::rebac::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _principal = crate::rebac::tests::EnvGuard::set("NEUROSTRATA_PRINCIPAL", "alice");
+        let _strict = crate::rebac::tests::EnvGuard::unset("NEUROSTRATA_STRICT_REBAC");
+
+        let store: Arc<dyn VectorStore> = Arc::new(crate::guard::testkit::MockStore::new());
+        for id in ["row-1", "row-2"] {
+            store
+                .upsert(
+                    "probe",
+                    id,
+                    vec![0.1, 0.2, 0.3, 0.4],
+                    crate::traits::MemoryPayload {
+                        content: format!("restricted row {id}"),
+                        user_id: "owner-user".to_string(),
+                        memory_type: "rule".to_string(),
+                        agent_name: None,
+                        location: String::new(),
+                        location_lines: String::new(),
+                        metadata: serde_json::json!({
+                            "visible_to": [{ "principal": "alice", "role": "editor" }]
+                        }),
+                    },
+                )
+                .await
+                .unwrap();
+        }
+
+        let outcome = archive_from_cli("probe", "row-1", store.clone()).await;
+        assert!(
+            outcome.is_archived(),
+            "the configured principal may archive its own visible_to row: {outcome:?}"
+        );
+
+        let _strict_mode = crate::rebac::tests::EnvGuard::set("NEUROSTRATA_STRICT_REBAC", "1");
+        let outcome = archive_from_cli("probe", "row-2", store.clone()).await;
+        assert_eq!(
+            outcome.to_string(),
+            "No memory with id row-2 in namespace probe.",
+            "strict REBAC forces anonymous, which may not write the row"
         );
     }
 
@@ -4070,6 +8329,69 @@ mod tests {
                 assert!(force);
             }
             other => panic!("expected Action::Revert, got {:?}", other),
+        }
+
+        // The caller's session reaches the request, for the holder check.
+        for args in [
+            vec![
+                "action",
+                "apply",
+                "MyProj",
+                "pause",
+                "--session-id",
+                "ses_a",
+            ],
+            vec![
+                "action",
+                "validate",
+                "MyProj",
+                "pause",
+                "--session-id",
+                "ses_a",
+            ],
+            vec![
+                "action",
+                "revert",
+                "MyProj",
+                "rec-1",
+                "--session-id",
+                "ses_a",
+            ],
+        ] {
+            let cli = Cli::try_parse_from(std::iter::once("neurostrata-mcp").chain(args.clone()))
+                .expect("action parses");
+            let Some(Commands::Action { action }) = cli.command else {
+                panic!("expected Action for {args:?}");
+            };
+            let body = action_command_to_json(&action).unwrap();
+            assert_eq!(body["session_id"], "ses_a", "{args:?}: {body}");
+        }
+        for args in [
+            vec![
+                "scenario",
+                "apply-action",
+                "MyProj",
+                "sc-1",
+                "pause",
+                "--session-id",
+                "ses_a",
+            ],
+            vec![
+                "scenario",
+                "commit",
+                "MyProj",
+                "sc-1",
+                "--session-id",
+                "ses_a",
+            ],
+        ] {
+            let cli = Cli::try_parse_from(std::iter::once("neurostrata-mcp").chain(args.clone()))
+                .expect("scenario parses");
+            let Some(Commands::Scenario { scenario }) = cli.command else {
+                panic!("expected Scenario for {args:?}");
+            };
+            let body = scenario_command_to_json(&scenario).unwrap();
+            assert_eq!(body["session_id"], "ses_a", "{args:?}: {body}");
         }
 
         let log = Cli::try_parse_from([
@@ -4300,7 +8622,7 @@ mod tests {
     async fn bus_metrics_without_a_daemon_exits_nonzero_and_prints_no_json() {
         let mut out: Vec<u8> = Vec::new();
         let mut err: Vec<u8> = Vec::new();
-        let code = run_bus_metrics(false, DAEMON_ADDR, &mut out, &mut err)
+        let code = run_bus_metrics(false, crate::daemon_addr::DEFAULT_ADDR, &mut out, &mut err)
             .await
             .unwrap();
 
@@ -4315,7 +8637,8 @@ mod tests {
         );
         let said = String::from_utf8(err).expect("stderr is UTF-8");
         assert!(
-            said.contains(DAEMON_ADDR) && said.contains("cannot read bus metrics"),
+            said.contains(crate::daemon_addr::DEFAULT_ADDR)
+                && said.contains("cannot read bus metrics"),
             "the refusal must name the address it could not reach: {said}"
         );
     }
@@ -4361,6 +8684,28 @@ mod tests {
             std::time::Duration::from_secs(10),
             "the other POSTs in this file use ten seconds; bus-metrics hangs the same way"
         );
+    }
+
+    /// A daemon that answers /health but stalls on /info must not hold
+    /// `root show` forever: the GET is bounded, so identity verification
+    /// falls back to Unknown and the read path can proceed.
+    #[tokio::test]
+    async fn the_daemon_info_get_is_bounded() {
+        // A server that accepts the connection and never answers.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/info", listener.local_addr().unwrap());
+        let _hold = tokio::spawn(async move {
+            let mut open = Vec::new();
+            while let Ok((socket, _)) = listener.accept().await {
+                open.push(socket);
+            }
+        });
+        let started = std::time::Instant::now();
+        let answer = tokio::time::timeout(DAEMON_INFO_TIMEOUT * 3, fetch_daemon_info_from(&url))
+            .await
+            .expect("the /info GET must give up on its own");
+        assert!(answer.is_none());
+        assert!(started.elapsed() >= DAEMON_INFO_TIMEOUT);
     }
 
     /// Round 3: a daemon that cannot answer /info predates build verification,
@@ -4419,14 +8764,56 @@ mod tests {
         );
     }
 
-    /// An embedder serving ModelB at the fixture width: its descriptor
+    #[tokio::test(flavor = "multi_thread")]
+    async fn task_gate_request_waits_past_the_old_ten_second_bound() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let stub = tokio::spawn(async move {
+            let app = axum::Router::new().route(
+                "/tasks/gate",
+                axum::routing::post(|| async {
+                    tokio::time::sleep(std::time::Duration::from_secs(11)).await;
+                    axum::Json(serde_json::json!({ "violations": [] }))
+                }),
+            );
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let started = std::time::Instant::now();
+        let reply = tokio::time::timeout(
+            std::time::Duration::from_secs(20),
+            request_task_gate(
+                &reqwest::Client::new(),
+                &addr,
+                "test",
+                true,
+                &crate::task::gate::GateScope::default(),
+            ),
+        )
+        .await
+        .expect("the gate request must finish within the test's outer bound");
+        assert!(
+            reply.is_ok(),
+            "a healthy daemon replying after eleven seconds must not time out: {:?}",
+            reply
+        );
+        assert!(started.elapsed() >= std::time::Duration::from_secs(11));
+        assert_eq!(
+            task_gate_timeout(),
+            std::time::Duration::from_secs(60),
+            "gate timeout must stay above observed busy-gate latency with margin"
+        );
+        stub.abort();
+    }
+
+    /// An embedder serving GTEBaseENV15 at the fixture width: its descriptor
     /// is the shape `FastEmbedder::embedding_descriptor` produces for
-    /// the ModelB entry, matching the descriptor the store synthesizes
+    /// the GTEBaseENV15 entry, matching the descriptor the store synthesizes
     /// for the same configured entry.
-    struct FallbackModelBEmbedder;
+    struct FallbackGTEBaseENV15Embedder;
 
     #[async_trait::async_trait]
-    impl crate::traits::Embedder for FallbackModelBEmbedder {
+    impl crate::traits::Embedder for FallbackGTEBaseENV15Embedder {
         async fn embed(&self, _text: &str) -> anyhow::Result<Vec<f32>> {
             Ok(vec![0.1, 0.2, 0.3, 0.4])
         }
@@ -4434,12 +8821,12 @@ mod tests {
             4
         }
         fn embedder_id(&self) -> &str {
-            "ModelB"
+            "GTEBaseENV15"
         }
         fn embedding_descriptor(&self) -> crate::traits::EmbeddingDescriptor {
             crate::traits::EmbeddingDescriptor {
                 provider: "fastembed".to_string(),
-                model: "ModelB".to_string(),
+                model: "GTEBaseENV15".to_string(),
                 revision: "onnx".to_string(),
                 dims: 4,
                 normalization: "unknown".to_string(),
@@ -4458,6 +8845,7 @@ mod tests {
     /// guard's restart guidance forever.
     #[tokio::test]
     async fn fallback_add_on_pristine_store_adopts_configured_model_and_writes() {
+        let _model_env = crate::model_choice::model_env_test_lock().await;
         let previous = std::env::var("NEUROSTRATA_MODEL").ok();
         std::env::remove_var("NEUROSTRATA_MODEL");
         let root =
@@ -4479,14 +8867,14 @@ mod tests {
         };
 
         // The store as the daemon left it: recorded pristine under
-        // the default model (ModelA here).
-        write_config("ModelA");
+        // the default model (BGESmallENV15 here).
+        write_config("BGESmallENV15");
         let seed = LadybugStore::for_testing(&db_path, 4)
             .expect("open temp database")
             .with_embed_config_dir(&config_dir)
             .with_serving_descriptor(Some(crate::traits::EmbeddingDescriptor {
                 provider: "fastembed".to_string(),
-                model: "ModelA".to_string(),
+                model: "BGESmallENV15".to_string(),
                 revision: "onnx".to_string(),
                 dims: 4,
                 normalization: "unknown".to_string(),
@@ -4497,20 +8885,20 @@ mod tests {
         assert_eq!(sidecar(&db_path)["has_data"], serde_json::json!(false));
         assert_eq!(
             sidecar(&db_path)["descriptor"]["model"],
-            serde_json::json!("ModelA")
+            serde_json::json!("BGESmallENV15")
         );
         drop(seed);
 
-        // The user configured ModelB; the daemon is stopped, so the
+        // The user configured GTEBaseENV15; the daemon is stopped, so the
         // fallback arm runs: it constructs its store unbound, builds
         // the configured embedder, and binds its descriptor.
-        write_config("ModelB");
+        write_config("GTEBaseENV15");
         let vector_store: Arc<dyn VectorStore> = Arc::new(
             LadybugStore::for_testing(&db_path, 4)
                 .expect("reopen temp database")
                 .with_embed_config_dir(&config_dir),
         );
-        let embedder: Arc<dyn crate::traits::Embedder> = Arc::new(FallbackModelBEmbedder);
+        let embedder: Arc<dyn crate::traits::Embedder> = Arc::new(FallbackGTEBaseENV15Embedder);
         prepare_fallback_write_store(&vector_store, &embedder, "probe")
             .await
             .expect("the fallback write preparation inits the store under the serving model");
@@ -4533,7 +8921,7 @@ mod tests {
             .expect("the fallback add must adopt the pristine record and proceed");
         assert_eq!(
             sidecar(&db_path)["descriptor"]["model"],
-            serde_json::json!("ModelB"),
+            serde_json::json!("GTEBaseENV15"),
             "the pristine record is adopted to the configured model"
         );
         assert_eq!(sidecar(&db_path)["has_data"], serde_json::json!(true));
@@ -4561,6 +8949,7 @@ mod tests {
     /// the pristine record is adopted.
     #[tokio::test]
     async fn fallback_edit_on_pristine_labelled_store_adopts_and_edits() {
+        let _model_env = crate::model_choice::model_env_test_lock().await;
         let previous = std::env::var("NEUROSTRATA_MODEL").ok();
         std::env::remove_var("NEUROSTRATA_MODEL");
         let root =
@@ -4594,35 +8983,35 @@ mod tests {
             metadata: serde_json::json!({}),
         };
 
-        write_config("ModelA");
+        write_config("BGESmallENV15");
         let seed = LadybugStore::for_testing(&db_path, 4)
             .expect("open temp database")
             .with_embed_config_dir(&config_dir)
-            .with_serving_descriptor(Some(descriptor("ModelA")));
+            .with_serving_descriptor(Some(descriptor("BGESmallENV15")));
         seed.init("probe").await.expect("seed init");
         seed.upsert("probe", "m1", vec![0.1, 0.2, 0.3, 0.4], payload("original"))
             .await
             .expect("seed upsert");
         drop(seed);
-        // The stale label: the sidecar reads pristine under ModelA
+        // The stale label: the sidecar reads pristine under BGESmallENV15
         // although the table holds the seeded row.
         crate::model_choice::write_store_state_identity(
             &db_path,
-            &crate::model_choice::StoreState::new(false, descriptor("ModelA")),
+            &crate::model_choice::StoreState::new(false, descriptor("BGESmallENV15")),
         )
         .expect("rewrite the sidecar to the pristine label");
 
-        write_config("ModelB");
+        write_config("GTEBaseENV15");
         let vector_store: Arc<dyn VectorStore> = Arc::new(
             LadybugStore::for_testing(&db_path, 4)
                 .expect("reopen temp database")
                 .with_embed_config_dir(&config_dir),
         );
-        let embedder: Arc<dyn crate::traits::Embedder> = Arc::new(FallbackModelBEmbedder);
+        let embedder: Arc<dyn crate::traits::Embedder> = Arc::new(FallbackGTEBaseENV15Embedder);
         prepare_fallback_write_store(&vector_store, &embedder, "probe")
             .await
             .expect("the fallback write preparation inits the store under the serving model");
-        let outcome = crate::server::edit_memory(
+        let error = crate::server::edit_memory(
             &*vector_store,
             &*embedder,
             "probe",
@@ -4632,26 +9021,42 @@ mod tests {
             "",
         )
         .await
-        .expect("the fallback edit must adopt the pristine record and proceed");
+        .expect_err("a stale pristine sidecar must not adopt over the persisted marker");
         assert!(
-            matches!(outcome, crate::server::EditOutcome::Edited),
-            "the seeded row is edited: {outcome:?}"
+            error.to_string().contains("recorded embedding model"),
+            "the refusal must name the recorded model: {error}"
         );
-        let (_, edited) = vector_store
-            .get("probe", "m1")
-            .await
-            .expect("get the edited row")
-            .expect("the edited row exists");
-        assert_eq!(edited.content, "edited");
         let content = std::fs::read_to_string(crate::model_choice::store_state_path(&db_path))
             .expect("sidecar exists");
         let sidecar: serde_json::Value = serde_json::from_str(&content).unwrap();
         assert_eq!(
             sidecar["descriptor"]["model"],
-            serde_json::json!("ModelB"),
-            "the pristine record is adopted to the configured model"
+            serde_json::json!("BGESmallENV15"),
+            "a refused fallback must leave the sidecar on the marker's model"
         );
         drop(vector_store);
+
+        // The same row is still editable under the model that actually
+        // produced its vector: the refusal did not poison the store.
+        write_config("BGESmallENV15");
+        let matching: Arc<dyn VectorStore> = Arc::new(
+            LadybugStore::for_testing(&db_path, 4)
+                .expect("reopen under the recorded model")
+                .with_embed_config_dir(&config_dir)
+                .with_serving_descriptor(Some(descriptor("BGESmallENV15"))),
+        );
+        matching.init("probe").await.expect("reopen init");
+        matching
+            .upsert("probe", "m1", vec![0.1, 0.2, 0.3, 0.4], payload("edited"))
+            .await
+            .expect("the model that produced the marker must still write the store");
+        let (_, edited) = matching
+            .get("probe", "m1")
+            .await
+            .expect("get the edited row")
+            .expect("the edited row exists");
+        assert_eq!(edited.content, "edited");
+        drop(matching);
         let _ = std::fs::remove_dir_all(&root);
         match previous {
             Some(value) => std::env::set_var("NEUROSTRATA_MODEL", value),
@@ -4672,6 +9077,7 @@ mod tests {
     /// as ingest performs it.
     #[tokio::test]
     async fn fallback_ingest_on_pristine_store_adopts_configured_model_and_writes() {
+        let _model_env = crate::model_choice::model_env_test_lock().await;
         let previous = std::env::var("NEUROSTRATA_MODEL").ok();
         std::env::remove_var("NEUROSTRATA_MODEL");
         let root =
@@ -4692,13 +9098,13 @@ mod tests {
             serde_json::from_str(&content).unwrap()
         };
 
-        write_config("ModelA");
+        write_config("BGESmallENV15");
         let seed = LadybugStore::for_testing(&db_path, 4)
             .expect("open temp database")
             .with_embed_config_dir(&config_dir)
             .with_serving_descriptor(Some(crate::traits::EmbeddingDescriptor {
                 provider: "fastembed".to_string(),
-                model: "ModelA".to_string(),
+                model: "BGESmallENV15".to_string(),
                 revision: "onnx".to_string(),
                 dims: 4,
                 normalization: "unknown".to_string(),
@@ -4709,17 +9115,17 @@ mod tests {
         assert_eq!(sidecar(&db_path)["has_data"], serde_json::json!(false));
         assert_eq!(
             sidecar(&db_path)["descriptor"]["model"],
-            serde_json::json!("ModelA")
+            serde_json::json!("BGESmallENV15")
         );
         drop(seed);
 
-        write_config("ModelB");
+        write_config("GTEBaseENV15");
         let vector_store: Arc<dyn VectorStore> = Arc::new(
             LadybugStore::for_testing(&db_path, 4)
                 .expect("reopen temp database")
                 .with_embed_config_dir(&config_dir),
         );
-        let embedder: Arc<dyn crate::traits::Embedder> = Arc::new(FallbackModelBEmbedder);
+        let embedder: Arc<dyn crate::traits::Embedder> = Arc::new(FallbackGTEBaseENV15Embedder);
         prepare_fallback_write_store(&vector_store, &embedder, "probe")
             .await
             .expect("the fallback write preparation inits the store under the serving model");
@@ -4742,7 +9148,7 @@ mod tests {
             .expect("the fallback ingest must adopt the pristine record and proceed");
         assert_eq!(
             sidecar(&db_path)["descriptor"]["model"],
-            serde_json::json!("ModelB"),
+            serde_json::json!("GTEBaseENV15"),
             "the pristine record is adopted to the configured model"
         );
         assert_eq!(sidecar(&db_path)["has_data"], serde_json::json!(true));
@@ -4775,6 +9181,7 @@ mod tests {
     /// arms perform them.
     #[tokio::test]
     async fn fallback_write_arms_prepare_store_before_mutating() {
+        let _model_env = crate::model_choice::model_env_test_lock().await;
         let previous = std::env::var("NEUROSTRATA_MODEL").ok();
         std::env::remove_var("NEUROSTRATA_MODEL");
         let root =
@@ -4808,35 +9215,35 @@ mod tests {
             metadata: serde_json::json!({}),
         };
 
-        write_config("ModelA");
+        write_config("BGESmallENV15");
         let seed = LadybugStore::for_testing(&db_path, 4)
             .expect("open temp database")
             .with_embed_config_dir(&config_dir)
-            .with_serving_descriptor(Some(descriptor("ModelA")));
+            .with_serving_descriptor(Some(descriptor("BGESmallENV15")));
         seed.init("probe").await.expect("seed init");
         seed.upsert("probe", "m1", vec![0.1, 0.2, 0.3, 0.4], payload("original"))
             .await
             .expect("seed upsert");
         drop(seed);
-        // The stale label: the sidecar reads pristine under ModelA
+        // The stale label: the sidecar reads pristine under BGESmallENV15
         // although the table holds the seeded row.
         crate::model_choice::write_store_state_identity(
             &db_path,
-            &crate::model_choice::StoreState::new(false, descriptor("ModelA")),
+            &crate::model_choice::StoreState::new(false, descriptor("BGESmallENV15")),
         )
         .expect("rewrite the sidecar to the pristine label");
 
-        write_config("ModelB");
+        write_config("GTEBaseENV15");
         let vector_store: Arc<dyn VectorStore> = Arc::new(
             LadybugStore::for_testing(&db_path, 4)
                 .expect("reopen temp database")
                 .with_embed_config_dir(&config_dir),
         );
-        let embedder: Arc<dyn crate::traits::Embedder> = Arc::new(FallbackModelBEmbedder);
+        let embedder: Arc<dyn crate::traits::Embedder> = Arc::new(FallbackGTEBaseENV15Embedder);
         prepare_fallback_write_store(&vector_store, &embedder, "probe")
             .await
             .expect("the fallback write preparation inits the store under the serving model");
-        let outcome = crate::server::set_metadata(
+        let error = crate::server::set_metadata(
             &*vector_store,
             "probe",
             "m1",
@@ -4844,31 +9251,19 @@ mod tests {
             "admin",
         )
         .await
-        .expect("the fallback SetMetadata arm must adopt the pristine record and proceed");
+        .expect_err("a stale pristine sidecar must not adopt over the persisted marker");
         assert!(
-            matches!(outcome, crate::server::MetadataOutcome::Updated),
-            "the metadata write lands: {outcome:?}"
+            error.to_string().contains("recorded embedding model"),
+            "the refusal must name the recorded model: {error}"
         );
         let (_, row) = vector_store
             .get("probe", "m1")
             .await
-            .expect("read the updated row")
+            .expect("read the unchanged row")
             .expect("the row exists");
-        assert_eq!(
-            row.metadata.get("k").and_then(serde_json::Value::as_str),
-            Some("v"),
-            "the fallback SetMetadata write survives the metadata round-trip"
-        );
-        let bus = Arc::new(crate::events::ThalamicBus::new(crate::daemon::BUS_CAPACITY));
-        let archive = crate::handlers::archive_memory::archive_memory(
-            serde_json::json!({ "namespace": "probe", "id": "m1" }),
-            vector_store.clone(),
-            bus,
-        )
-        .await;
         assert!(
-            archive.is_archived(),
-            "the fallback Archive arm must retire the row the same metadata write left behind: {archive:?}"
+            row.metadata.get("k").is_none(),
+            "the refused metadata write must leave the row untouched"
         );
         drop(vector_store);
         let _ = std::fs::remove_dir_all(&root);
@@ -5003,6 +9398,31 @@ mod tests {
         assert!(
             result.is_err(),
             "store bytes that no longer match checksums.json must fail verification"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn restore_copy_rejects_bytes_changed_after_verification() {
+        // Verification passes, then the snapshot member changes before the
+        // copy stages it: the staged copy must be re-hashed against the
+        // verified checksums and the changed bytes must not be installed.
+        let (root, snapshot_dir) = restore_verify_fixture("toctou");
+        ensure_snapshot_verified(&snapshot_dir).expect("a valid snapshot verifies");
+        std::fs::write(snapshot_dir.join("ladybug.store"), b"changed-db!").unwrap();
+
+        let target = root.join("target").join("ladybug.store");
+        std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+        let err = copy_snapshot_into_place(&snapshot_dir, &target)
+            .expect_err("bytes changed after verification are refused");
+        assert!(
+            err.to_string().contains("unverified bytes")
+                || err.to_string().contains("does not match"),
+            "the refusal names the checksum mismatch: {err}"
+        );
+        assert!(
+            !target.exists(),
+            "the unverified bytes are not installed at the target"
         );
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -5665,11 +10085,629 @@ mod tests {
         );
         let _ = std::fs::remove_dir_all(&root);
     }
+
+    // ── hooks install: the marker branch (root-marker spec 6.4) ──────────
+
+    /// A fresh git checkout whose hooks go to its own `.git/hooks`, whatever
+    /// the developer's global `core.hooksPath` says.
+    fn hooks_repo(tmp: &tempfile::TempDir, name: &str) -> std::path::PathBuf {
+        let root = dunce::canonicalize(tmp.path()).unwrap().join(name);
+        std::fs::create_dir_all(&root).unwrap();
+        for args in [
+            &["init", "-q"][..],
+            &["config", "core.hooksPath", ".git/hooks"][..],
+        ] {
+            let out = std::process::Command::new("git")
+                .args(args)
+                .current_dir(&root)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {args:?}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+        root
+    }
+
+    fn mock_registry() -> Box<dyn crate::root_marker::RootRegistry> {
+        Box::new(crate::root_marker::StoreRegistry {
+            store: Arc::new(crate::guard::testkit::MockStore::new()),
+            emb: Some(Arc::new(crate::guard::testkit::StubEmbedder)),
+            checkpoint: false,
+        })
+    }
+
+    fn marker_file(root: &std::path::Path) -> std::path::PathBuf {
+        root.join(".NeuroStrata").join("config.json")
+    }
+
+    #[tokio::test]
+    async fn hooks_install_ask_namespace_still_installs_hooks() {
+        let _env = crate::daemon::project_root_env_test_lock();
+        std::env::remove_var("NEUROSTRATA_NAMESPACE");
+        let tmp = tempfile::tempdir().unwrap();
+        let root = hooks_repo(&tmp, "example-project");
+        let opened = std::sync::atomic::AtomicBool::new(false);
+        let opened_ref = &opened;
+        let report = run_hooks_install(&root, &root, false, None, move || async move {
+            opened_ref.store(true, std::sync::atomic::Ordering::SeqCst);
+            Ok(mock_registry())
+        })
+        .await;
+        assert_eq!(report.code, 0, "{report:?}");
+        assert!(
+            root.join(".git").join("hooks").join("pre-push").is_file(),
+            "{report:?}"
+        );
+        assert!(
+            report
+                .out
+                .iter()
+                .any(|l| l.contains("hooks install --namespace <ns>")
+                    && l.contains("example-project")),
+            "{report:?}"
+        );
+        assert!(!marker_file(&root).exists());
+        assert!(
+            !opened.load(std::sync::atomic::Ordering::SeqCst),
+            "no registry needed to ask"
+        );
+    }
+
+    #[tokio::test]
+    async fn hooks_install_after_hook_hygiene_on_a_fresh_clone_still_asks() {
+        let _env = crate::daemon::project_root_env_test_lock();
+        std::env::remove_var("NEUROSTRATA_NAMESPACE");
+        let tmp = tempfile::tempdir().unwrap();
+        let root = hooks_repo(&tmp, "example-project");
+        std::fs::create_dir_all(root.join(".claude")).unwrap();
+        // The daemon's hook refresh on a clone with only a folder name to go on.
+        crate::task::hook_hygiene(&root);
+        assert_eq!(
+            crate::task::harness_plugins::resolve_namespace(&root)
+                .expect("resolves")
+                .configs,
+            Vec::<(String, String)>::new(),
+            "no harness config may carry the folder name"
+        );
+        let report =
+            run_hooks_install(&root, &root, false, None, || async { Ok(mock_registry()) }).await;
+        assert_eq!(report.code, 0, "{report:?}");
+        assert!(
+            report
+                .out
+                .iter()
+                .any(|l| l.contains("hooks install --namespace <ns>")
+                    && l.contains("example-project")),
+            "{report:?}"
+        );
+        assert!(!marker_file(&root).exists(), "{report:?}");
+    }
+
+    #[tokio::test]
+    async fn hooks_install_under_other_namespace_marker_installs_nothing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = hooks_repo(&tmp, "example-project");
+        std::fs::create_dir_all(root.join(".NeuroStrata")).unwrap();
+        std::fs::write(
+            marker_file(&root),
+            br#"{"version":1,"namespace":"other-project"}"#,
+        )
+        .unwrap();
+        let report = run_hooks_install(&root, &root, false, Some("example-project"), || async {
+            Ok(mock_registry())
+        })
+        .await;
+        assert_eq!(report.code, 1, "{report:?}");
+        assert!(
+            report.err.iter().any(|l| l.contains("other-project")),
+            "{report:?}"
+        );
+        assert!(report.out.is_empty(), "{report:?}");
+        assert!(!root.join(".git").join("hooks").join("pre-push").exists());
+        assert!(!root.join(".git").join("hooks").join("pre-commit").exists());
+        assert!(!root.join(".NeuroStrata").join("plugins").exists());
+        assert_eq!(
+            std::fs::read(marker_file(&root)).unwrap(),
+            br#"{"version":1,"namespace":"other-project"}"#.to_vec()
+        );
+    }
+
+    #[tokio::test]
+    async fn hooks_install_with_daemon_unreachable_installs_hooks_without_marker() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = hooks_repo(&tmp, "example-project");
+        let report = run_hooks_install(&root, &root, false, Some("example-project"), || async {
+            Err("no daemon answered and the store is locked".to_string())
+        })
+        .await;
+        assert_eq!(report.code, 0, "{report:?}");
+        assert!(root.join(".git").join("hooks").join("pre-push").is_file());
+        assert!(
+            report.out.iter().any(|l| l
+                == "No .NeuroStrata/config.json written: no daemon answered and the store is locked."),
+            "{report:?}"
+        );
+        assert!(!marker_file(&root).exists());
+    }
+
+    fn harness_config_namespaces(root: &std::path::Path) -> Vec<(String, String)> {
+        crate::task::harness_plugins::resolve_namespace(root)
+            .map(|r| r.configs)
+            .unwrap_or_default()
+    }
+
+    /// A bare `hooks install` that has to ask writes no namespace into a
+    /// harness config, so a second run still asks instead of writing a
+    /// marker for the folder name.
+    #[tokio::test]
+    async fn hooks_install_twice_without_a_namespace_still_asks() {
+        let _env = crate::daemon::project_root_env_test_lock();
+        std::env::remove_var("NEUROSTRATA_NAMESPACE");
+        let tmp = tempfile::tempdir().unwrap();
+        let root = hooks_repo(&tmp, "example-project");
+        std::fs::create_dir_all(root.join(".claude")).unwrap();
+        for run in 1..=2 {
+            let report =
+                run_hooks_install(&root, &root, false, None, || async { Ok(mock_registry()) })
+                    .await;
+            assert_eq!(report.code, 0, "run {run}: {report:?}");
+            assert!(
+                report
+                    .out
+                    .iter()
+                    .any(|l| l.contains("hooks install --namespace <ns>")),
+                "run {run}: {report:?}"
+            );
+            assert!(!marker_file(&root).exists(), "run {run}: {report:?}");
+            assert_eq!(
+                harness_config_namespaces(&root),
+                Vec::<(String, String)>::new(),
+                "run {run}"
+            );
+        }
+        assert!(root
+            .join(".NeuroStrata")
+            .join("plugins")
+            .join("claude")
+            .exists());
+    }
+
+    /// `--namespace` is the plugins' namespace too, even when the marker
+    /// step could not run.
+    #[tokio::test]
+    async fn hooks_install_namespace_flag_reaches_the_harness_configs() {
+        let _env = crate::daemon::project_root_env_test_lock();
+        std::env::remove_var("NEUROSTRATA_NAMESPACE");
+        let tmp = tempfile::tempdir().unwrap();
+        let root = hooks_repo(&tmp, "example-project");
+        std::fs::create_dir_all(root.join(".claude")).unwrap();
+        let report = run_hooks_install(&root, &root, false, Some("team-project"), || async {
+            Err("no daemon answered and the store is locked".to_string())
+        })
+        .await;
+        assert_eq!(report.code, 0, "{report:?}");
+        assert!(!marker_file(&root).exists());
+        let configs = harness_config_namespaces(&root);
+        assert!(!configs.is_empty(), "{report:?}");
+        assert!(
+            configs.iter().all(|(_, ns)| ns == "team-project"),
+            "{configs:?}"
+        );
+    }
+
+    /// The marker is written but the cached root cannot be set: the hooks
+    /// are installed and the command fails, saying why.
+    #[tokio::test]
+    async fn hooks_install_fails_when_the_cached_root_is_not_set() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = hooks_repo(&tmp, "example-project");
+        let report = run_hooks_install(&root, &root, false, Some("example-project"), || async {
+            Ok(Box::new(crate::root_marker::StoreRegistry {
+                store: Arc::new(crate::guard::testkit::MockStore::new()),
+                emb: None,
+                checkpoint: false,
+            }) as Box<dyn crate::root_marker::RootRegistry>)
+        })
+        .await;
+        assert_eq!(report.code, 1, "{report:?}");
+        assert!(root.join(".git").join("hooks").join("pre-push").is_file());
+        assert!(marker_file(&root).is_file());
+        assert!(
+            report.err.iter().any(|l| l.contains("could not be set")),
+            "{report:?}"
+        );
+    }
+
+    /// Run inside a split subfolder of another namespace, `hooks install`
+    /// installs nothing and sends the caller to the checkout top; it never
+    /// suggests replacing a marker.
+    #[tokio::test]
+    async fn hooks_install_inside_another_namespace_split_refuses() {
+        let _env = crate::daemon::project_root_env_test_lock();
+        std::env::remove_var("NEUROSTRATA_NAMESPACE");
+        let tmp = tempfile::tempdir().unwrap();
+        let root = hooks_repo(&tmp, "example-project");
+        let api = root.join("api");
+        for (dir, ns) in [(&root, "outer-project"), (&api, "inner-project")] {
+            std::fs::create_dir_all(dir.join(".NeuroStrata")).unwrap();
+            std::fs::write(
+                marker_file(dir),
+                format!(r#"{{"version":1,"namespace":"{ns}"}}"#),
+            )
+            .unwrap();
+        }
+        for namespace in [Some("outer-project"), None, Some("inner-project")] {
+            let report = run_hooks_install(&root, &api, false, namespace, || async {
+                Ok(mock_registry())
+            })
+            .await;
+            assert_eq!(report.code, 1, "{namespace:?}: {report:?}");
+            let text = report.err.join("\n");
+            assert!(
+                text.contains("inner-project") && text.contains("split"),
+                "{text}"
+            );
+            assert!(!text.contains("--replace"), "{text}");
+            assert!(!root.join(".git").join("hooks").join("pre-push").exists());
+        }
+        // From the checkout top it installs.
+        let report =
+            run_hooks_install(&root, &root, false, None, || async { Ok(mock_registry()) }).await;
+        assert_eq!(report.code, 0, "{report:?}");
+    }
+
+    #[tokio::test]
+    async fn hooks_install_with_namespace_writes_marker_and_hooks() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = hooks_repo(&tmp, "example-project");
+        let report = run_hooks_install(&root, &root, false, Some("example-project"), || async {
+            Ok(mock_registry())
+        })
+        .await;
+        assert_eq!(report.code, 0, "{report:?}");
+        assert!(root.join(".git").join("hooks").join("pre-push").is_file());
+        assert!(marker_file(&root).is_file());
+        assert!(
+            report.out.iter().any(|l| l.starts_with("Wrote ")),
+            "{report:?}"
+        );
+        // The file is neither committed nor ignored: one line suggests either.
+        assert!(
+            report.out.iter().any(|l| l.contains(".gitignore")),
+            "{report:?}"
+        );
+    }
+
+    /// The writer the logging tests hand the fmt layer in the stderr slot.
+    /// Production passes `std::io::stderr`; a capture buffer lets a test
+    /// read exactly what an operator would see without touching the
+    /// process's real stderr.
+    #[derive(Clone, Default)]
+    struct CapturedLog(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl CapturedLog {
+        fn text(&self) -> String {
+            String::from_utf8_lossy(&self.0.lock().unwrap()).into_owned()
+        }
+    }
+
+    impl std::io::Write for CapturedLog {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    static GLOBAL_TRACING_CAPTURE: std::sync::OnceLock<CapturedLog> = std::sync::OnceLock::new();
+    static GLOBAL_TRACING_INIT: std::sync::Once = std::sync::Once::new();
+
+    /// The capture buffer behind the process-global subscriber installed
+    /// through the production path ([`init_tracing_with_writer`], the
+    /// function [`init_tracing`] delegates to with `std::io::stderr`).
+    /// The global default can only be installed once per process, so
+    /// every test that exercises it shares this one installation and
+    /// distinguishes its own events by a unique marker. Callers hold the
+    /// `RUST_LOG` lock (via `RustLogRestore`) so the filter installed is
+    /// the default `info` filter.
+    fn globally_installed_log_capture() -> &'static CapturedLog {
+        let captured = GLOBAL_TRACING_CAPTURE.get_or_init(CapturedLog::default);
+        GLOBAL_TRACING_INIT.call_once(|| {
+            let sink = captured.clone();
+            init_tracing_with_writer(move || sink.clone());
+        });
+        captured
+    }
+
+    /// Serializes the tests that set `RUST_LOG` (the environment is
+    /// process-global) and restores the caller's prior value on drop.
+    struct RustLogRestore {
+        prior: Option<std::ffi::OsString>,
+        _lock: std::sync::MutexGuard<'static, ()>,
+    }
+
+    impl RustLogRestore {
+        fn set(value: Option<&str>) -> Self {
+            let lock = crate::daemon::project_root_env_test_lock_blocking();
+            let prior = std::env::var_os("RUST_LOG");
+            match value {
+                Some(v) => std::env::set_var("RUST_LOG", v),
+                None => std::env::remove_var("RUST_LOG"),
+            }
+            Self { prior, _lock: lock }
+        }
+    }
+
+    impl Drop for RustLogRestore {
+        fn drop(&mut self) {
+            match &self.prior {
+                Some(v) => std::env::set_var("RUST_LOG", v),
+                None => std::env::remove_var("RUST_LOG"),
+            }
+        }
+    }
+
+    #[test]
+    fn tracing_output_reaches_stderr() {
+        // Default filter: info (no `RUST_LOG` set).
+        let _env = RustLogRestore::set(None);
+        // The event below is emitted with no `with_default` wrapper: it
+        // dispatches to the subscriber installed globally through the
+        // production install path, whose writer slot production fills
+        // with `std::io::stderr`. If `init_tracing` failed to install
+        // the global subscriber, or installed it over the wrong writer
+        // or filter, this capture would not see the event.
+        let captured = globally_installed_log_capture();
+        // The production entry point itself also runs, and running it
+        // twice in one process is not an error: a re-exec'd helper or an
+        // embedded caller must never panic on the one-shot global. (Once
+        // a global is installed these are no-ops, so they cannot disturb
+        // the capture installed above.)
+        init_tracing();
+        init_tracing();
+
+        tracing::info!("tracing_output_reaches_stderr marker");
+        let text = captured.text();
+        assert!(
+            text.contains("tracing_output_reaches_stderr marker"),
+            "the info event lands in the stderr slot: {text}"
+        );
+        assert!(
+            text.contains("INFO"),
+            "the default filter admits info, formatted with its level: {text}"
+        );
+        assert!(
+            !text.contains('\u{1b}'),
+            "the stderr sink is plain text, with ANSI escapes off: {text}"
+        );
+    }
+
+    #[test]
+    fn stdout_carries_no_log_output() {
+        let _env = RustLogRestore::set(None);
+        // The globally installed subscriber (production install path;
+        // its writer slot is the stderr slot production fills with
+        // `std::io::stderr`) is the only log writer in play: the event
+        // below is emitted bare, with no `with_default` wrapper, so it
+        // goes wherever the global subscriber sends it.
+        let captured = globally_installed_log_capture();
+        // A plain buffer plays stdout, written the way the stdio loop
+        // writes a protocol frame.
+        let mut stdout_role: Vec<u8> = Vec::new();
+        stdout_role.extend_from_slice(b"{\"jsonrpc\":\"2.0\",\"id\":1}\n");
+        tracing::info!("stdout_carries_no_log_output marker");
+        assert_eq!(
+            String::from_utf8(stdout_role).unwrap(),
+            "{\"jsonrpc\":\"2.0\",\"id\":1}\n",
+            "stdout carries protocol bytes only -- no log output"
+        );
+        assert!(
+            captured
+                .text()
+                .contains("stdout_carries_no_log_output marker"),
+            "the log line went to the stderr slot instead"
+        );
+    }
+
+    #[test]
+    fn rust_log_filter_is_honored() {
+        let _env = RustLogRestore::set(Some("error"));
+        let captured = CapturedLog::default();
+        let sink = captured.clone();
+        let subscriber = tracing_fmt_subscriber(move || sink.clone(), tracing_env_filter());
+        tracing::subscriber::with_default(subscriber, || {
+            tracing::info!("rust_log_filter_is_honored info marker");
+            tracing::error!("rust_log_filter_is_honored error marker");
+        });
+        let text = captured.text();
+        assert!(
+            text.contains("rust_log_filter_is_honored error marker"),
+            "the error event passes the RUST_LOG=error filter: {text}"
+        );
+        assert!(
+            !text.contains("rust_log_filter_is_honored info marker"),
+            "the info event is suppressed by RUST_LOG=error: {text}"
+        );
+    }
+
+    #[test]
+    fn unparsable_rust_log_falls_back_to_info() {
+        // `lolwut` is not a level, so the directive is invalid and the
+        // parser errors: the fallback must yield the `info` default -- not a
+        // bricked startup, and not a permissive filter that lets everything
+        // through.
+        let _env = RustLogRestore::set(Some("neurostrata_mcp=lolwut"));
+        let captured = CapturedLog::default();
+        let sink = captured.clone();
+        let subscriber = tracing_fmt_subscriber(move || sink.clone(), tracing_env_filter());
+        tracing::subscriber::with_default(subscriber, || {
+            tracing::info!("unparsable_rust_log_falls_back_to_info info marker");
+            tracing::debug!("unparsable_rust_log_falls_back_to_info debug marker");
+        });
+        let text = captured.text();
+        assert!(
+            text.contains("unparsable_rust_log_falls_back_to_info info marker"),
+            "the info event passes the fallback filter: {text}"
+        );
+        assert!(
+            !text.contains("unparsable_rust_log_falls_back_to_info debug marker"),
+            "the debug event is suppressed -- the fallback is info, not trace: {text}"
+        );
+    }
+
+    #[test]
+    fn final_checkpoint_report_is_the_exit_report_whole_content() {
+        let root =
+            std::env::temp_dir().join(format!("ns-exit-report-content-{}", uuid::Uuid::new_v4()));
+        let db = root.join("ladybug.db");
+        std::fs::create_dir_all(&root).unwrap();
+
+        // Longer stale bytes, then a shorter report: a truncate-then-write
+        // must leave exactly the new report, never the old tail after it.
+        std::fs::write(
+            daemon_exit_report_path(&db),
+            b"error: an earlier, longer report",
+        )
+        .unwrap();
+        write_final_checkpoint_report(&db, FINAL_CHECKPOINT_OK);
+        assert_eq!(
+            std::fs::read_to_string(daemon_exit_report_path(&db)).unwrap(),
+            format!("{}\n{}", std::process::id(), FINAL_CHECKPOINT_OK),
+            "the exit report is the pid line plus the report, and nothing else"
+        );
+
+        write_final_checkpoint_report(&db, "error: the checkpoint failed");
+        assert_eq!(
+            std::fs::read_to_string(daemon_exit_report_path(&db)).unwrap(),
+            format!("{}\nerror: the checkpoint failed", std::process::id()),
+            "a shorter report leaves no tail of the previous, longer one"
+        );
+        assert!(
+            !daemon_lock_path(&db).exists(),
+            "the final checkpoint report never shares the lock file"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn await_restore_barrier(path: &std::path::Path) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        while !path.exists() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for the restore barrier {}",
+                path.display()
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn restore_holds_target_open_lock_until_database_and_provenance_are_installed() {
+        // A snapshot with a database bytes file and a store-state sidecar is
+        // enough to make the install window observable: the sidecar is the
+        // recorded provenance a concurrent opener must not see missing (or
+        // unverified) before the restore releases the target.
+        let (root, snapshot) = restore_verify_fixture("restore-lock");
+        std::fs::write(
+            snapshot.join("ladybug.store.store-state.json"),
+            b"{\"version\":1}",
+        )
+        .unwrap();
+        crate::storage::snapshot::write_checksums(&snapshot).unwrap();
+        let target = root.join("target").join("ladybug.store");
+        std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+
+        restore_test_barrier::arm(&target, &root);
+        let snapshot_for_thread = snapshot.clone();
+        let target_for_thread = target.clone();
+        let restore = std::thread::spawn(move || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(restore_snapshot_into(
+                    &snapshot_for_thread,
+                    &target_for_thread,
+                ))
+        });
+
+        // Phase 1: the lock is taken before the destination is re-checked,
+        // so a restore already excludes every other opener while the target
+        // does not exist yet.
+        await_restore_barrier(&root.join("restore-locked-entered"));
+        assert!(
+            !target.exists(),
+            "the target is not installed before the copy starts"
+        );
+        assert!(
+            try_take_store_lock(&target)
+                .expect("the lock file can be probed")
+                .is_none(),
+            "the restore owns the target lock before the database exists"
+        );
+        std::fs::write(root.join("restore-locked-release"), b"go").unwrap();
+
+        // Phase 2: database and provenance are installed, and the restore
+        // still holds the lock through the post-install verification.
+        await_restore_barrier(&root.join("restore-installed-entered"));
+        assert_eq!(
+            std::fs::read(&target).expect("the database is installed"),
+            b"snapshot-db"
+        );
+        assert!(
+            crate::model_choice::store_state_path(&target).exists(),
+            "the store-state provenance sidecar is installed with the database"
+        );
+        assert!(
+            try_take_store_lock(&target)
+                .expect("the lock file can be probed")
+                .is_none(),
+            "the restore still owns the lock after database and provenance are installed"
+        );
+        std::fs::write(root.join("restore-installed-release"), b"go").unwrap();
+
+        // Phase 3: verification is about to run (the store open and the
+        // namespace listing). The lock must still be held at this phase
+        // boundary: a restore that released the lock after installation
+        // but before verification would let a concurrent opener observe
+        // the store mid-verification, and this probe is what catches it.
+        await_restore_barrier(&root.join("restore-verifying-entered"));
+        assert!(
+            try_take_store_lock(&target)
+                .expect("the lock file can be probed")
+                .is_none(),
+            "the restore still owns the lock while verification is in progress"
+        );
+        std::fs::write(root.join("restore-verifying-release"), b"go").unwrap();
+
+        let outcome = restore.join().expect("the restore thread does not panic");
+        assert!(
+            outcome.is_err(),
+            "the fixture's database bytes are not an openable store"
+        );
+        assert!(
+            try_take_store_lock(&target)
+                .expect("the lock file can be probed")
+                .is_some(),
+            "the target lock is released once the restore finishes, even on failure"
+        );
+
+        restore_test_barrier::disarm();
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }
 
-/// Where every CLI HTTP call goes. A constant because `bus-metrics` names it
-/// in a refusal an operator has to be able to copy.
-const DAEMON_ADDR: &str = "127.0.0.1:34343";
+/// The daemon address for every CLI HTTP call: the process-wide resolver
+/// decision, or the built-in default for direct unit-test helpers.
+fn resolved_daemon_addr() -> crate::daemon_addr::DaemonAddr {
+    crate::daemon_addr::current_or_default()
+}
 
 /// The auth headers every CLI HTTP call carries: the daemon bearer, and
 /// -- for the destructive-class commands -- the operator token (DR-5).
@@ -5717,6 +10755,39 @@ fn daemon_operator_client() -> reqwest::Client {
 /// this machine hangs rather than refuses: untimed, this command can hang with
 /// no output at all instead of reporting a daemon that is not there.
 const BUS_METRICS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// A gate scan reads the shared store and can exceed ten seconds under load.
+/// Keep the request bounded without treating a slow healthy daemon as absent.
+fn task_gate_timeout() -> std::time::Duration {
+    std::time::Duration::from_secs(60)
+}
+
+async fn request_task_gate(
+    client: &reqwest::Client,
+    daemon_addr: &str,
+    namespace: &str,
+    strict: bool,
+    scope: &crate::task::gate::GateScope,
+) -> Result<serde_json::Value, String> {
+    match client
+        .post(format!("http://{}/tasks/gate", daemon_addr))
+        .json(&task_gate_request(namespace, strict, scope))
+        .timeout(task_gate_timeout())
+        .send()
+        .await
+    {
+        Ok(resp) if resp.status().is_success() => match resp.text().await {
+            Ok(body) => serde_json::from_str::<serde_json::Value>(&body)
+                .map_err(|e| format!("the daemon's gate reply could not be read: {}", e)),
+            Err(e) => Err(format!("the daemon's gate reply could not be read: {}", e)),
+        },
+        Ok(resp) => Err(format!(
+            "the daemon answered {} on /tasks/gate",
+            resp.status()
+        )),
+        Err(e) => Err(format!("the request to the daemon failed: {}", e)),
+    }
+}
 
 /// The exit code both refusal paths use. Non-zero so `bus-metrics | jq` and any
 /// `set -e` script see the failure rather than reading absence of data as
@@ -5824,9 +10895,16 @@ async fn run_bus_metrics(
 /// handler's backtrace capture, which would then fault inside the handler
 /// and lose the breadcrumb. `on_thread_start` is the only hook tokio offers
 /// for a per-thread setup, and it covers the worker threads.
+///
+/// Blocking threads never expire. The engine keeps one result buffer per
+/// thread that has run a query and drops it only when the database closes, so
+/// a thread that ends leaves its buffer in the pool for good. Tokio's default
+/// ends a blocking thread after ten idle seconds, which fills the pool over
+/// hours of ordinary use.
 fn runtime() -> anyhow::Result<tokio::runtime::Runtime> {
     Ok(tokio::runtime::Builder::new_multi_thread()
         .enable_all()
+        .thread_keep_alive(std::time::Duration::MAX)
         .on_thread_start(|| {
             if let Err(e) = crash::install_alt_stack() {
                 tracing::warn!("install_alt_stack failed: {e}");
@@ -5883,7 +10961,9 @@ fn export_uncoordinated_fallback(
 /// checksummed member — as recorded identity with no integrity check.
 /// Err carries the verification error, or the report's error text when
 /// verification completed but judged the snapshot invalid.
-fn ensure_snapshot_verified(dir: &std::path::Path) -> anyhow::Result<()> {
+fn ensure_snapshot_verified(
+    dir: &std::path::Path,
+) -> anyhow::Result<Option<crate::storage::snapshot::SnapshotChecksums>> {
     match crate::storage::verify_snapshot(dir) {
         Ok(report) if report.integrity_ok => {
             // #209: an uncoordinated (`--no-open`) snapshot is precisely what
@@ -5897,7 +10977,10 @@ fn ensure_snapshot_verified(dir: &std::path::Path) -> anyhow::Result<()> {
                     report.provenance
                 );
             }
-            Ok(())
+            // Hand the verified checksum map back: the restore must check the
+            // staged copies against exactly what verification accepted, not
+            // re-read a file that could have changed since (J-11).
+            Ok(report.checksums)
         }
         Ok(report) => Err(anyhow::anyhow!(
             "{}",
@@ -5909,16 +10992,1362 @@ fn ensure_snapshot_verified(dir: &std::path::Path) -> anyhow::Result<()> {
     }
 }
 
+/// Stage one snapshot member beside its target under the same hardened rules
+/// as WAL preservation (`#212a`): the staged file is created exclusively
+/// (`create_new`), mode 0600, and is never opened through a symlink.
+///
+/// The staging directory is private and newly created by this restore, so any
+/// pre-existing entry at the stage path is foreign: it is refused, never
+/// unlinked (J-7). A symlinked stage path is refused for the same reason.
+fn stage_snapshot_member(from: &std::path::Path, stage: &std::path::Path) -> std::io::Result<u64> {
+    match std::fs::symlink_metadata(stage) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                format!("refusing to stage through symlink path {stage:?}"),
+            ));
+        }
+        Ok(_) => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                format!(
+                    "refusing to overwrite an unexpected entry at stage path {stage:?}; this restore did not create it"
+                ),
+            ));
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    crate::store::ladybug::copy_regular_file_create_new_0600(from, stage)
+}
+
+/// Name of the creator marker written inside a restore staging directory. A
+/// staging directory without it is not provably a leftover of ours until it
+/// is older than [`RESTORE_STAGE_MARKER_GRACE`], and is never removed before.
+const RESTORE_STAGE_MARKER: &str = "creator-pid";
+
+/// How old a marker-less staging-shaped directory must be before reclaim may
+/// take it. A live restore writes the marker immediately after creating the
+/// directory, so a missing marker this old means the crash happened before
+/// the write -- otherwise the directory would leak forever (P3-3).
+const RESTORE_STAGE_MARKER_GRACE: std::time::Duration = std::time::Duration::from_secs(3600);
+
+/// Companion suffixes stashed/restored as a group. Index is the stash slot
+/// (`stash-<index>`) used by the stage-dir scheme; order must stay stable.
+const RESTORE_COMPANION_SUFFIXES: [&str; 5] = [
+    ".wal",
+    ".wal.checkpoint",
+    ".store-state.json",
+    ".shadow",
+    ".pinned.tmp",
+];
+
+/// Prefix shared by every staging directory for a target: `.<name>.restore-`.
+/// A sweep matches on it, so a dead restore's leftover is findable even though
+/// the rest of the name (pid + random nonce) is not predictable.
+fn restore_stage_prefix(target_name: &std::ffi::OsStr) -> std::ffi::OsString {
+    let mut prefix = std::ffi::OsString::from(".");
+    prefix.push(target_name);
+    prefix.push(".restore-");
+    prefix
+}
+
+/// Recover the target file name from a stage dir named
+/// `.<target>.restore-<pid>-<nonce>`. Uses encoded bytes so non-UTF-8 target
+/// names survive (J-6).
+fn restore_stage_target_name(stage_dir: &std::path::Path) -> Option<std::ffi::OsString> {
+    let name = stage_dir.file_name()?;
+    let bytes = name.as_encoded_bytes();
+    if !bytes.starts_with(b".") {
+        return None;
+    }
+    let needle = b".restore-";
+    let rel = bytes[1..]
+        .windows(needle.len())
+        .rposition(|w| w == needle)
+        .map(|p| p + 1)?;
+    if rel <= 1 {
+        return None;
+    }
+    let target = &bytes[1..rel];
+    if target.is_empty() {
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        Some(std::ffi::OsStr::from_bytes(target).to_os_string())
+    }
+    #[cfg(not(unix))]
+    {
+        // Fallback: best-effort UTF-8; non-Unix does not use the reclaim path.
+        Some(std::ffi::OsString::from(
+            String::from_utf8_lossy(target).into_owned(),
+        ))
+    }
+}
+
+/// Durable commit journal inside a restore staging directory. Each member's
+/// identity is recorded before its rename and the rename is recorded after,
+/// so a crash mid-commit is completed -- or, once an `abort` record exists,
+/// undone -- by the next restore instead of leaving a mixed store set (P2-6).
+const RESTORE_COMMIT_JOURNAL: &str = "commit-journal";
+
+/// Which restore-set entry a journal line names: the store file itself or a
+/// companion by its suffix slot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum JournalSlot {
+    Store,
+    Companion(usize),
+}
+
+impl JournalSlot {
+    fn code(self) -> usize {
+        match self {
+            JournalSlot::Store => 0,
+            JournalSlot::Companion(index) => index + 1,
+        }
+    }
+
+    fn from_code(code: usize) -> Option<Self> {
+        match code {
+            0 => Some(JournalSlot::Store),
+            n if n <= RESTORE_COMPANION_SUFFIXES.len() => Some(JournalSlot::Companion(n - 1)),
+            _ => None,
+        }
+    }
+
+    fn dest(self, target: &std::path::Path) -> std::path::PathBuf {
+        match self {
+            JournalSlot::Store => target.to_path_buf(),
+            JournalSlot::Companion(index) => {
+                let mut os = target.as_os_str().to_os_string();
+                os.push(RESTORE_COMPANION_SUFFIXES[index]);
+                std::path::PathBuf::from(os)
+            }
+        }
+    }
+}
+
+/// The identity fields the journal records for a staged member, compared the
+/// same way [`same_moved_identity`] compares live metadata.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct JournalIdentity {
+    dev: u64,
+    ino: u64,
+    len: u64,
+    mtime: i64,
+    mtime_nsec: i64,
+}
+
+impl JournalIdentity {
+    fn of(meta: &std::fs::Metadata) -> Self {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            Self {
+                dev: meta.dev(),
+                ino: meta.ino(),
+                len: meta.len(),
+                mtime: meta.mtime(),
+                mtime_nsec: meta.mtime_nsec(),
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let modified = meta
+                .modified()
+                .ok()
+                .and_then(|m| m.duration_since(std::time::UNIX_EPOCH).ok());
+            Self {
+                dev: 0,
+                ino: 0,
+                len: meta.len(),
+                mtime: modified.map(|d| d.as_secs() as i64).unwrap_or(0),
+                mtime_nsec: modified.map(|d| i64::from(d.subsec_nanos())).unwrap_or(0),
+            }
+        }
+    }
+
+    fn matches(self, meta: &std::fs::Metadata) -> bool {
+        let now = Self::of(meta);
+        #[cfg(unix)]
+        {
+            now == self
+        }
+        #[cfg(not(unix))]
+        {
+            now.len == self.len && now.mtime == self.mtime && now.mtime_nsec == self.mtime_nsec
+        }
+    }
+
+    fn encode(self) -> String {
+        format!(
+            "{} {} {} {} {}",
+            self.dev, self.ino, self.len, self.mtime, self.mtime_nsec
+        )
+    }
+
+    fn parse(parts: &[&str]) -> Option<Self> {
+        Some(Self {
+            dev: parts.first()?.parse().ok()?,
+            ino: parts.get(1)?.parse().ok()?,
+            len: parts.get(2)?.parse().ok()?,
+            mtime: parts.get(3)?.parse().ok()?,
+            mtime_nsec: parts.get(4)?.parse().ok()?,
+        })
+    }
+}
+
+/// One journaled member: the stage-file index, which target entry it becomes,
+/// the identity it had when staged, and whether its rename was recorded.
+struct JournalMember {
+    index: usize,
+    slot: JournalSlot,
+    identity: JournalIdentity,
+    installed: bool,
+}
+
+#[derive(Default)]
+struct RestoreJournal {
+    members: Vec<JournalMember>,
+    /// How many members the commit intended to install; a journal that does
+    /// not account for all of them can never be rolled forward.
+    expected: Option<usize>,
+}
+
+impl RestoreJournal {
+    fn member(&mut self, index: usize) -> Option<&mut JournalMember> {
+        self.members.iter_mut().find(|m| m.index == index)
+    }
+
+    /// Parse what was durably written. A torn final line (crash mid-append) is
+    /// simply not a record: only complete, well-formed lines count.
+    fn parse(contents: &str) -> Self {
+        let mut journal = Self::default();
+        for line in contents.lines() {
+            let parts: Vec<&str> = line.split_whitespace().collect();
+            match parts.as_slice() {
+                ["m", index, code, rest @ ..] => {
+                    let parsed = index
+                        .parse()
+                        .ok()
+                        .zip(code.parse().ok().and_then(JournalSlot::from_code))
+                        .zip(JournalIdentity::parse(rest));
+                    let Some(((index, slot), identity)) = parsed else {
+                        continue;
+                    };
+                    if let Some(existing) = journal.member(index) {
+                        existing.slot = slot;
+                        existing.identity = identity;
+                        existing.installed = false;
+                    } else {
+                        journal.members.push(JournalMember {
+                            index,
+                            slot,
+                            identity,
+                            installed: false,
+                        });
+                    }
+                }
+                ["i", index] => {
+                    if let Ok(index) = index.parse() {
+                        if let Some(member) = journal.member(index) {
+                            member.installed = true;
+                        }
+                    }
+                }
+                ["set", count] => journal.expected = count.parse().ok(),
+                _ => {}
+            }
+        }
+        journal
+    }
+}
+
+/// Append one record and make it durable before the commit step it describes.
+fn append_restore_journal(stage_dir: &std::path::Path, line: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    let path = stage_dir.join(RESTORE_COMMIT_JOURNAL);
+    let existed = path.exists();
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)?;
+    file.write_all(line.as_bytes())?;
+    file.write_all(b"\n")?;
+    file.sync_all()?;
+    if !existed {
+        #[cfg(unix)]
+        std::fs::File::open(stage_dir)?.sync_all()?;
+    }
+    Ok(())
+}
+
+/// Which target entry a staged member becomes, for the journal. Every member
+/// is the store file or one of the stashed companion suffixes.
+fn restore_journal_slot(target: &std::path::Path, dest: &std::path::Path) -> Option<JournalSlot> {
+    if dest == target {
+        return Some(JournalSlot::Store);
+    }
+    (0..RESTORE_COMPANION_SUFFIXES.len())
+        .find(|index| JournalSlot::Companion(*index).dest(target) == dest)
+        .map(JournalSlot::Companion)
+}
+
+/// What replaying a commit journal decided.
+enum ReplayOutcome {
+    /// Nothing was committed: the ordinary reclaim continues.
+    NoCommit,
+    /// The whole journaled set is installed and was kept (roll forward).
+    Completed,
+    /// The partial set was undone and the stage cleaned up.
+    RolledBack,
+    /// The journal describes a state that cannot be completed or undone
+    /// safely; the stage directory is kept for manual recovery.
+    Unfinished,
+}
+
+/// Recover a crashed restore's commit from its durable journal (P2-6).
+///
+/// A fully journaled and installed set is kept: every member was recorded and
+/// verified, so completing is just discarding the superseded stashes. Anything
+/// less is undone: a restore only runs when the target did not exist, so
+/// removing the installed members and putting the stashed companions back
+/// returns the target to its exact pre-restore state.
+fn replay_restore_commit_journal(
+    stage_dir: &std::path::Path,
+    scan: &StageScan,
+) -> std::io::Result<ReplayOutcome> {
+    let Some(target_name) = restore_stage_target_name(stage_dir) else {
+        return Ok(ReplayOutcome::Unfinished);
+    };
+    let Some(parent) = stage_dir.parent() else {
+        return Ok(ReplayOutcome::Unfinished);
+    };
+    let target = parent.join(target_name);
+    let Ok(contents) = std::fs::read_to_string(stage_dir.join(RESTORE_COMMIT_JOURNAL)) else {
+        return Ok(ReplayOutcome::Unfinished);
+    };
+    let journal = RestoreJournal::parse(&contents);
+    if journal.members.is_empty() {
+        return Ok(ReplayOutcome::NoCommit);
+    }
+    let fully_installed = journal.expected == Some(journal.members.len())
+        && journal.members.iter().all(|member| {
+            member.installed
+                && std::fs::symlink_metadata(member.slot.dest(&target))
+                    .map(|meta| member.identity.matches(&meta))
+                    .unwrap_or(false)
+        });
+    if fully_installed {
+        // Discard superseded stashes and any staged-member/marker residue the
+        // scan already validated, then remove the stage dir itself. The
+        // creator-pid marker is a scanned entry too; leaving it behind makes
+        // remove_dir fail and leaks the stage (P1 review).
+        for entry in scanned_entries_matching(scan, |name| name.starts_with("stash-")) {
+            let _ = std::fs::remove_file(stage_dir.join(&entry.name));
+        }
+        for entry in scanned_entries_matching(scan, |name| name.starts_with("member-")) {
+            let _ = std::fs::remove_file(stage_dir.join(&entry.name));
+        }
+        let _ = std::fs::remove_file(stage_dir.join(RESTORE_COMMIT_JOURNAL));
+        let _ = std::fs::remove_file(stage_dir.join(RESTORE_STAGE_MARKER));
+        std::fs::remove_dir(stage_dir)?;
+        return Ok(ReplayOutcome::Completed);
+    }
+    for member in &journal.members {
+        let dest = member.slot.dest(&target);
+        let ours = std::fs::symlink_metadata(&dest)
+            .map(|meta| member.identity.matches(&meta))
+            .unwrap_or(false);
+        if ours && std::fs::remove_file(&dest).is_err() {
+            return Ok(ReplayOutcome::Unfinished);
+        }
+    }
+    for entry in scanned_entries_matching(scan, |name| name.starts_with("stash-")) {
+        let Some(index) = entry
+            .name
+            .to_string_lossy()
+            .strip_prefix("stash-")
+            .and_then(|rest| rest.parse::<usize>().ok())
+        else {
+            return Ok(ReplayOutcome::Unfinished);
+        };
+        let dest = JournalSlot::Companion(index).dest(&target);
+        let stash = stage_dir.join(&entry.name);
+        match rename_noreplace(&stash, &dest) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            // A foreign entry now owns the companion path: keep the stash.
+            Err(_) => return Ok(ReplayOutcome::Unfinished),
+        }
+    }
+    for entry in scanned_entries_matching(scan, |name| name.starts_with("member-")) {
+        let _ = std::fs::remove_file(stage_dir.join(&entry.name));
+    }
+    let _ = std::fs::remove_file(stage_dir.join(RESTORE_COMMIT_JOURNAL));
+    let _ = std::fs::remove_file(stage_dir.join(RESTORE_STAGE_MARKER));
+    std::fs::remove_dir(stage_dir)?;
+    Ok(ReplayOutcome::RolledBack)
+}
+
+/// The scanned entries whose names satisfy `want`. Replay deletes only entries
+/// the scan already validated, never a name read fresh from the directory.
+fn scanned_entries_matching(
+    scan: &StageScan,
+    want: impl Fn(&str) -> bool,
+) -> impl Iterator<Item = &StageEntry> {
+    scan.entries
+        .iter()
+        .filter(move |entry| want(&entry.name.to_string_lossy()))
+}
+
+/// Whether `pid` names a live process. On Linux `/proc/<pid>` is
+/// authoritative; elsewhere a pid is assumed live, because reclaiming a
+/// directory on a guess is worse than refusing it.
+fn process_is_alive(pid: u32) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        std::path::Path::new(&format!("/proc/{pid}")).exists()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = pid;
+        true
+    }
+}
+
+/// Stage directories this process currently owns. A stage that this process
+/// retained after a failed restore is removed from the set, so a later sweep
+/// may reclaim it; a stage still held by an in-flight restore is not.
+fn live_stages() -> &'static std::sync::Mutex<std::collections::HashSet<std::path::PathBuf>> {
+    static LIVE: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashSet<std::path::PathBuf>>,
+    > = std::sync::OnceLock::new();
+    LIVE.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()))
+}
+
+fn register_live_stage(stage_dir: &std::path::Path) {
+    live_stages()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(stage_dir.to_path_buf());
+}
+
+fn forget_live_stage(stage_dir: &std::path::Path) {
+    live_stages()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(stage_dir);
+}
+
+fn live_stage_is_registered(stage_dir: &std::path::Path) -> bool {
+    live_stages()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains(stage_dir)
+}
+
+/// A loud, testable sentence for a stage kept for manual recovery.
+fn retained_stage_warning(stage_dir: &std::path::Path) -> String {
+    let has_discard = std::fs::read_dir(stage_dir)
+        .ok()
+        .into_iter()
+        .flatten()
+        .flatten()
+        .any(|e| e.file_name().to_string_lossy().starts_with("discard-"));
+    let cause = if has_discard {
+        "quarantined foreign entries and/or stashed companions"
+    } else {
+        "stashed companions"
+    };
+    format!(
+        "warning: could not fully restore {}; keeping {} for manual recovery",
+        cause,
+        stage_dir.display()
+    )
+}
+
+/// One validated entry of a dead stage, with the identity captured at scan
+/// time so cleanup can prove it unlinks the same entry it validated.
+struct StageEntry {
+    name: std::ffi::OsString,
+    file_type: std::fs::FileType,
+    meta: std::fs::Metadata,
+}
+
+struct StageScan {
+    entries: Vec<StageEntry>,
+    stash_indices: Vec<usize>,
+    /// A durable commit journal is present; the commit must be replayed
+    /// before anything is unlinked (P2-6).
+    commit_journal: bool,
+}
+
+/// Whether two metadata reads still name the same directory entry. The inode
+/// pair is the identity here; ctime is deliberately not compared because a
+/// hard-link reservation changes the stash's link count and ctime.
+fn same_stage_entry(before: &std::fs::Metadata, after: &std::fs::Metadata) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        before.dev() == after.dev() && before.ino() == after.ino() && before.len() == after.len()
+    }
+    #[cfg(not(unix))]
+    {
+        before.len() == after.len() && before.modified().ok() == after.modified().ok()
+    }
+}
+
+/// Validate a staging directory left behind by a crashed restore, returning
+/// its entries (with identities) or `None` when it is not provably ours: a
+/// real directory (never a symlink), owned by this user, carrying our creator
+/// marker naming a pid that is no longer alive -- or, when the marker is
+/// missing because the crash preceded its write, older than
+/// [`RESTORE_STAGE_MARKER_GRACE`] -- and holding only entries this restore's
+/// scheme creates (the marker, staged `member-*` copies, `stash-*`
+/// companions). Anything else -- a live pid, a malformed marker, another
+/// owner, a file or symlink, an unknown entry -- is left alone and reported
+/// as not reclaimable, so a planted directory cannot be destroyed while a
+/// crashed restore is still cleaned up (J-3, J-4, J-5).
+fn scan_dead_stage_dir(stage_dir: &std::path::Path) -> std::io::Result<Option<StageScan>> {
+    let meta = std::fs::symlink_metadata(stage_dir)?;
+    if !meta.file_type().is_dir() {
+        return Ok(None);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        // SAFETY: geteuid is always safe to call.
+        if meta.uid() != unsafe { libc::geteuid() } {
+            return Ok(None);
+        }
+    }
+    let marker_path = stage_dir.join(RESTORE_STAGE_MARKER);
+    let marker_meta = match std::fs::symlink_metadata(&marker_path) {
+        Ok(m) if m.file_type().is_file() => Some(m),
+        _ => None,
+    };
+    // A marker-less directory is taken only after the grace period: a live
+    // restore writes the marker right after the directory, so one this old
+    // crashed before that write, and without reclaim it would leak forever
+    // (P3-3).
+    if marker_meta.is_none() {
+        let old_enough = meta
+            .modified()
+            .ok()
+            .and_then(|modified| modified.elapsed().ok())
+            .is_some_and(|age| age >= RESTORE_STAGE_MARKER_GRACE);
+        if !old_enough {
+            return Ok(None);
+        }
+    }
+    let pid: Option<u32> = match marker_meta {
+        Some(_) => match std::fs::read_to_string(&marker_path) {
+            Ok(marker) => match marker.trim().parse::<u32>() {
+                Ok(pid) => Some(pid),
+                Err(_) => return Ok(None),
+            },
+            Err(_) => return Ok(None),
+        },
+        None => None,
+    };
+    if let Some(pid) = pid {
+        if pid == std::process::id() {
+            // A stage this process retained is dead; one still in flight is not.
+            if live_stage_is_registered(stage_dir) {
+                return Ok(None);
+            }
+        } else if process_is_alive(pid) {
+            return Ok(None);
+        }
+    }
+
+    let mut entries: Vec<StageEntry> = Vec::new();
+    let mut stash_indices: Vec<usize> = Vec::new();
+    let mut commit_journal = false;
+    for entry in std::fs::read_dir(stage_dir)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let ftype = entry.file_type()?;
+        let entry_meta = std::fs::symlink_metadata(entry.path())?;
+        if name == std::ffi::OsStr::new(RESTORE_COMMIT_JOURNAL) {
+            if !ftype.is_file() || commit_journal {
+                return Ok(None);
+            }
+            commit_journal = true;
+            entries.push(StageEntry {
+                name,
+                file_type: ftype,
+                meta: entry_meta,
+            });
+            continue;
+        }
+        if name == std::ffi::OsStr::new(RESTORE_STAGE_MARKER) {
+            if !ftype.is_file() {
+                return Ok(None);
+            }
+            entries.push(StageEntry {
+                name,
+                file_type: ftype,
+                meta: entry_meta,
+            });
+            continue;
+        }
+        let name_lossy = name.to_string_lossy();
+        if let Some(rest) = name_lossy.strip_prefix("member-") {
+            if !ftype.is_file() || rest.is_empty() || !rest.chars().all(|c| c.is_ascii_digit()) {
+                return Ok(None);
+            }
+            entries.push(StageEntry {
+                name,
+                file_type: ftype,
+                meta: entry_meta,
+            });
+            continue;
+        }
+        if let Some(rest) = name_lossy.strip_prefix("stash-") {
+            if !(ftype.is_file() || ftype.is_symlink()) {
+                return Ok(None);
+            }
+            let Ok(index) = rest.parse::<usize>() else {
+                return Ok(None);
+            };
+            if index >= RESTORE_COMPANION_SUFFIXES.len() || stash_indices.contains(&index) {
+                return Ok(None);
+            }
+            stash_indices.push(index);
+            entries.push(StageEntry {
+                name,
+                file_type: ftype,
+                meta: entry_meta,
+            });
+            continue;
+        }
+        return Ok(None);
+    }
+    stash_indices.sort_unstable();
+    Ok(Some(StageScan {
+        entries,
+        stash_indices,
+        commit_journal,
+    }))
+}
+
+/// Reclaim a staging directory left behind by a crashed restore (see
+/// [`scan_dead_stage_dir`]). Stashes are first reserved at their companion
+/// paths with no-replace hard links, so a blocked destination cannot leave an
+/// earlier stash moved out of the stage: on any failure the reservations are
+/// undone and the stage keeps every stash. Cleanup then re-checks every entry
+/// against its scan identity, unlinks only those entries, and finishes with a
+/// non-recursive directory removal, so an entry planted after the scan is
+/// never deleted.
+fn reclaim_dead_stage_dir(stage_dir: &std::path::Path) -> std::io::Result<bool> {
+    let Some(scan) = scan_dead_stage_dir(stage_dir)? else {
+        return Ok(false);
+    };
+    #[cfg(test)]
+    restore_commit_hook::hit(stage_dir, "reclaim_scanned", 0, stage_dir);
+    if scan.commit_journal {
+        // A journaled commit is replayed before anything is unlinked: the
+        // stage may hold the only copy of a member the commit had not yet
+        // installed, and deleting it would finish a crash as data loss
+        // (P2-6).
+        match replay_restore_commit_journal(stage_dir, &scan)? {
+            ReplayOutcome::NoCommit => {}
+            ReplayOutcome::Completed | ReplayOutcome::RolledBack => return Ok(true),
+            ReplayOutcome::Unfinished => return Ok(false),
+        }
+    }
+    reclaim_scanned_stage(stage_dir, &scan)
+}
+
+fn reclaim_scanned_stage(stage_dir: &std::path::Path, scan: &StageScan) -> std::io::Result<bool> {
+    let mut reserved: Vec<(std::path::PathBuf, std::path::PathBuf, usize)> = Vec::new();
+    if !scan.stash_indices.is_empty() {
+        let Some(target_name) = restore_stage_target_name(stage_dir) else {
+            return Ok(false);
+        };
+        let Some(parent) = stage_dir.parent() else {
+            return Ok(false);
+        };
+        let target = parent.join(&target_name);
+        for index in &scan.stash_indices {
+            let mut dest_os = target.as_os_str().to_os_string();
+            dest_os.push(RESTORE_COMPANION_SUFFIXES[*index]);
+            let dest = std::path::PathBuf::from(dest_os);
+            let stash = stage_dir.join(format!("stash-{index}"));
+            let Ok(stash_meta) = std::fs::symlink_metadata(&stash) else {
+                undo_reserved_stash_links(&reserved, stage_dir);
+                return Ok(false);
+            };
+            let stash_ftype = stash_meta.file_type();
+            // A hard link reserves the destination without moving the sole
+            // copy: a later refusal can undo every earlier reservation.
+            match std::fs::hard_link(&stash, &dest) {
+                Ok(()) => reserved.push((dest, stash, *index)),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    // Self-heal a crash window: a previous attempt may have
+                    // reserved this dest (hard link to the same stash inode)
+                    // before dying. If the existing dest is already our
+                    // reservation, keep it and continue.
+                    let already_ours = std::fs::symlink_metadata(&dest)
+                        .ok()
+                        .map(|dm| {
+                            same_stage_entry(&stash_meta, &dm) && dm.file_type() == stash_ftype
+                        })
+                        .unwrap_or(false);
+                    if already_ours {
+                        reserved.push((dest, stash, *index));
+                    } else {
+                        undo_reserved_stash_links(&reserved, stage_dir);
+                        return Ok(false);
+                    }
+                }
+                Err(_) => {
+                    undo_reserved_stash_links(&reserved, stage_dir);
+                    return Ok(false);
+                }
+            }
+        }
+    }
+
+    // Re-validate the exact entries the scan accepted before deleting anything.
+    let expected: std::collections::HashSet<&std::ffi::OsStr> =
+        scan.entries.iter().map(|e| e.name.as_os_str()).collect();
+    let rd = match std::fs::read_dir(stage_dir) {
+        Ok(rd) => rd,
+        Err(e) => {
+            undo_reserved_stash_links(&reserved, stage_dir);
+            return Err(e);
+        }
+    };
+    for entry in rd.flatten() {
+        if !expected.contains(entry.file_name().as_os_str()) {
+            undo_reserved_stash_links(&reserved, stage_dir);
+            return Ok(false);
+        }
+    }
+    for entry in &scan.entries {
+        let path = stage_dir.join(&entry.name);
+        let Ok(now) = std::fs::symlink_metadata(&path) else {
+            undo_reserved_stash_links(&reserved, stage_dir);
+            return Ok(false);
+        };
+        if now.file_type() != entry.file_type || !same_stage_entry(&entry.meta, &now) {
+            undo_reserved_stash_links(&reserved, stage_dir);
+            return Ok(false);
+        }
+    }
+
+    // Unlink non-stash entries first so every stash file still exists if a
+    // non-stash validation/unlink fails and reservations must be undone.
+    // Stash entries are unlinked last; if a stash is already gone during undo,
+    // undo_reserved_stash_links preserves the destination hard link in place
+    // and never touches foreign entries.
+    let mut order: Vec<usize> = (0..scan.entries.len()).collect();
+    order.sort_by_key(|i| stage_cleanup_sort_key(&scan.entries[*i].name));
+    for (pos, entry_idx) in order.iter().copied().enumerate() {
+        let entry = &scan.entries[entry_idx];
+        let path = stage_dir.join(&entry.name);
+        #[cfg(test)]
+        restore_commit_hook::hit(stage_dir, "reclaim_before_unlink", pos, &path);
+        #[cfg(not(test))]
+        let _ = pos;
+        let Ok(now) = std::fs::symlink_metadata(&path) else {
+            undo_reserved_stash_links(&reserved, stage_dir);
+            return Ok(false);
+        };
+        if now.file_type() != entry.file_type || !same_stage_entry(&entry.meta, &now) {
+            undo_reserved_stash_links(&reserved, stage_dir);
+            return Ok(false);
+        }
+        // The check above and the unlink cannot be one step on the path, so
+        // the entry is first renamed into a private quarantine name and the
+        // identity is re-checked on the moved inode (P2-5). A foreign entry
+        // swapped in between is renamed back, never deleted. The quarantine
+        // placeholder is created exclusively: an existing entry under that
+        // name is someone else's and is left alone.
+        #[cfg(test)]
+        restore_commit_hook::hit(stage_dir, "reclaim_before_quarantine", pos, &path);
+        let quarantine = stage_dir.join(format!(".reclaim-{}-{pos}", std::process::id()));
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&quarantine)
+        {
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                undo_reserved_stash_links(&reserved, stage_dir);
+                return Ok(false);
+            }
+            Err(e) => {
+                undo_reserved_stash_links(&reserved, stage_dir);
+                return Err(e);
+            }
+        }
+        if let Err(e) = std::fs::rename(&path, &quarantine) {
+            let _ = std::fs::remove_file(&quarantine);
+            undo_reserved_stash_links(&reserved, stage_dir);
+            return Err(e);
+        }
+        let Ok(moved) = std::fs::symlink_metadata(&quarantine) else {
+            undo_reserved_stash_links(&reserved, stage_dir);
+            return Ok(false);
+        };
+        if moved.file_type() != entry.file_type || !same_stage_entry(&entry.meta, &moved) {
+            let _ = std::fs::rename(&quarantine, &path);
+            undo_reserved_stash_links(&reserved, stage_dir);
+            return Ok(false);
+        }
+        if let Err(e) = std::fs::remove_file(&quarantine) {
+            let _ = std::fs::rename(&quarantine, &path);
+            undo_reserved_stash_links(&reserved, stage_dir);
+            return Err(e);
+        }
+    }
+    std::fs::remove_dir(stage_dir)?;
+    forget_live_stage(stage_dir);
+    Ok(true)
+}
+
+/// Sort key for reclaim cleanup: non-stash entries first, stash entries last.
+fn stage_cleanup_sort_key(name: &std::ffi::OsStr) -> u8 {
+    if name.to_string_lossy().starts_with("stash-") {
+        1
+    } else {
+        0
+    }
+}
+
+/// Undo stash reservations: each destination is quarantined and inspected
+/// before it is unlinked, so a foreign entry swapped in is preserved.
+/// When the stash file is already gone, the destination hard link may be the
+/// sole remaining copy of the companion: preserve it in place (never
+/// quarantine/unlink it) and never touch a foreign entry.
+fn undo_reserved_stash_links(
+    reserved: &[(std::path::PathBuf, std::path::PathBuf, usize)],
+    stage_dir: &std::path::Path,
+) {
+    for (dest, stash, index) in reserved.iter().rev() {
+        let stash_meta = std::fs::symlink_metadata(stash).ok();
+        let (identity_meta, pinned): (&std::fs::Metadata, Option<std::fs::File>) = match &stash_meta
+        {
+            Some(m) => {
+                // Pin the stash's own identity without following a symlink
+                // stash to its target: the reservation at `dest` is a hard
+                // link to the entry itself, so a followed target can never
+                // match and would leave the companion occupied. Only open a
+                // pin for regular files (not FIFOs/symlinks/devices).
+                let pin = if m.file_type().is_file() {
+                    open_pinned_nofollow(stash)
+                } else {
+                    None
+                };
+                (m, pin)
+            }
+            None => {
+                // Stash already unlinked (e.g. partial cleanup/crash window):
+                // the destination may be the only remaining copy. Preserve it
+                // in place; do not quarantine or unlink.
+                continue;
+            }
+        };
+        let _ = remove_installed_member_if_ours(
+            dest,
+            Some(identity_meta),
+            pinned.as_ref(),
+            stage_dir,
+            1000 + index,
+        );
+    }
+}
+
+/// `FILE_FLAG_OPEN_REPARSE_POINT`: open the final component itself, never the
+/// target a symlink or junction points at.
+#[cfg(windows)]
+const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+
+/// `FILE_ATTRIBUTE_REPARSE_POINT`: the opened object is a link/junction.
+#[cfg(windows)]
+const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+
+/// Open `path` for identity pinning without following a final symlink.
+///
+/// Unix uses `O_NOFOLLOW`; Windows uses `FILE_FLAG_OPEN_REPARSE_POINT`, so the
+/// handle is the link itself and its metadata matches the `symlink_metadata`
+/// identity the caller captured. A platform with neither has no portable
+/// no-follow open: there only regular files are pinned, and the documented
+/// protection is weaker.
+fn open_pinned_nofollow(path: &std::path::Path) -> Option<std::fs::File> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(path)
+            .ok()
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(path)
+            .ok()
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        std::fs::symlink_metadata(path)
+            .ok()
+            .filter(|meta| meta.file_type().is_file())
+            .and_then(|_| std::fs::File::open(path).ok())
+    }
+}
+
+/// Remove every reclaimable dead-restore staging directory for a target.
+/// Best-effort: an entry that cannot be proven to be ours is left alone, and
+/// the sweep never blocks the restore that follows (J-3).
+fn sweep_dead_stage_dirs(parent: &std::path::Path, prefix: &std::ffi::OsStr) {
+    let Ok(entries) = std::fs::read_dir(parent) else {
+        return;
+    };
+    let prefix = prefix.as_encoded_bytes();
+    for entry in entries.flatten() {
+        if !entry.file_name().as_encoded_bytes().starts_with(prefix) {
+            continue;
+        }
+        let _ = reclaim_dead_stage_dir(&entry.path());
+    }
+}
+
+/// An unpredictable nonce for the staging directory name. An attacker who can
+/// write in the parent directory must not be able to pre-plant an entry for
+/// every name a restore might pick and durably block it (J-4).
+/// A nonce for a restore stage name. No entropy source is an error, never a
+/// clock^pid fallback: a predictable stage name is plantable (P3-2).
+fn restore_stage_nonce() -> std::io::Result<u64> {
+    restore_stage_nonce_with(|bytes| openssl::rand::rand_bytes(bytes).ok())
+}
+
+/// The policy, split from the RNG so the fail-closed leg is testable: a draw
+/// that produced nothing is an error, a successful one is the nonce.
+fn restore_stage_nonce_with(draw: impl FnOnce(&mut [u8]) -> Option<()>) -> std::io::Result<u64> {
+    let mut bytes = [0u8; 8];
+    draw(&mut bytes).ok_or_else(|| {
+        std::io::Error::other(
+            "no entropy source for a restore stage name; refusing a predictable nonce",
+        )
+    })?;
+    Ok(u64::from_le_bytes(bytes))
+}
+
+/// Create a fresh private staging directory for `target` in its parent.
+///
+/// Dead leftovers are swept first, then a name with a random nonce is created
+/// exclusively (`create_dir`, so a collision is an error, never a reuse). A
+/// pre-existing entry -- planted or otherwise -- is never deleted or written
+/// into; a collision simply moves on to the next nonce (J-3, J-4, J-5).
+fn create_restore_stage_dir(
+    parent: &std::path::Path,
+    prefix: &std::ffi::OsStr,
+    pid: u32,
+) -> std::io::Result<std::path::PathBuf> {
+    sweep_dead_stage_dirs(parent, prefix);
+    for _ in 0..64 {
+        let mut name = prefix.to_os_string();
+        name.push(format!("{pid}-{:016x}", restore_stage_nonce()?));
+        let candidate = parent.join(name);
+        #[cfg(unix)]
+        let created = {
+            use std::os::unix::fs::DirBuilderExt;
+            std::fs::DirBuilder::new().mode(0o700).create(&candidate)
+        };
+        #[cfg(not(unix))]
+        let created = std::fs::DirBuilder::new().create(&candidate);
+        match created {
+            Ok(()) => {
+                register_live_stage(&candidate);
+                return Ok(candidate);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "could not create a fresh restore staging directory after 64 attempts",
+    ))
+}
+
+/// Hash a staged member through an open handle and keep that handle: the
+/// identity recorded here is the inode the commit must install. A path
+/// swapped between the hash and the rename is caught by comparing the
+/// installed entry against this identity after the rename, so the file that
+/// was verified is the file that stays installed or the restore rolls back
+/// (J-1, J-9, J-10).
+fn hash_staged_file(
+    stage: &std::path::Path,
+) -> anyhow::Result<(String, std::fs::File, std::fs::Metadata)> {
+    use sha2::{Digest, Sha256};
+    use std::io::Read;
+    #[cfg(unix)]
+    let mut file = {
+        use std::os::unix::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(stage)?
+    };
+    #[cfg(not(unix))]
+    let mut file = std::fs::File::open(stage)?;
+    let before = file.metadata()?;
+    if !before.file_type().is_file() {
+        return Err(anyhow::anyhow!(
+            "the staged {} is not a regular file; refusing to install it",
+            stage.display()
+        ));
+    }
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 65536];
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    let after = file.metadata()?;
+    if !same_staged_identity(&before, &after) {
+        return Err(anyhow::anyhow!(
+            "the staged {} changed while it was being hashed; refusing to install bytes that may not match the verified checksum",
+            stage.display()
+        ));
+    }
+    Ok((hex::encode(hasher.finalize()), file, after))
+}
+
+/// The identity fields compared across the hash step. ctime is the inode
+/// change time: userspace cannot set it, so a reused inode or a same-length
+/// in-place rewrite cannot spoof the identity (J-9, J-10).
+#[cfg(unix)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct StagedIdentity {
+    dev: u64,
+    ino: u64,
+    len: u64,
+    ctime: i64,
+    ctime_nsec: i64,
+}
+
+#[cfg(unix)]
+impl StagedIdentity {
+    fn of(meta: &std::fs::Metadata) -> Self {
+        use std::os::unix::fs::MetadataExt;
+        Self {
+            dev: meta.dev(),
+            ino: meta.ino(),
+            len: meta.len(),
+            ctime: meta.ctime(),
+            ctime_nsec: meta.ctime_nsec(),
+        }
+    }
+}
+
+#[cfg(unix)]
+fn staged_identities_match(before: &StagedIdentity, after: &StagedIdentity) -> bool {
+    before == after
+}
+
+/// Whether two metadata reads describe the same staged file. Step A1 hashes a
+/// file and then installs it by rename, so the identity (device, inode,
+/// length, ctime) must be unchanged across the hash or the installed bytes are not
+/// the verified ones (J-9, J-10).
+fn same_staged_identity(before: &std::fs::Metadata, after: &std::fs::Metadata) -> bool {
+    #[cfg(unix)]
+    {
+        staged_identities_match(&StagedIdentity::of(before), &StagedIdentity::of(after))
+    }
+    #[cfg(not(unix))]
+    {
+        before.len() == after.len() && before.modified().ok() == after.modified().ok()
+    }
+}
+
+/// Whether two metadata reads name the same entry after a rename moved it.
+/// A rename updates ctime, so ctime cannot be compared across one; mtime and
+/// length survive, and dev/ino pin the inode.
+fn same_moved_identity(before: &std::fs::Metadata, after: &std::fs::Metadata) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        before.dev() == after.dev()
+            && before.ino() == after.ino()
+            && before.len() == after.len()
+            && before.mtime() == after.mtime()
+            && before.mtime_nsec() == after.mtime_nsec()
+    }
+    #[cfg(not(unix))]
+    {
+        before.len() == after.len() && before.modified().ok() == after.modified().ok()
+    }
+}
+
+/// The identity fields compared for a handle-pinned member.
+#[cfg(unix)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PinnedIdentity {
+    dev: u64,
+    ino: u64,
+    len: u64,
+    mode_kind: u64,
+}
+
+#[cfg(unix)]
+impl PinnedIdentity {
+    fn of(meta: &std::fs::Metadata) -> Self {
+        use std::os::unix::fs::MetadataExt;
+        Self {
+            dev: meta.dev(),
+            ino: meta.ino(),
+            len: meta.len(),
+            mode_kind: u64::from(meta.mode()) & u64::from(libc::S_IFMT),
+        }
+    }
+}
+
+#[cfg(unix)]
+fn pinned_identities_match(pinned: &PinnedIdentity, now: &PinnedIdentity) -> bool {
+    pinned == now
+}
+
+/// Whether path metadata still names the inode pinned by an open handle.
+/// While the handle is open its inode cannot be reused, so dev/ino is decisive
+/// even after a rename changed ctime. The file type must also match so a
+/// type-swap fails closed.
+fn same_pinned_identity(pinned: &std::fs::Metadata, now: &std::fs::Metadata) -> bool {
+    #[cfg(unix)]
+    {
+        pinned_identities_match(&PinnedIdentity::of(pinned), &PinnedIdentity::of(now))
+    }
+    #[cfg(not(unix))]
+    {
+        same_moved_identity(pinned, now)
+    }
+}
+
+/// Remove a committed member during rollback only when the dest still has the
+/// same inode identity as the staged file this restore installed.
+///
+/// The entry at `dest` is first moved into this restore's private stage
+/// directory and only then inspected. A foreign or replaced file is never
+/// unlinked: it is put back with a no-replace rename (and, if that slot was
+/// re-occupied, kept in the stage for manual recovery). Returns true when the
+/// destination no longer holds an installed member of ours.
+fn remove_installed_member_if_ours(
+    dest: &std::path::Path,
+    identity: Option<&std::fs::Metadata>,
+    pinned: Option<&std::fs::File>,
+    stage_dir: &std::path::Path,
+    slot: usize,
+) -> bool {
+    let Some(identity) = identity else {
+        return true;
+    };
+    let quarantine = stage_dir.join(format!("discard-{slot}"));
+    // Never replace an earlier quarantined entry: a plain rename would.
+    if let Err(e) = rename_noreplace(dest, &quarantine) {
+        // An absent destination holds nothing of ours: already removed.
+        return e.kind() == std::io::ErrorKind::NotFound;
+    }
+    let ours = std::fs::symlink_metadata(&quarantine)
+        .map(|now| match pinned {
+            Some(pinned) => pinned
+                .metadata()
+                .map(|pinned| same_pinned_identity(&pinned, &now))
+                .unwrap_or(false),
+            None => same_moved_identity(identity, &now),
+        })
+        .unwrap_or(false);
+    if ours {
+        let _ = std::fs::remove_file(&quarantine);
+        true
+    } else {
+        let _ = rename_noreplace(&quarantine, dest);
+        false
+    }
+}
+
+/// Whether the stage directory can be dropped without deleting an entry the
+/// restore did not create. `discard-*` holds a foreign entry that could not be
+/// put back; it must survive for manual recovery.
+fn stage_is_safe_to_drop(stage_dir: &std::path::Path) -> bool {
+    let Ok(entries) = std::fs::read_dir(stage_dir) else {
+        return true;
+    };
+    for entry in entries.flatten() {
+        if entry.file_name().to_string_lossy().starts_with("discard-") {
+            return false;
+        }
+    }
+    true
+}
+
+/// Rename `src` to `dest` without replacing an existing `dest`.
+///
+/// Linux: atomic `renameat2(RENAME_NOREPLACE)` closes the check-then-rename
+/// TOCTOU where a same-account writer could occupy `dest` between the
+/// existence check and a plain `rename` (#746).
+///
+/// Non-Linux Unix: `linkat` (flags=0, no symlink follow) + `unlink` keeps the
+/// no-clobber invariant atomic; the move itself is two steps, but a crash
+/// between them leaves both copies (dest occupied, src still present) which is
+/// safe for stash recovery. Windows: `std::fs::rename` already errors when the
+/// destination exists.
+fn rename_noreplace(src: &std::path::Path, dest: &std::path::Path) -> std::io::Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let src_c = std::ffi::CString::new(src.as_os_str().as_bytes()).map_err(|_| {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "src path contains NUL")
+        })?;
+        let dest_c = std::ffi::CString::new(dest.as_os_str().as_bytes()).map_err(|_| {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "dest path contains NUL")
+        })?;
+        // SAFETY: paths are valid C strings; renameat2 is a Linux syscall.
+        let rc = unsafe {
+            libc::renameat2(
+                libc::AT_FDCWD,
+                src_c.as_ptr(),
+                libc::AT_FDCWD,
+                dest_c.as_ptr(),
+                libc::RENAME_NOREPLACE,
+            )
+        };
+        if rc == 0 {
+            Ok(())
+        } else {
+            Err(std::io::Error::last_os_error())
+        }
+    }
+    #[cfg(all(unix, not(target_os = "linux")))]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let src_c = std::ffi::CString::new(src.as_os_str().as_bytes()).map_err(|_| {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "src path contains NUL")
+        })?;
+        let dest_c = std::ffi::CString::new(dest.as_os_str().as_bytes()).map_err(|_| {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "dest path contains NUL")
+        })?;
+        // SAFETY: valid C strings; linkat with flags=0 does not follow symlinks.
+        let rc = unsafe {
+            libc::linkat(
+                libc::AT_FDCWD,
+                src_c.as_ptr(),
+                libc::AT_FDCWD,
+                dest_c.as_ptr(),
+                0,
+            )
+        };
+        if rc != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        if let Err(e) = std::fs::remove_file(src) {
+            let _ = std::fs::remove_file(dest);
+            return Err(e);
+        }
+        Ok(())
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn MoveFileExW(
+                lp_existing_file_name: *const u16,
+                lp_new_file_name: *const u16,
+                dw_flags: u32,
+            ) -> i32;
+        }
+        fn to_wide(s: &std::path::Path) -> Vec<u16> {
+            s.as_os_str()
+                .encode_wide()
+                .chain(std::iter::once(0))
+                .collect()
+        }
+        let src_w = to_wide(src);
+        let dest_w = to_wide(dest);
+        // Flags 0: do not replace an existing destination (MOVEFILE_REPLACE_EXISTING not set).
+        let ok = unsafe { MoveFileExW(src_w.as_ptr(), dest_w.as_ptr(), 0) };
+        if ok == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(())
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        // No atomic no-replace rename primitive is available here; refuse to
+        // clobber an existing destination.
+        if std::fs::symlink_metadata(dest).is_ok() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                "destination exists",
+            ));
+        }
+        std::fs::rename(src, dest)
+    }
+}
+
+/// Restore a stashed companion during rollback only into an empty slot. A
+/// foreign file swapped into the destination after install is never
+/// overwritten: the stash stays in the stage dir for manual recovery, and
+/// the caller keeps that dir instead of deleting it (#746).
+fn restore_stashed_companion_if_empty(prev: &std::path::Path, dest: &std::path::Path) -> bool {
+    // Atomic no-replace: a dangling symlink or any occupant makes rename_noreplace
+    // fail with AlreadyExists, so there is no check-then-rename TOCTOU window.
+    match rename_noreplace(prev, dest) {
+        Ok(()) => true,
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => false,
+        Err(_) => false,
+    }
+}
+
+/// Put every stashed companion back into an empty slot, then drop the stage
+/// dir only when none was left behind. A stash that cannot be restored stays
+/// in the stage dir with its creator marker for the next reclaim (#746).
+fn restore_stashed_companions(
+    stashed: &[(std::path::PathBuf, std::path::PathBuf)],
+    stage_dir: &std::path::Path,
+) -> bool {
+    let mut all_restored = true;
+    for (prev, dest) in stashed {
+        if !restore_stashed_companion_if_empty(prev, dest) {
+            all_restored = false;
+        }
+    }
+    if all_restored && stage_is_safe_to_drop(stage_dir) {
+        let _ = std::fs::remove_dir_all(stage_dir);
+    }
+    // Whether dropped or retained, this stage is no longer in flight: a later
+    // sweep in this process may reclaim it.
+    forget_live_stage(stage_dir);
+    all_restored && !stage_dir.exists()
+}
+
 /// Copy a snapshot's files into place for a restore: the store file, its
 /// WAL under the role the snapshot recorded, the checkpoint shadow and its
 /// pinned marker, and the store-state sidecar. Extracted from the Restore arm
 /// so the copy logic is testable without driving the whole CLI.
 ///
-/// The copies are staged at temporary sibling paths (`<target>.restore-tmp-<pid>`)
-/// and renamed into place only after the whole set copied: a companion
-/// copy that fails must not leave the store file (or a half-written
-/// companion) at the target, and a failed restore must not trample a
-/// pre-existing store's companions (issue #87).
+/// The copies are staged inside a private, randomly named sibling directory
+/// (`.<target-name>.restore-<pid>-<nonce>`) and renamed into place only after
+/// the whole set copied and verified: a companion copy that fails must not
+/// leave the store file (or a half-written companion) at the target, and a
+/// failed restore must not trample a pre-existing store's companions
+/// (issue #87).
 ///
 /// Companion names belong to the restore set as a group (#209): a snapshot
 /// whose WAL was frozen restores `<db>.wal.checkpoint`, so a stale
@@ -5926,9 +12355,37 @@ fn ensure_snapshot_verified(dir: &std::path::Path) -> anyhow::Result<()> {
 /// with it; a mixed pair (`wal_kind: both`) restores both streams. Snapshots
 /// written before #209 carry no `wal_kind`; their WAL was copied from the
 /// active `<db>.wal`, so they restore under that name.
+#[cfg(test)]
 fn copy_snapshot_into_place(
     snapshot_dir: &std::path::Path,
     target: &std::path::Path,
+) -> anyhow::Result<()> {
+    // Test-only convenience over `copy_snapshot_into_place_verified`: it is
+    // the same production copy path, with the checksum map read from the
+    // snapshot instead of handed in by a verification report. The production
+    // Restore arm (`restore_snapshot_into`) calls the verified function
+    // directly with the map it already accepted (J-11); this wrapper exists so
+    // a test can drive that path without one.
+    let checksums_path = snapshot_dir.join("checksums.json");
+    let checksums = if checksums_path.exists() {
+        let raw = std::fs::read_to_string(&checksums_path)?;
+        Some(serde_json::from_str::<
+            crate::storage::snapshot::SnapshotChecksums,
+        >(&raw)?)
+    } else {
+        None
+    };
+    copy_snapshot_into_place_verified(snapshot_dir, target, checksums.as_ref())
+}
+
+/// [`copy_snapshot_into_place`] with the checksums verification already
+/// accepted (or `None` for a snapshot with no checksum file): the caller that
+/// verified the snapshot hands its map in rather than letting this function
+/// re-read a file that could have changed in between.
+fn copy_snapshot_into_place_verified(
+    snapshot_dir: &std::path::Path,
+    target: &std::path::Path,
+    verified_checksums: Option<&crate::storage::snapshot::SnapshotChecksums>,
 ) -> anyhow::Result<()> {
     let pid = std::process::id();
     let appended = |base: &std::path::Path, suffix: &str| {
@@ -6024,18 +12481,10 @@ fn copy_snapshot_into_place(
     // Every companion name the target could hold, whether or not this
     // snapshot produces it: stale siblings of the wrong role, or from an
     // older store, must not survive the commit.
-    let companion_suffixes = [
-        ".wal",
-        ".wal.checkpoint",
-        ".store-state.json",
-        ".shadow",
-        ".pinned.tmp",
-    ];
-
     // Step A0: refuse a directory at any companion path BEFORE touching
     // anything. remove_file/rename cannot succeed there, so the commit would
     // fail partway and leave the target half-committed.
-    for suffix in companion_suffixes {
+    for suffix in RESTORE_COMPANION_SUFFIXES {
         let path = appended(target, suffix);
         if path.is_dir() {
             return Err(anyhow::anyhow!(
@@ -6046,38 +12495,187 @@ fn copy_snapshot_into_place(
         }
     }
 
-    // Step A: stage every member the snapshot carries beside the target.
-    let mut staged: Vec<(std::path::PathBuf, std::path::PathBuf)> = Vec::new();
-    for (index, (from, to)) in members.iter().enumerate() {
-        if index > 0 && !from.exists() {
-            continue;
-        }
-        let stage = appended(to, &format!(".restore-tmp-{pid}"));
-        if let Err(e) = std::fs::copy(from, &stage) {
-            for (_, staged_path) in &staged {
-                let _ = std::fs::remove_file(staged_path);
-            }
-            let _ = std::fs::remove_file(&stage);
-            return Err(e.into());
-        }
-        staged.push((to.clone(), stage));
+    // Step A: stage every member the snapshot carries inside a private
+    // staging directory beside the target.
+    //
+    // On Unix the directory is created 0700, so another account cannot list,
+    // add or replace entries inside it; non-Unix platforms have no equivalent
+    // mode and rely on the same-account trust boundary (J-10). That is not a
+    // complete defence against a same-account actor, who can still mutate the
+    // directory or its files; what bounds that window is Step A1: the
+    // checksums were verified from the snapshot before the copy, the staged
+    // bytes are hashed through a held handle, and the installed entry must be
+    // that same inode or the restore rolls back (J-1). The staging directory
+    // is created by this restore and removed as a whole on failure; nothing
+    // outside it is ever removed, and no pre-existing entry is unlinked or
+    // written through. Entries a same-account actor places inside it are
+    // removed with it, which is the honest bound of that guarantee (J-9).
+    //
+    // The name is built from OsString, not a UTF-8 format: a target whose
+    // final component is not valid UTF-8 must still restore (J-6).
+    let Some(target_name) = target.file_name() else {
+        return Err(anyhow::anyhow!(
+            "cannot stage a restore for a target without a file name: {}",
+            target.display()
+        ));
+    };
+    let stage_parent = target
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| std::path::Path::new("."));
+    let stage_prefix = restore_stage_prefix(target_name);
+    // A fresh random-named directory per restore: dead leftovers are swept,
+    // but nothing pre-existing is deleted or reused, so a planted entry can
+    // neither wedge the restore nor be written into (J-3, J-4, J-5).
+    let stage_dir = create_restore_stage_dir(stage_parent, &stage_prefix, pid)?;
+    // The marker is what makes a later reclaim possible: without it the
+    // directory is indistinguishable from a planted one. It is synced along
+    // with its directory, so a crash right after cannot leave a durable stage
+    // whose marker was lost (P3-3).
+    let marked = (|| -> std::io::Result<()> {
+        use std::io::Write;
+        let marker_path = stage_dir.join(RESTORE_STAGE_MARKER);
+        let mut marker = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&marker_path)?;
+        marker.write_all(pid.to_string().as_bytes())?;
+        marker.sync_all()?;
+        #[cfg(unix)]
+        std::fs::File::open(&stage_dir)?.sync_all()?;
+        Ok(())
+    })();
+    if let Err(e) = marked {
+        let _ = std::fs::remove_dir_all(&stage_dir);
+        forget_live_stage(&stage_dir);
+        return Err(e.into());
     }
 
-    // Step A2: stash any pre-existing companion aside so the commit can
-    // replace it or drop it, and a refused commit can put it back.
-    let mut stashed: Vec<(std::path::PathBuf, std::path::PathBuf)> = Vec::new();
-    for suffix in companion_suffixes {
-        let path = appended(target, suffix);
-        if !path.exists() {
-            continue;
-        }
-        let prev = appended(target, &format!("{}.prev-tmp-{pid}", suffix));
-        if let Err(e) = std::fs::rename(&path, &prev) {
-            for (_, staged_path) in &staged {
-                let _ = std::fs::remove_file(staged_path);
+    struct StagedMember {
+        from: std::path::PathBuf,
+        dest: std::path::PathBuf,
+        stage: std::path::PathBuf,
+        /// Set by Step A1: the open handle pins the hashed inode and the
+        /// metadata is its identity, both checked again after the rename.
+        verified: Option<(std::fs::File, std::fs::Metadata)>,
+    }
+
+    let mut staged: Vec<StagedMember> = Vec::new();
+    for (index, (from, to)) in members.iter().enumerate() {
+        // A dangling symlink is present, not absent: `exists()` follows the
+        // link and would silently skip it, while `symlink_metadata` sees the
+        // entry and lets the nofollow staging primitive reject it (J-14).
+        // Only NotFound means absent (P3-5): an unreadable parent or an I/O
+        // error is reported, never skipped as if the member were gone.
+        if index > 0 {
+            match from.symlink_metadata() {
+                Ok(_) => {}
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(err) => {
+                    let _ = std::fs::remove_dir_all(&stage_dir);
+                    forget_live_stage(&stage_dir);
+                    return Err(anyhow::anyhow!(
+                        "could not inspect {} before restore: {err}",
+                        from.display()
+                    ));
+                }
             }
-            for (prev_path, dest) in &stashed {
-                let _ = std::fs::rename(prev_path, dest);
+        }
+        let stage = stage_dir.join(format!("member-{index}"));
+        if let Err(e) = stage_snapshot_member(from, &stage) {
+            // Remove only our own directory. The member that was refused is
+            // left untouched: nothing at a stage path is ever unlinked.
+            let _ = std::fs::remove_dir_all(&stage_dir);
+            forget_live_stage(&stage_dir);
+            return Err(e.into());
+        }
+        staged.push(StagedMember {
+            from: from.clone(),
+            dest: to.clone(),
+            stage,
+            verified: None,
+        });
+    }
+
+    // Step A1: hash every staged copy through an open handle and, when the
+    // caller verified the snapshot, compare that hash with the checksums
+    // verification already accepted (passed in, never re-read from the
+    // snapshot directory: J-11). The handle is kept so the commit can prove it
+    // installs the inode that was hashed (J-1). A member changed (or swapped)
+    // between verification and staging would otherwise be installed as bytes
+    // that were never verified.
+    let staged_check = (|| -> anyhow::Result<()> {
+        for member in staged.iter_mut() {
+            let name = member
+                .from
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            let (actual, handle, identity) = hash_staged_file(&member.stage)
+                .map_err(|e| anyhow::anyhow!("could not hash the staged {name}: {e}"))?;
+            if let Some(checksums) = verified_checksums {
+                let expected: Option<&String> = match name.as_str() {
+                    "ladybug.store" => Some(&checksums.ladybug_store_sha256),
+                    "ladybug.store.wal" => checksums.wal_sha256.as_ref(),
+                    "ladybug.store.wal.checkpoint" => checksums.wal_checkpoint_sha256.as_ref(),
+                    "ladybug.store.store-state.json" => checksums.store_state_sha256.as_ref(),
+                    "ladybug.store.shadow" => checksums.shadow_sha256.as_ref(),
+                    "ladybug.store.pinned.tmp" => checksums.pinned_sha256.as_ref(),
+                    _ => None,
+                };
+                let Some(expected) = expected else {
+                    return Err(anyhow::anyhow!(
+                        "the staged {name} has no recorded checksum to verify against; a snapshot member with no verified checksum must not be installed"
+                    ));
+                };
+                if actual != *expected {
+                    return Err(anyhow::anyhow!(
+                        "the staged {name} does not match the verified snapshot checksum (expected {expected}, got {actual}); the snapshot member changed after verification, refusing to install unverified bytes"
+                    ));
+                }
+            }
+            member.verified = Some((handle, identity));
+        }
+        Ok(())
+    })();
+    if let Err(e) = staged_check {
+        let _ = std::fs::remove_dir_all(&stage_dir);
+        forget_live_stage(&stage_dir);
+        return Err(e);
+    }
+
+    // Step A2: stash any pre-existing companion inside our private staging
+    // directory so the commit can replace it or drop it, and a refused commit
+    // can put it back. The stash lives beside the creator marker, not at a
+    // predictable sibling path: a swapped-in entry cannot be installed by the
+    // rollback, and a crash leaves it where the next restore's sweep can
+    // reclaim it (J-2).
+    let mut stashed: Vec<(std::path::PathBuf, std::path::PathBuf)> = Vec::new();
+    for (index, suffix) in RESTORE_COMPANION_SUFFIXES.iter().enumerate() {
+        let path = appended(target, suffix);
+        // symlink_metadata, not exists: a dangling symlink companion is an
+        // entry to move aside too, and rename moves the link, not its target.
+        // Only NotFound means absent (P3-5): an unreadable parent is an error.
+        match path.symlink_metadata() {
+            Ok(_) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(err) => {
+                if !restore_stashed_companions(&stashed, &stage_dir) {
+                    eprintln!("{}", retained_stage_warning(&stage_dir));
+                }
+                return Err(anyhow::anyhow!(
+                    "could not inspect the existing {} before restore: {}",
+                    suffix,
+                    err
+                ));
+            }
+        }
+        let prev = stage_dir.join(format!("stash-{index}"));
+        #[cfg(test)]
+        restore_commit_hook::hit(stage_parent, "before_stash", index, &prev);
+        if let Err(e) = std::fs::rename(&path, &prev) {
+            if !restore_stashed_companions(&stashed, &stage_dir) {
+                eprintln!("{}", retained_stage_warning(&stage_dir));
             }
             return Err(anyhow::anyhow!(
                 "could not move the existing {} out of the way: {}",
@@ -6091,25 +12689,122 @@ fn copy_snapshot_into_place(
     // Step B: commit the staged set with full rollback on error.
     let rollback = |committed: usize| {
         // Remove any target files created by a partial commit.
-        for (dest, _) in staged.iter().take(committed) {
-            let _ = std::fs::remove_file(dest);
+        for (index, member) in staged.iter().take(committed).enumerate() {
+            remove_installed_member_if_ours(
+                &member.dest,
+                member.verified.as_ref().map(|(_, m)| m),
+                member.verified.as_ref().map(|(h, _)| h),
+                &stage_dir,
+                index,
+            );
         }
-        // Restore stashed companions, if any.
-        for (prev, dest) in &stashed {
-            let _ = std::fs::rename(prev, dest);
-        }
-        for (_, stage) in &staged {
-            let _ = std::fs::remove_file(stage);
+        // Restore stashed companions, if any. A foreign replacement at a
+        // companion path wins: keep its stash and the stage dir that holds it.
+        if !restore_stashed_companions(&stashed, &stage_dir) {
+            eprintln!("{}", retained_stage_warning(&stage_dir));
         }
     };
 
-    for (index, (dest, stage)) in staged.iter().enumerate() {
-        if let Err(e) = std::fs::rename(stage, dest) {
+    // The journal opens with the intended set size: a journal that does not
+    // account for every member can be undone but never rolled forward (P2-6).
+    if let Err(e) = append_restore_journal(&stage_dir, &format!("set {}", staged.len())) {
+        rollback(0);
+        return Err(anyhow::anyhow!(
+            "could not open the restore commit journal: {e}; rolling the restore back"
+        ));
+    }
+    for (index, member) in staged.iter().enumerate() {
+        // Journal the member before its rename: a crash between renames is
+        // then completable by the next restore instead of leaving a mixed set
+        // with no record of what was intended (P2-6). The identity recorded is
+        // the hashed one, so replay can tell our staged inode from a foreign
+        // entry at either path.
+        let identity = member
+            .verified
+            .as_ref()
+            .map(|(_, meta)| JournalIdentity::of(meta));
+        if let Some(identity) = identity {
+            let Some(slot) = restore_journal_slot(target, &member.dest) else {
+                rollback(index);
+                return Err(anyhow::anyhow!(
+                    "the staged {} is not part of the restore set; rolling the restore back",
+                    member.dest.display()
+                ));
+            };
+            if let Err(e) = append_restore_journal(
+                &stage_dir,
+                &format!("m {index} {} {}", slot.code(), identity.encode()),
+            ) {
+                rollback(index);
+                return Err(anyhow::anyhow!(
+                    "could not journal the restore commit: {e}; rolling the restore back"
+                ));
+            }
+        }
+        #[cfg(test)]
+        restore_commit_hook::hit(stage_parent, "before_install", index, &member.dest);
+        if let Err(e) = std::fs::rename(&member.stage, &member.dest) {
             rollback(index);
             return Err(anyhow::anyhow!(
                 "could not move the staged {} into place: {}",
-                dest.display(),
+                member.dest.display(),
                 e
+            ));
+        }
+        // The rename installs whatever the path named at that instant. Prove
+        // it is the inode that was hashed (and checksum-verified) before
+        // declaring it installed; a swap rolls the whole set back (J-1).
+        if let Some((handle, identity)) = &member.verified {
+            // Validate the installed path against the metadata captured at
+            // hashing time, never a fresh handle.metadata(): an in-place
+            // rewrite after hashing keeps the same inode, so only the saved
+            // identity still describes the bytes that were hashed. The open
+            // handle then confirms the installed entry is the inode it pins.
+            let installed_matches = std::fs::symlink_metadata(&member.dest)
+                .ok()
+                .map(|installed| same_moved_identity(identity, &installed))
+                .unwrap_or(false)
+                && handle
+                    .metadata()
+                    .ok()
+                    .map(|pinned| same_pinned_identity(identity, &pinned))
+                    .unwrap_or(false);
+            if !installed_matches {
+                rollback(index + 1);
+                return Err(anyhow::anyhow!(
+                    "the staged {} was replaced before it could be installed; rolling the restore back",
+                    member.dest.display()
+                ));
+            }
+        }
+        // The rename landed and was verified: record it, so replay completes
+        // rather than re-checks this member (P2-6).
+        if identity.is_some() {
+            if let Err(e) = append_restore_journal(&stage_dir, &format!("i {index}")) {
+                rollback(index + 1);
+                return Err(anyhow::anyhow!(
+                    "could not record the installed restore member: {e}; rolling the restore back"
+                ));
+            }
+        }
+        #[cfg(test)]
+        restore_commit_hook::hit(stage_parent, "installed", index, &member.dest);
+    }
+
+    // Step B1: make the renames durable before reporting success (J-12). The
+    // staged file contents were synced at copy time; the directory entries
+    // need the parent directory synced too. Non-Unix platforms have no
+    // directory fsync, and their staging protection is documented as weaker.
+    #[cfg(unix)]
+    {
+        let sync = std::fs::File::open(stage_parent).and_then(|dir| dir.sync_all());
+        if let Err(e) = sync {
+            rollback(staged.len());
+            // The rollback renames are directory changes of their own: sync
+            // them too, or a crash can replay the failed commit (P3-1).
+            let _ = std::fs::File::open(stage_parent).and_then(|dir| dir.sync_all());
+            return Err(anyhow::anyhow!(
+                "could not make the restored store durable: {e}"
             ));
         }
     }
@@ -6119,7 +12814,219 @@ fn copy_snapshot_into_place(
     for (prev, _) in &stashed {
         let _ = std::fs::remove_file(prev);
     }
+    // The staging directory is empty once every member is renamed into place.
+    let _ = std::fs::remove_dir_all(&stage_dir);
+    forget_live_stage(&stage_dir);
+    // The Step C deletions and the stage removal are directory changes too:
+    // sync once more so a crash cannot replay discarded companions after a
+    // reported success (P3-1).
+    #[cfg(unix)]
+    if let Err(e) = std::fs::File::open(stage_parent).and_then(|dir| dir.sync_all()) {
+        tracing::warn!(
+            "could not sync {} after discarding restore stashes: {e}",
+            stage_parent.display()
+        );
+    }
     Ok(())
+}
+
+/// Restore a snapshot into a new target and return the namespaces it holds.
+///
+/// The target's store lock is taken after the parent directory exists and
+/// before the destination is re-checked, and it is held through the copy, the
+/// post-install verification open, and the namespace listing. A concurrent
+/// daemon or CLI command therefore cannot observe a half-restored store: the
+/// database, its WAL under the snapshot's role, the checkpoint shadow and
+/// pinned marker, and the store-state provenance sidecar are all installed
+/// while the lock is held.
+async fn restore_snapshot_into(
+    dir: &std::path::Path,
+    target: &std::path::Path,
+) -> anyhow::Result<Vec<String>> {
+    let snapshot = dir.join("ladybug.store");
+    if !snapshot.exists() {
+        return Err(anyhow::anyhow!(
+            "{:?} does not look like a snapshot: no ladybug.store inside it.",
+            dir
+        ));
+    }
+    // The verified checksum map is carried into the copy: re-reading
+    // checksums.json after verification would let a changed file be treated
+    // as verified (J-11).
+    let verified_checksums = match ensure_snapshot_verified(dir) {
+        Ok(checksums) => checksums,
+        Err(e) => {
+            return Err(anyhow::anyhow!("Snapshot verification failed: {}", e));
+        }
+    };
+    // Resolved before the copy so a bad configuration leaves the target
+    // untouched instead of parking a database no later step can open.
+    let dimensions = embed::configured_dimensions()?;
+    if let Some(parent) = target.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    // Taken before the destination re-check and held to the end of this
+    // function: the whole install is one locked window.
+    let Some(_lock) = try_take_store_lock(target)? else {
+        return Err(anyhow::anyhow!(
+            "another NeuroStrata process is using {:?}; refusing to restore into a store in use",
+            target
+        ));
+    };
+    #[cfg(test)]
+    restore_test_barrier::hit(target, "locked");
+    // A crashed restore may have left a journaled commit beside this target.
+    // Recover it now, under the lock, before the existence refusal decides:
+    // a completed set is kept, a partial one is undone back to its exact
+    // pre-restore state (P2-6).
+    if let Some(name) = target.file_name() {
+        let parent = target
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| std::path::Path::new("."));
+        sweep_dead_stage_dirs(parent, &restore_stage_prefix(name));
+    }
+    if target.exists() {
+        return Err(anyhow::anyhow!(
+            "{:?} already exists, and restoring into it would mean replacing what it holds. Restore into a new path instead: neurostrata-mcp restore <backup-dir> --into <new-db-path>",
+            target
+        ));
+    }
+
+    copy_snapshot_into_place_verified(dir, target, verified_checksums.as_ref())?;
+    #[cfg(test)]
+    restore_test_barrier::hit(target, "installed");
+
+    // The verification window opens here: the lock must still be held when
+    // the verification open and namespace listing run below, not only at
+    // the moment the copy finished. The barrier lets the test probe the
+    // lock at exactly this phase boundary.
+    #[cfg(test)]
+    restore_test_barrier::hit(target, "verifying");
+
+    // Opened only after the copy, to verify the restored store reads back and
+    // to report what it holds, all while the lock is still held.
+    let vector_store: Arc<dyn VectorStore> =
+        match LadybugStore::new(target.to_string_lossy().to_string(), dimensions) {
+            Ok(store) => Arc::new(store),
+            Err(e) => {
+                // The snapshot verified, but the store it placed will not open.
+                // Leaving it at the target would park an unopenable store where
+                // a live one was expected, so roll the copy back entirely (issue
+                // #87); the snapshot itself is untouched and the restore can be
+                // retried.
+                roll_back_failed_restore(target);
+                return Err(e);
+            }
+        };
+
+    let namespaces = match vector_store.list_namespaces().await {
+        Ok(n) => n,
+        Err(e) => {
+            tracing::warn!("restore list_namespaces check failed: {e}");
+            Vec::new()
+        }
+    };
+    Ok(namespaces)
+}
+
+/// Remove the database and every companion a failed restore may have
+/// installed, in either WAL role plus the checkpoint state (#209): a failed
+/// restore leaves the target absent rather than parking an unopenable partial
+/// set.
+fn roll_back_failed_restore(target: &std::path::Path) {
+    let _ = std::fs::remove_file(target);
+    for suffix in [".wal", ".wal.checkpoint", ".shadow", ".pinned.tmp"] {
+        let mut companion = target.as_os_str().to_os_string();
+        companion.push(suffix);
+        let _ = std::fs::remove_file(std::path::PathBuf::from(companion));
+    }
+    let _ = std::fs::remove_file(crate::model_choice::store_state_path(target));
+}
+
+/// A test-only rendezvous inside [`restore_snapshot_into`]: it marks a phase
+/// and blocks until the test releases it, so the test can inspect the target
+/// (and probe its lock) while the restore still owns it. `cfg(test)` keeps it
+/// out of production builds.
+#[cfg(test)]
+mod restore_test_barrier {
+    use std::path::{Path, PathBuf};
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
+
+    static ARMED: Mutex<Option<(PathBuf, PathBuf)>> = Mutex::new(None);
+
+    pub(super) fn arm(target: &Path, root: &Path) {
+        *ARMED.lock().unwrap_or_else(|e| e.into_inner()) =
+            Some((target.to_path_buf(), root.to_path_buf()));
+    }
+
+    pub(super) fn disarm() {
+        *ARMED.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    pub(super) fn hit(target: &Path, phase: &str) {
+        let armed = {
+            let armed = ARMED.lock().unwrap_or_else(|e| e.into_inner());
+            armed.clone()
+        };
+        let Some((armed_target, root)) = armed else {
+            return;
+        };
+        if armed_target != target {
+            return;
+        }
+        let entered = root.join(format!("restore-{phase}-entered"));
+        let release = root.join(format!("restore-{phase}-release"));
+        std::fs::write(&entered, b"entered").expect("write the restore barrier marker");
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while !release.exists() {
+            assert!(
+                Instant::now() < deadline,
+                "the restore lock test never released the {phase} barrier"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+}
+
+/// A test-only side-effect hook inside the restore commit loop, armed per
+/// target root so concurrently running tests cannot interfere. `cfg(test)`
+/// keeps it out of production builds.
+#[cfg(test)]
+mod restore_commit_hook {
+    use std::path::{Path, PathBuf};
+    use std::sync::{Mutex, OnceLock};
+
+    type Hook = Box<dyn FnMut(&str, usize, &Path) + Send>;
+
+    fn hooks() -> &'static Mutex<Vec<(PathBuf, Hook)>> {
+        static HOOKS: OnceLock<Mutex<Vec<(PathBuf, Hook)>>> = OnceLock::new();
+        HOOKS.get_or_init(|| Mutex::new(Vec::new()))
+    }
+
+    pub(super) fn arm(root: &Path, hook: impl FnMut(&str, usize, &Path) + Send + 'static) {
+        hooks()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push((root.to_path_buf(), Box::new(hook)));
+    }
+
+    pub(super) fn disarm(root: &Path) {
+        hooks()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|(armed_root, _)| armed_root != root);
+    }
+
+    pub(super) fn hit(root: &Path, phase: &str, index: usize, path: &Path) {
+        let mut hooks = hooks().lock().unwrap_or_else(|e| e.into_inner());
+        for (armed_root, hook) in hooks.iter_mut() {
+            if root.starts_with(armed_root) {
+                hook(phase, index, path);
+            }
+        }
+    }
 }
 
 /// The format version and WAL role a snapshot recorded in its manifest
@@ -6157,13 +13064,109 @@ fn snapshot_version_and_wal_kind(
     ))
 }
 
+/// Install the process-wide `tracing` subscriber on stderr.
+///
+/// Stdout is the MCP stdio channel: a log line there would corrupt the
+/// protocol, so every event goes to stderr. Installed as the first thing
+/// `main` does, before the runtime and every mode dispatch, so the daemon,
+/// the stdio proxy, and every CLI command share one subscriber. A second
+/// install (an embedded caller, a re-exec'd helper) is a no-op rather than a
+/// panic.
+fn init_tracing() {
+    init_tracing_with_writer(std::io::stderr);
+}
+
+/// Install the global subscriber over `writer`. Production passes
+/// `std::io::stderr` (see [`init_tracing`]); the tests pass a capture
+/// buffer in the same slot, so they exercise this global installation —
+/// the subscriber a bare `tracing::info!` in production code actually
+/// dispatches to — rather than a one-off `with_default` subscriber.
+/// A second install is a no-op rather than a panic: the global default
+/// can only be set once per process.
+fn init_tracing_with_writer<W>(writer: W)
+where
+    W: for<'a> tracing_subscriber::fmt::MakeWriter<'a> + Send + Sync + 'static,
+{
+    let subscriber = tracing_fmt_subscriber(writer, tracing_env_filter());
+    let _ = tracing::subscriber::set_global_default(subscriber);
+}
+
+/// The startup filter: `RUST_LOG` when it parses, `info` otherwise. An
+/// unparsable value is an operator typo, not a reason to brick startup or to
+/// go silent.
+fn tracing_env_filter() -> tracing_subscriber::EnvFilter {
+    tracing_subscriber::EnvFilter::try_from_env("RUST_LOG")
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"))
+}
+
+/// The fmt subscriber over an arbitrary writer: production passes
+/// `std::io::stderr`; the tests pass a capture buffer in the same slot. ANSI
+/// is off so a captured or redirected log stays plain text.
+fn tracing_fmt_subscriber<W>(
+    writer: W,
+    filter: tracing_subscriber::EnvFilter,
+) -> impl tracing::Subscriber + Send + Sync + 'static
+where
+    W: for<'a> tracing_subscriber::fmt::MakeWriter<'a> + Send + Sync + 'static,
+{
+    tracing_subscriber::fmt()
+        .with_writer(writer)
+        .with_ansi(false)
+        .with_env_filter(filter)
+        .finish()
+}
+
 fn main() -> anyhow::Result<()> {
+    init_tracing();
+    // #414: megabyte pool settings are not accepted anywhere; fail before
+    // hooks, daemon start, or database open with the exact byte replacement.
+    config::reject_legacy_pool_env()?;
     let runtime = runtime()?;
     runtime.block_on(run())
 }
 
+/// The daemon's pre-serving startup order: attest the store with `init`,
+/// eagerly reconcile the ontology catalog, then run `serve`.
+///
+/// Any failure before `serve` returns it without starting a listener, so a
+/// daemon never serves a store whose schema or ontology projections are
+/// half-ready. Extracted so the order itself is testable over a real store.
+pub(crate) async fn start_store_before_serving<T, F, Fut>(
+    store: &LadybugStore,
+    serve: F,
+) -> anyhow::Result<T>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = anyhow::Result<T>>,
+{
+    store.init("global").await?;
+    store.reconcile_ontology_catalog_on_startup().await?;
+    serve().await
+}
+
+/// Archives through the same handler the tool surface calls, as the trusted
+/// local principal: the CLI has no request scope of its own, and an unscoped
+/// handler would resolve `anonymous` and refuse rows the configured principal
+/// may write. Strict ReBAC still wins -- `current_authenticated_principal`
+/// answers `anonymous` there, so the handler keeps failing closed.
+async fn archive_from_cli(
+    namespace: &str,
+    id: &str,
+    vector_store: Arc<dyn VectorStore>,
+) -> crate::handlers::archive_memory::ArchiveOutcome {
+    // A CLI archive only runs with no daemon (a running one holds the
+    // database), so this bus has no subscribers and the pulse is counted by
+    // nobody. The write is what was asked for.
+    let bus = Arc::new(crate::events::ThalamicBus::new(daemon::BUS_CAPACITY));
+    let arguments = serde_json::json!({ "namespace": namespace, "id": id });
+    crate::server::with_authenticated_principal(
+        &crate::rebac::current_authenticated_principal(),
+        crate::handlers::archive_memory::archive_memory(arguments, vector_store, bus),
+    )
+    .await
+}
+
 async fn run() -> anyhow::Result<()> {
-    let args: Vec<String> = std::env::args().collect();
     let cli = Cli::parse();
 
     // This config-only command must not probe, start, or stop a daemon, and it
@@ -6181,14 +13184,37 @@ async fn run() -> anyhow::Result<()> {
     // daemon and without opening the database.
     if let Some(Commands::Namespace { action }) = cli.command.as_ref() {
         match action {
-            NamespaceCommands::Resolve { dir } => {
+            NamespaceCommands::Resolve { dir, pushed } => {
                 let dir = match dir {
                     Some(d) => d.clone(),
                     None => std::env::current_dir()?,
                 };
-                // Fail closed: a missing directory, a harness config that
-                // cannot be read, or no usable namespace exits non-zero, and
-                // the pre-push hook blocks the push.
+                if *pushed {
+                    use std::io::Read as _;
+                    let mut stdin = String::new();
+                    std::io::stdin().read_to_string(&mut stdin)?;
+                    // An unparseable stdin line exits 1 like an unreadable
+                    // marker: the hook blocks rather than gate without a ref.
+                    let namespaces = crate::task::push_namespaces::parse_pre_push_stdin(&stdin)
+                        .and_then(|refs| {
+                            crate::task::push_namespaces::namespaces_for_push(&dir, &refs)
+                        });
+                    match namespaces {
+                        Ok(namespaces) => {
+                            for namespace in namespaces {
+                                println!("{namespace}");
+                            }
+                        }
+                        Err(msg) => {
+                            eprintln!("error: {msg}");
+                            std::process::exit(1);
+                        }
+                    }
+                    return Ok(());
+                }
+                // Fail closed: a missing directory, a project marker or a
+                // harness config that cannot be read, or no usable namespace
+                // exits non-zero, and the pre-push hook blocks the push.
                 let resolved = match crate::task::harness_plugins::resolve_namespace(&dir) {
                     Ok(resolved) => resolved,
                     Err(e) => {
@@ -6196,10 +13222,16 @@ async fn run() -> anyhow::Result<()> {
                         std::process::exit(1);
                     }
                 };
+                // A marker decides the namespace on its own; the harness
+                // configs' disagreement does not change the answer then.
                 let configs = &resolved.configs;
-                if configs.iter().any(|(_, ns)| *ns != configs[0].1) {
-                    let listed: Vec<String> =
-                        configs.iter().map(|(harness, ns)| format!("{harness}={ns}")).collect();
+                if resolved.source != crate::task::harness_plugins::NamespaceSource::Marker
+                    && configs.iter().any(|(_, ns)| *ns != configs[0].1)
+                {
+                    let listed: Vec<String> = configs
+                        .iter()
+                        .map(|(harness, ns)| format!("{harness}={ns}"))
+                        .collect();
                     eprintln!(
                         "warning: harness configs name different namespaces ({}); using {}",
                         listed.join(", "),
@@ -6207,6 +13239,100 @@ async fn run() -> anyhow::Result<()> {
                     );
                 }
                 println!("{}", resolved.namespace);
+            }
+        }
+        return Ok(());
+    }
+
+    // One resolver decision for the whole process: the daemon entry, CLI
+    // client paths, MCP proxy, and setup health checks all read this.
+    crate::daemon_addr::install(cli.addr.as_deref())?;
+
+    // `root show` and `root audit` are read-only: they ask an answering daemon
+    // or open a free store, never start a daemon and never write (so they run
+    // before the crash breadcrumb too). `root set` writes through the daemon
+    // when one answers, else opens the store itself; it never starts one.
+    if let Some(Commands::Root { action }) = cli.command.as_ref() {
+        match action {
+            RootCommands::Show { dir } => {
+                let cwd = std::env::current_dir()?;
+                let dir = dir.as_ref().map(|d| cwd.join(d)).unwrap_or(cwd);
+                if !dir.exists() {
+                    anyhow::bail!("{} does not exist", dir.display());
+                }
+                let dir = dunce::canonicalize(&dir).unwrap_or(dir);
+                let folder = match dir.parent() {
+                    Some(parent) if dir.is_file() => parent.to_path_buf(),
+                    _ => dir.clone(),
+                };
+                let found = crate::root_marker::find_root_marker(&folder);
+                // Without a marker the namespace is the one `namespace resolve`
+                // gives; when that fails, say why instead of guessing one.
+                let namespace = match &found {
+                    Ok(Some(found)) => Ok(found.config.namespace.clone()),
+                    _ => crate::task::harness_plugins::resolve_namespace(&folder)
+                        .map(|resolved| resolved.namespace)
+                        .map_err(|e| e.to_string()),
+                };
+                let (namespace, cached) = match namespace {
+                    Ok(ns) => {
+                        let cached = root_show_cached_root(probe_daemon().await, &ns).await;
+                        (ns, cached)
+                    }
+                    Err(why) => (
+                        format!("unknown ({why})"),
+                        crate::root_marker::CachedRoot::Unknown(
+                            "no namespace to look it up for".to_string(),
+                        ),
+                    ),
+                };
+                let bindings = root_show_bindings();
+                println!(
+                    "{}",
+                    crate::root_marker::format_root_show(
+                        &folder, &found, &namespace, &cached, &bindings
+                    )
+                );
+            }
+            RootCommands::Audit {
+                dir,
+                namespace,
+                for_root,
+                json,
+            } => {
+                let code =
+                    run_root_audit(dir.as_ref(), namespace.as_deref(), for_root.as_ref(), *json)
+                        .await?;
+                if code != 0 {
+                    std::process::exit(code);
+                }
+            }
+            RootCommands::Set {
+                dir,
+                namespace,
+                source_id,
+                replace,
+                force,
+            } => {
+                let cwd = std::env::current_dir()?;
+                let args = crate::root_marker::RootSetArgs {
+                    dir: cwd.join(dir),
+                    namespace: namespace.clone(),
+                    source_id: source_id.clone(),
+                    replace: *replace,
+                    force: *force,
+                };
+                match run_root_set(&args).await {
+                    Ok(lines) => {
+                        for line in lines {
+                            println!("{line}");
+                        }
+                    }
+                    Err(e) => {
+                        eprintln!("ERROR: {e}");
+                        std::process::exit(1);
+                    }
+                }
             }
         }
         return Ok(());
@@ -6221,15 +13347,16 @@ async fn run() -> anyhow::Result<()> {
         eprintln!("crash breadcrumbs are off ({}): {}", dir.display(), e);
     }
 
-    // Check if the daemon is already running on port 34343
+    // Check if the daemon is already running at the resolved address
     let probe = probe_daemon().await;
+
     // Only a daemon that answered gets to hold the database lock as far as the
     // CLI is concerned. Treating silence as "running" would refuse every local
     // command on a machine where an empty port times out rather than refuses.
     let daemon_running = probe == DaemonProbe::Responsive;
 
     // If no arguments, start standard MCP stdio mode
-    if args.len() == 1 {
+    if cli.command.is_none() {
         if daemon_running {
             eprintln!("Daemon is already running. Starting MCP proxy...");
             server::start_mcp_proxy(server::DaemonOrigin::AlreadyRunning).await?;
@@ -6240,19 +13367,23 @@ async fn run() -> anyhow::Result<()> {
             // If the lock is held, a daemon exists: wait for it instead of
             // spawning a second one that will fail the lock check and leave
             // the proxy hung for 30s reporting "could not reach".
-            let lock_held = config_db_path()
-                .map(|p| lock_path_for(&p).exists())
-                .unwrap_or(false);
+            // Held means the OS lock, not the file: the daemon leaves the file
+            // behind on exit, and treating it as a live daemon meant the proxy
+            // waited two minutes and never spawned one.
+            let db_path = config_db_path();
+            let lock_held = proxy_should_wait_for_daemon(db_path.as_deref());
 
             if lock_held {
                 eprintln!(
                     "NeuroStrata daemon is starting (lock held); waiting for it to answer..."
                 );
                 let client = daemon_http_client();
+                let health_url = resolved_daemon_addr().health_url();
+                let mut released = false;
                 for _ in 0..1200 {
                     // up to 2 minutes
                     if client
-                        .get("http://127.0.0.1:34343/health")
+                        .get(&health_url)
                         .timeout(std::time::Duration::from_millis(500))
                         .send()
                         .await
@@ -6262,10 +13393,19 @@ async fn run() -> anyhow::Result<()> {
                         server::start_mcp_proxy(server::DaemonOrigin::AlreadyRunning).await?;
                         return Ok(());
                     }
+                    // A stopping daemon holds the lock through its final
+                    // checkpoint and never answers again: once it lets go,
+                    // start a new one instead of waiting out the two minutes.
+                    if !proxy_should_wait_for_daemon(db_path.as_deref()) {
+                        released = true;
+                        break;
+                    }
                     tokio::time::sleep(std::time::Duration::from_millis(100)).await;
                 }
-                eprintln!("A daemon holds the lock but did not answer within 2 minutes. Refusing to spawn a second instance.");
-                std::process::exit(1);
+                if !released {
+                    eprintln!("A daemon holds the lock but did not answer within 2 minutes. Refusing to spawn a second instance.");
+                    std::process::exit(1);
+                }
             }
 
             eprintln!("NeuroStrata MCP Server initializing...");
@@ -6273,12 +13413,21 @@ async fn run() -> anyhow::Result<()> {
             // Spawn the daemon as a detached process
             let exe = std::env::current_exe()
                 .unwrap_or_else(|_| std::path::PathBuf::from("neurostrata-mcp"));
-            std::process::Command::new(exe)
+            let resolved_addr = resolved_daemon_addr();
+            let mut daemon = std::process::Command::new(exe);
+            daemon
                 .arg("daemon")
+                .arg("--addr")
+                .arg(resolved_addr.addr())
                 .stdin(std::process::Stdio::null())
                 .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .spawn()?;
+                .stderr(std::process::Stdio::null());
+            // The daemon is shared by every session: it must never inherit the
+            // starting session's identity from the environment, or every other
+            // session's claim is refused (or any id passes). Identity travels
+            // per call instead (#433 point 1, #517).
+            crate::task::strip_host_session_env(&mut daemon);
+            daemon.spawn()?;
 
             eprintln!(
                 "Waiting for daemon to become ready (this may take a moment while models load)..."
@@ -6290,10 +13439,11 @@ async fn run() -> anyhow::Result<()> {
             // untimed send here could spend the whole "20 seconds max" inside
             // one call.
             let client = daemon_http_client();
+            let health_url = resolved_addr.health_url();
             for _ in 0..200 {
                 // 20 seconds max
                 if client
-                    .get("http://127.0.0.1:34343/health")
+                    .get(&health_url)
                     .timeout(std::time::Duration::from_millis(500))
                     .send()
                     .await
@@ -6353,28 +13503,40 @@ async fn run() -> anyhow::Result<()> {
                     tracing::debug!("DAEMON_LOCK was already initialized");
                 }
                 let embedder = build_embedder()?;
-                let vector_store: Arc<dyn VectorStore> = Arc::new(
+                let store = Arc::new(
                     LadybugStore::new(
                         config.db_path.to_string_lossy().to_string(),
                         embedder.dimensions(),
                     )?
                     .with_serving_descriptor(Some(embedder.embedding_descriptor())),
                 );
-                vector_store.init("global").await?;
-                let outcome = daemon::start_daemon(
-                    embedder,
-                    vector_store,
-                    Some(config.deduplication.clone()),
-                )
-                .await;
-                record_final_checkpoint(&outcome);
-                outcome?;
+                // Init attests the store, the eager reconcile repairs the
+                // ontology catalog, and only then does the daemon serve: a
+                // discovery or reconcile error fails startup with no listener.
+                start_store_before_serving(&store, || async {
+                    let store_handle: Arc<LadybugStore> = Arc::clone(&store);
+                    let vector_store: Arc<dyn VectorStore> = store_handle;
+                    let outcome = daemon::start_daemon(
+                        embedder,
+                        vector_store,
+                        Some(config.deduplication.clone()),
+                    )
+                    .await;
+                    record_final_checkpoint(&config.db_path, &outcome);
+                    outcome
+                })
+                .await?;
             }
             Commands::Laya { model, out_dir } => {
                 let model_id = model.unwrap_or_else(|| "v1.11.1".to_string());
                 let target_dir = out_dir.unwrap_or_else(|| "artifacts/laya-bundle".to_string());
-                crate::judgment::laya_onnx::LayaOnnxProvider::fetch_model(&model_id, &target_dir)
-                    .await?;
+                let anchor = laya_trust_anchor_from(&Config::default_path()?)?;
+                crate::judgment::laya_onnx::LayaOnnxProvider::fetch_model_with_anchor(
+                    &model_id,
+                    &target_dir,
+                    &anchor,
+                )
+                .await?;
                 println!(
                     "Laya model '{}' fetched and verified to '{}'",
                     model_id, target_dir
@@ -6411,8 +13573,11 @@ async fn run() -> anyhow::Result<()> {
                 } => {
                     if purge_observations {
                         let config = Config::load().unwrap();
-                        let daemon_state = crate::daemon::daemon_status(&config.db_path);
-                        if matches!(daemon_state, crate::daemon::DaemonState::Running { .. }) {
+                        // Hold the lock for the whole offline purge, as the
+                        // `--no-open` copy does (#241): a probe that lets go
+                        // again would let a daemon start mid-purge.
+                        let offline_lock = hold_store_lock(&config.db_path);
+                        if offline_lock.is_none() {
                             print_learn_control(crate::learning::control::LearningControlRequest {
                                 action: crate::learning::control::LearningControlAction::Reset,
                                 purge_observations: true,
@@ -6511,18 +13676,33 @@ async fn run() -> anyhow::Result<()> {
             Commands::Shutdown => {
                 let config = Config::from_default_path()?;
                 let db_path = config.db_path.clone();
+                let daemon_addr = resolved_daemon_addr();
                 let held = daemon_holds_lock(&db_path);
+                // Read now, while the daemon being stopped still holds the
+                // lock: a daemon that starts after it rewrites the lock file.
+                let mut holder = LockHolder::read(&db_path);
+                // A current daemon writes its id before it opens the port, so
+                // one that answers without an id was built before the pid file.
+                if held && holder == LockHolder::Starting && probe == DaemonProbe::Responsive {
+                    holder = LockHolder::Legacy;
+                }
 
                 match probe {
                     DaemonProbe::Absent if !held => {
-                        println!("No daemon is running on 127.0.0.1:34343.");
+                        println!(
+                            "No daemon is running on {}.",
+                            daemon_addr.status_description()
+                        );
                         return Ok(());
                     }
                     DaemonProbe::Absent => {
                         eprintln!("A daemon has stopped listening but still holds the database, so it is finishing its final checkpoint. Waiting for it to exit.");
                     }
                     DaemonProbe::Silent => {
-                        eprintln!("Nothing answered on 127.0.0.1:34343 within 500ms. Either no daemon is running, or one is busy in the database and cannot answer yet -- those look identical from here. Sending a stop request and waiting; if a daemon is there, this can take a couple of minutes. Do not kill it.");
+                        eprintln!(
+                            "Nothing answered on {} within 500ms. Either no daemon is running, or one is busy in the database and cannot answer yet -- those look identical from here. Sending a stop request and waiting; if a daemon is there, this can take a couple of minutes. Do not kill it.",
+                            daemon_addr.status_description()
+                        );
                     }
                     DaemonProbe::Responsive => {}
                 }
@@ -6534,7 +13714,7 @@ async fn run() -> anyhow::Result<()> {
                 // failure: the request is queued, so fall through to the wait.
                 if probe != DaemonProbe::Absent {
                     match client
-                        .post("http://127.0.0.1:34343/shutdown")
+                        .post(daemon_addr.url("/shutdown"))
                         .timeout(std::time::Duration::from_secs(10))
                         .send()
                         .await
@@ -6549,7 +13729,10 @@ async fn run() -> anyhow::Result<()> {
                         }
                         Err(e) => {
                             if e.is_connect() && !daemon_holds_lock(&db_path) {
-                                println!("Nothing is listening on 127.0.0.1:34343 now -- either a daemon stopped as this ran, or there was never one to stop.");
+                                println!(
+                                    "Nothing is listening on {} now -- either a daemon stopped as this ran, or there was never one to stop.",
+                                    daemon_addr.status_description()
+                                );
                                 return Ok(());
                             }
                             eprintln!("The stop request has not been acknowledged yet: {}. Waiting for the daemon to go anyway.", e);
@@ -6569,20 +13752,21 @@ async fn run() -> anyhow::Result<()> {
                     2400
                 };
                 for _ in 0..attempts {
-                    if daemon_holds_lock(&db_path) {
+                    let held_now = daemon_holds_lock(&db_path);
+                    // A client can start a new daemon the moment the old one
+                    // lets go, before this loop looks again. A lock held by a
+                    // different process id than the one seen at the start means
+                    // the daemon being stopped has exited.
+                    let current = LockHolder::read(&db_path);
+                    let replaced = saw_lock && held_now && holder.replaced_by(current);
+                    if held_now && !replaced {
+                        if !saw_lock || holder == LockHolder::Starting {
+                            // First sight of a holder, or of its process id.
+                            holder = current;
+                        }
                         saw_lock = true;
-                    } else if saw_lock {
-                        let report = match std::fs::read_to_string(daemon_lock_path(&db_path)) {
-                            Ok(report) => report,
-                            Err(e) => {
-                                tracing::debug!(
-                                    "the daemon's final checkpoint at {} could not be read: {}",
-                                    daemon_lock_path(&db_path).display(),
-                                    e
-                                );
-                                String::new()
-                            }
-                        };
+                    } else if saw_lock || replaced {
+                        let report = stopped_daemon_report(&db_path, holder, current, replaced);
                         if report == FINAL_CHECKPOINT_OK {
                             println!("Daemon stopped and checkpointed.");
                             return Ok(());
@@ -6597,7 +13781,7 @@ async fn run() -> anyhow::Result<()> {
                         }
                         std::process::exit(1);
                     } else if let Err(e) = client
-                        .get("http://127.0.0.1:34343/health")
+                        .get(daemon_addr.health_url())
                         .timeout(std::time::Duration::from_millis(500))
                         .send()
                         .await
@@ -6676,7 +13860,7 @@ async fn run() -> anyhow::Result<()> {
                 // database was touched, so this never opens the store.
                 let exit = run_bus_metrics(
                     daemon_running,
-                    DAEMON_ADDR,
+                    resolved_daemon_addr().addr(),
                     &mut std::io::stdout(),
                     &mut std::io::stderr(),
                 )
@@ -6688,6 +13872,7 @@ async fn run() -> anyhow::Result<()> {
             }
             Commands::Status => {
                 let config = Config::from_default_path()?;
+                let daemon_addr = resolved_daemon_addr();
                 let probe = probe_daemon().await;
                 let held = daemon_holds_lock(&config.db_path);
                 let size = std::fs::metadata(&config.db_path).map(|m| m.len()).ok();
@@ -6698,7 +13883,10 @@ async fn run() -> anyhow::Result<()> {
                 }
                 match probe {
                     DaemonProbe::Responsive => {
-                        println!("daemon: listening on 127.0.0.1:34343, answering");
+                        println!(
+                            "daemon: listening on {}, answering",
+                            daemon_addr.status_description()
+                        );
                         println!("lock: {}", if held { "held" } else { "free" });
                         // Runtime skew (round 3): the answering daemon may be
                         // running an OLDER build than the binary on disk -- the
@@ -6724,12 +13912,18 @@ async fn run() -> anyhow::Result<()> {
                         }
                     }
                     _ if held => {
-                        println!("daemon: NOT answering, but the store lock is held");
+                        println!(
+                            "daemon: NOT answering at {}, but the store lock is held",
+                            daemon_addr.status_description()
+                        );
                         println!("status: busy -- a daemon is still finishing. Do NOT start another; wait, or run neurostrata-mcp shutdown");
                         std::process::exit(2);
                     }
                     _ => {
-                        println!("daemon: not running");
+                        println!(
+                            "daemon: not running at {}",
+                            daemon_addr.status_description()
+                        );
                         println!("lock: free");
                         println!(
                             "status: down -- safe to start exactly one: neurostrata-mcp daemon"
@@ -6745,7 +13939,7 @@ async fn run() -> anyhow::Result<()> {
                 if daemon_running && !no_open {
                     // /backup is destructive-class: bearer + operator (DR-5).
                     let res = daemon_operator_client()
-                        .post("http://127.0.0.1:34343/backup")
+                        .post(resolved_daemon_addr().url("/backup"))
                         .json(&serde_json::json!({ "dir": dir }))
                         .send()
                         .await?;
@@ -6820,73 +14014,13 @@ async fn run() -> anyhow::Result<()> {
                 // place BEFORE any engine opens it -- an open engine maps the
                 // file it was created with, and copying under a live handle is
                 // exactly the memory-unsafety class the backup bug came from.
+                // `restore_snapshot_into` keeps the copy, the target's store
+                // lock, and the post-install verification in one locked window.
                 let config = Config::from_default_path()?;
                 let target = into
                     .map(std::path::PathBuf::from)
                     .unwrap_or_else(|| config.db_path.clone());
-
-                if target.exists() {
-                    eprintln!("{:?} already exists, and restoring into it would mean replacing what it holds.", target);
-                    eprintln!("Restore into a new path instead: neurostrata-mcp restore <backup-dir> --into <new-db-path>");
-                    eprintln!("Then point db_path in ~/.config/neurostrata/config.json at it once you have checked it.");
-                    std::process::exit(1);
-                }
-                if let Some(parent) = target.parent() {
-                    std::fs::create_dir_all(parent)?;
-                }
-
-                let snapshot = std::path::Path::new(&dir).join("ladybug.store");
-                if !snapshot.exists() {
-                    eprintln!(
-                        "{:?} does not look like a snapshot: no ladybug.store inside it.",
-                        dir
-                    );
-                    std::process::exit(1);
-                }
-                if let Err(e) = ensure_snapshot_verified(std::path::Path::new(&dir)) {
-                    eprintln!("Snapshot verification failed: {}", e);
-                    std::process::exit(1);
-                }
-                copy_snapshot_into_place(std::path::Path::new(&dir), &target)?;
-
-                // Opened only after the copy, to verify the restored store
-                // reads back and to report what it holds.
-                let vector_store: Arc<dyn VectorStore> = match LadybugStore::new(
-                    target.to_string_lossy().to_string(),
-                    embed::configured_dimensions()?,
-                ) {
-                    Ok(store) => Arc::new(store),
-                    Err(e) => {
-                        // The snapshot verified, but the store it placed
-                        // will not open — leaving it at the target would
-                        // park an unopenable store where a live one was
-                        // expected. Roll the copy back entirely so a
-                        // failed restore leaves the target absent (issue
-                        // #87); the snapshot itself is untouched and the
-                        // restore can be retried.
-                        let _ = std::fs::remove_file(&target);
-                        // Every companion the restore set may have placed,
-                        // in either WAL role plus the checkpoint state (#209):
-                        // a failed restore leaves the target absent rather
-                        // than parking an unopenable partial set.
-                        for suffix in [".wal", ".wal.checkpoint", ".shadow", ".pinned.tmp"] {
-                            let mut companion = target.as_os_str().to_os_string();
-                            companion.push(suffix);
-                            let _ = std::fs::remove_file(std::path::PathBuf::from(companion));
-                        }
-                        let _ =
-                            std::fs::remove_file(crate::model_choice::store_state_path(&target));
-                        return Err(e);
-                    }
-                };
-
-                let namespaces = match vector_store.list_namespaces().await {
-                    Ok(n) => n,
-                    Err(e) => {
-                        tracing::warn!("restore list_namespaces check failed: {e}");
-                        Vec::new()
-                    }
-                };
+                let namespaces = restore_snapshot_into(std::path::Path::new(&dir), &target).await?;
                 println!("Restored {} into {:?}", dir, target);
                 if !namespaces.is_empty() {
                     println!(
@@ -6972,41 +14106,30 @@ async fn run() -> anyhow::Result<()> {
                             daemon::exe_fingerprint(),
                         ) {
                             Err(e) => Err(e),
-                            Ok(()) => match daemon_http_client()
-                                .post("http://127.0.0.1:34343/tasks/gate")
-                                .json(&task_gate_request(&namespace, strict, &scope))
-                                .timeout(std::time::Duration::from_secs(10))
-                                .send()
+                            Ok(()) => {
+                                request_task_gate(
+                                    &daemon_http_client(),
+                                    resolved_daemon_addr().addr(),
+                                    &namespace,
+                                    strict,
+                                    &scope,
+                                )
                                 .await
-                            {
-                                Ok(resp) if resp.status().is_success() => match resp.text().await {
-                                    Ok(body) => serde_json::from_str::<serde_json::Value>(&body)
-                                        .map_err(|e| {
-                                            format!(
-                                                "the daemon's gate reply could not be read: {}",
-                                                e
-                                            )
-                                        }),
-                                    Err(e) => Err(format!(
-                                        "the daemon's gate reply could not be read: {}",
-                                        e
-                                    )),
-                                },
-                                Ok(resp) => Err(format!(
-                                    "the daemon answered {} on /tasks/gate",
-                                    resp.status()
-                                )),
-                                Err(e) => Err(format!("the request to the daemon failed: {}", e)),
-                            },
+                            }
                         }
                     } else {
                         match Config::from_default_path() {
                             Err(e) => Err(format!("the config could not be read: {}", e)),
                             Ok(config) => {
-                                if daemon_busy(probe, daemon_holds_lock(&config.db_path)) {
+                                // Held until the report is read: no daemon starts meanwhile.
+                                let store_lock = hold_store_lock(&config.db_path);
+                                if store_lock.is_none() {
                                     Err(DAEMON_BUSY_MESSAGE.to_string())
                                 } else if probe == DaemonProbe::Silent {
-                                    Err("nothing answered on 127.0.0.1:34343 within 500ms, so a daemon may be busy in the database; not opening it".to_string())
+                                    Err(format!(
+                                        "nothing answered on {} within 500ms, so a daemon may be busy in the database; not opening it",
+                                        resolved_daemon_addr().addr()
+                                    ))
                                 } else {
                                     let line = crate::task::hook_hygiene_from_cli(&cwd);
                                     if !line.is_empty() {
@@ -7101,7 +14224,7 @@ async fn run() -> anyhow::Result<()> {
                 TaskCommands::Validate { namespace } => {
                     let fetched = if probe == DaemonProbe::Responsive {
                         match daemon_http_client()
-                            .post("http://127.0.0.1:34343/mcp")
+                            .post(resolved_daemon_addr().url("/mcp"))
                             .json(&serde_json::json!({
                                 "jsonrpc": "2.0",
                                 "id": 1,
@@ -7151,30 +14274,34 @@ async fn run() -> anyhow::Result<()> {
                             Err(e) => {
                                 eprintln!("[neurostrata:gate] the report for '{}' could not be fetched: {}", namespace, e);
                             }
-                            Ok(config)
-                                if daemon_busy(probe, daemon_holds_lock(&config.db_path))
-                                    || probe == DaemonProbe::Silent =>
-                            {
-                                eprintln!(
-                                    "[neurostrata:gate] the report for '{}' could not be fetched: {}",
-                                    namespace, DAEMON_BUSY_MESSAGE
-                                );
-                            }
-                            Ok(config) => match direct_report(&config, &namespace, None).await {
-                                Ok(report) => {
-                                    println!(
-                                        "{}",
-                                        serde_json::to_string_pretty(&report.validate_json())
-                                            .unwrap_or_else(|_| "{}".to_string())
-                                    );
-                                }
-                                Err(e) => {
+                            Ok(config) => {
+                                // Held until the report is read: no daemon starts meanwhile.
+                                let store_lock = hold_store_lock(&config.db_path);
+                                if store_lock.is_none() || probe == DaemonProbe::Silent {
                                     eprintln!(
                                         "[neurostrata:gate] the report for '{}' could not be fetched: {}",
-                                        namespace, e
+                                        namespace, DAEMON_BUSY_MESSAGE
                                     );
+                                } else {
+                                    match direct_report(&config, &namespace, None).await {
+                                        Ok(report) => {
+                                            println!(
+                                                "{}",
+                                                serde_json::to_string_pretty(
+                                                    &report.validate_json()
+                                                )
+                                                .unwrap_or_else(|_| "{}".to_string())
+                                            );
+                                        }
+                                        Err(e) => {
+                                            eprintln!(
+                                                "[neurostrata:gate] the report for '{}' could not be fetched: {}",
+                                                namespace, e
+                                            );
+                                        }
+                                    }
                                 }
-                            },
+                            }
                         },
                     }
                     // Always exit 0: the report informs, it never blocks.
@@ -7191,7 +14318,7 @@ async fn run() -> anyhow::Result<()> {
                 } => {
                     let summary_json: serde_json::Value = if daemon_running {
                         let res = daemon_http_client()
-                            .post("http://127.0.0.1:34343/tasks/import")
+                            .post(resolved_daemon_addr().url("/tasks/import"))
                             .json(&serde_json::json!({ "namespace": namespace, "from_beads": from_beads }))
                             .send()
                             .await?;
@@ -7209,10 +14336,11 @@ async fn run() -> anyhow::Result<()> {
                         })?
                     } else {
                         let config = Config::from_default_path()?;
-                        if daemon_busy(probe, daemon_holds_lock(&config.db_path)) {
+                        // Held for the whole import: no daemon starts meanwhile.
+                        let Some(_store_lock) = hold_store_lock(&config.db_path) else {
                             eprintln!("{}", DAEMON_BUSY_MESSAGE);
                             std::process::exit(1);
-                        }
+                        };
                         let embedder = build_embedder()?;
                         let vector_store: Arc<dyn VectorStore> = Arc::new(
                             LadybugStore::new(
@@ -7244,12 +14372,13 @@ async fn run() -> anyhow::Result<()> {
                     };
                     let get = |k: &str| summary_json.get(k).and_then(|v| v.as_u64()).unwrap_or(0);
                     println!(
-                        "Imported {} new task(s) into '{}'; skipped {} already imported; {} non-issue line(s), {} malformed line(s).",
+                        "Imported {} new task(s) into '{}'; skipped {} already imported; {} non-issue line(s), {} malformed line(s); {} secret(s) redacted.",
                         get("created"),
                         namespace,
                         get("skipped_existing"),
                         get("non_issue_lines"),
-                        get("malformed_lines")
+                        get("malformed_lines"),
+                        get("redactions")
                     );
                     if get("created") > 0 {
                         println!(
@@ -7381,7 +14510,7 @@ async fn run() -> anyhow::Result<()> {
             }
             Commands::DataConnector { .. } => { /* handled after store open */ }
             Commands::Hooks { action } => match action {
-                HooksCommands::Install { force } => {
+                HooksCommands::Install { force, namespace } => {
                     let root = match git_toplevel().or_else(|| std::env::current_dir().ok()) {
                         Some(r) => r,
                         None => {
@@ -7396,41 +14525,26 @@ async fn run() -> anyhow::Result<()> {
                         );
                         std::process::exit(1);
                     }
-                    match install_pre_push_hook(&root, force) {
-                        Ok(target) => {
-                            let _ = install_pre_commit_hook(&root);
-                            // Harness configs get a namespace only from an
-                            // explicit source (a harness config or
-                            // NEUROSTRATA_NAMESPACE), never the ledger or the
-                            // folder name; each config keeps its own.
-                            let explicit =
-                                match crate::task::harness_plugins::namespace_for_refresh(
-                                    &root, true,
-                                ) {
-                                    Ok(ns) => ns,
-                                    Err(e) => {
-                                        eprintln!("warning: harness configs left as they are: {e}");
-                                        None
-                                    }
-                                };
-                            let _ = crate::task::harness_plugins::auto_install_detected_plugins(
-                                &root,
-                                crate::task::harness_plugins::ConfigNamespace::Keep(
-                                    explicit.as_deref(),
-                                ),
-                                None,
-                            );
-                            println!(
-                                "Installed the NeuroStrata task gate at {} (plus pre-commit ledger and detected harness plugins).",
-                                target.display()
-                            );
-                            return Ok(());
-                        }
-                        Err(e) => {
-                            eprintln!("{}", e);
-                            std::process::exit(1);
-                        }
+                    let caller_dir = std::env::current_dir().unwrap_or_else(|_| root.clone());
+                    let caller_dir = dunce::canonicalize(&caller_dir).unwrap_or(caller_dir);
+                    let report = run_hooks_install(
+                        &root,
+                        &caller_dir,
+                        force,
+                        namespace.as_deref(),
+                        || async { open_cli_root_registry(probe_daemon().await).await },
+                    )
+                    .await;
+                    for line in &report.out {
+                        println!("{line}");
                     }
+                    for line in &report.err {
+                        eprintln!("{line}");
+                    }
+                    if report.code != 0 {
+                        std::process::exit(report.code);
+                    }
+                    return Ok(());
                 }
                 HooksCommands::InstallPreCommit => {
                     let root = match git_toplevel().or_else(|| std::env::current_dir().ok()) {
@@ -7502,32 +14616,13 @@ async fn run() -> anyhow::Result<()> {
                     dry_run_mode,
                 } = &other
                 {
-                    let dir_str = cli_ingest_root(dir);
-                    let dir_path_owned = std::path::PathBuf::from(&dir_str);
-                    let schema_str = if let Some(path) = schema_path {
-                        std::fs::read_to_string(path).unwrap_or_else(|e| {
-                            eprintln!("Failed to read schema from {}: {}", path, e);
-                            std::process::exit(1);
-                        })
-                    } else {
-                        include_str!("schema.json").to_string()
-                    };
-                    let schema = match crate::parser::schema::ParserSchema::load(&schema_str) {
-                        Ok(s) => s,
-                        Err(e) => {
-                            eprintln!("Failed to load schema: {}", e);
-                            return Err(e.into());
-                        }
-                    };
-                    let report = crate::parser::ingest::dry_run_directory(
-                        &dir_path_owned,
-                        &schema,
-                        &dry_run_mode,
+                    return run_ingest_dry_run(
+                        namespace,
+                        dir,
+                        schema_path.as_deref(),
+                        dry_run_mode,
                     )
-                    .await?;
-                    println!("Namespace: {}", namespace);
-                    println!("{}", report);
-                    return Ok(());
+                    .await;
                 }
 
                 // `storage status` and `storage verify-snapshot` are path-only
@@ -7596,7 +14691,7 @@ async fn run() -> anyhow::Result<()> {
                             anchor_root.as_deref(),
                             source_id.as_deref(),
                         );
-                        let mut url = reqwest::Url::parse("http://127.0.0.1:34343/graph")?;
+                        let mut url = reqwest::Url::parse(&resolved_daemon_addr().url("/graph"))?;
                         {
                             let mut query = url.query_pairs_mut();
                             query
@@ -7639,6 +14734,7 @@ async fn run() -> anyhow::Result<()> {
                     // says "changing nothing", and the recovery moment is
                     // exactly when the daemon is up and least safe to stop.
                     let read = ReadSource::Daemon;
+                    let daemon_addr = resolved_daemon_addr();
                     match &other {
                         Commands::Doctor { namespace } => {
                             run_doctor(&read, namespace.as_deref()).await?;
@@ -7654,7 +14750,7 @@ async fn run() -> anyhow::Result<()> {
                         }
                         Commands::Delete { namespace, id } => {
                             let res = daemon_operator_client()
-                                .post(format!("http://{DAEMON_ADDR}/delete"))
+                                .post(daemon_addr.url("/delete"))
                                 .json(&serde_json::json!({ "namespace": namespace, "id": id }))
                                 .send()
                                 .await
@@ -7670,7 +14766,7 @@ async fn run() -> anyhow::Result<()> {
                         }
                         Commands::Archive { namespace, id } => {
                             let res = daemon_http_client()
-                                .post(format!("http://{DAEMON_ADDR}/memory/archive"))
+                                .post(daemon_addr.url("/memory/archive"))
                                 .json(&serde_json::json!({ "namespace": namespace, "id": id }))
                                 .send()
                                 .await
@@ -7692,7 +14788,7 @@ async fn run() -> anyhow::Result<()> {
                             location,
                         } => {
                             let res = daemon_http_client()
-                                .post(format!("http://{DAEMON_ADDR}/edit"))
+                                .post(daemon_addr.url("/edit"))
                                 .json(&serde_json::json!({
                                     "old_namespace": namespace,
                                     "id": id,
@@ -7728,7 +14824,7 @@ async fn run() -> anyhow::Result<()> {
                             let new_metadata: serde_json::Value = serde_json::from_str(metadata)
                                 .map_err(|e| anyhow::anyhow!("Invalid JSON metadata: {}", e))?;
                             let res = daemon_http_client()
-                                .post(format!("http://{DAEMON_ADDR}/set-metadata"))
+                                .post(daemon_addr.url("/set-metadata"))
                                 .json(&serde_json::json!({
                                     "namespace": namespace,
                                     "id": id,
@@ -7760,7 +14856,7 @@ async fn run() -> anyhow::Result<()> {
                         Commands::Action { action } => {
                             let req_body = action_command_to_json(action)?;
                             let res = daemon_http_client()
-                                .post(format!("http://{DAEMON_ADDR}/action"))
+                                .post(daemon_addr.url("/action"))
                                 .json(&req_body)
                                 .send()
                                 .await
@@ -7777,7 +14873,7 @@ async fn run() -> anyhow::Result<()> {
                         Commands::Scenario { scenario } => {
                             let req_body = scenario_command_to_json(scenario)?;
                             let res = daemon_http_client()
-                                .post(format!("http://{DAEMON_ADDR}/scenario"))
+                                .post(daemon_addr.url("/scenario"))
                                 .json(&req_body)
                                 .send()
                                 .await
@@ -7814,7 +14910,7 @@ async fn run() -> anyhow::Result<()> {
                                 req_body["principal"] = serde_json::json!(p);
                             }
                             let res = daemon_http_client()
-                                .post(format!("http://{DAEMON_ADDR}/object-view"))
+                                .post(daemon_addr.url("/object-view"))
                                 .json(&req_body)
                                 .send()
                                 .await
@@ -7855,7 +14951,7 @@ async fn run() -> anyhow::Result<()> {
                                 req_body["principal"] = serde_json::json!(p);
                             }
                             let res = daemon_http_client()
-                                .post(format!("http://{DAEMON_ADDR}/locate"))
+                                .post(daemon_addr.url("/locate"))
                                 .json(&req_body)
                                 .send()
                                 .await
@@ -7905,7 +15001,7 @@ async fn run() -> anyhow::Result<()> {
                                 req_body["principal"] = serde_json::json!(p);
                             }
                             let res = daemon_http_client()
-                                .post(format!("http://{DAEMON_ADDR}/diff-tour"))
+                                .post(daemon_addr.url("/diff-tour"))
                                 .json(&req_body)
                                 .send()
                                 .await
@@ -7964,7 +15060,7 @@ async fn run() -> anyhow::Result<()> {
                                 req_body["principal"] = serde_json::json!(v);
                             }
                             let res = daemon_http_client()
-                                .post(format!("http://{DAEMON_ADDR}/insights"))
+                                .post(daemon_addr.url("/insights"))
                                 .json(&req_body)
                                 .send()
                                 .await
@@ -7981,11 +15077,30 @@ async fn run() -> anyhow::Result<()> {
                         Commands::Taxonomy { taxonomy } => {
                             let req_body = taxonomy_command_to_json(taxonomy)?;
                             let res = daemon_http_client()
-                                .post(format!("http://{DAEMON_ADDR}/taxonomy"))
+                                .post(daemon_addr.url("/taxonomy"))
                                 .json(&req_body)
                                 .send()
                                 .await
                                 .map_err(|e| anyhow::anyhow!("taxonomy request failed: {e}"))?;
+                            let body = res.text().await.unwrap_or_default();
+                            println!("{}", body);
+                            let parsed: serde_json::Value =
+                                serde_json::from_str(&body).unwrap_or_default();
+                            if parsed.get("ok").and_then(|v| v.as_bool()) == Some(true) {
+                                return Ok(());
+                            }
+                            std::process::exit(1);
+                        }
+                        Commands::OntologyCatalog { catalog } => {
+                            let req_body = ontology_catalog_command_to_json(catalog);
+                            let res = daemon_http_client()
+                                .post(daemon_addr.url("/ontology-catalog"))
+                                .json(&req_body)
+                                .send()
+                                .await
+                                .map_err(|e| {
+                                    anyhow::anyhow!("ontology-catalog request failed: {e}")
+                                })?;
                             let body = res.text().await.unwrap_or_default();
                             println!("{}", body);
                             let parsed: serde_json::Value =
@@ -8004,9 +15119,49 @@ async fn run() -> anyhow::Result<()> {
                 }
 
                 let config = Config::from_default_path()?;
-                if daemon_busy(probe, daemon_holds_lock(&config.db_path)) {
+                // Held for the whole command: no daemon starts meanwhile.
+                let Some(_store_lock) = hold_store_lock(&config.db_path) else {
                     eprintln!("{}", DAEMON_BUSY_MESSAGE);
                     std::process::exit(1);
+                };
+                // #390: a read-only fallback command on a fresh path has
+                // nothing to read. Constructing the store here would create
+                // `ladybug.db` with no store-state sidecar; the next
+                // interactive command reads that bare file as "has data"
+                // and voids the pending setup-time model choice. Doctor is
+                // the one read arm with its own no-open diagnostics.
+                if answers_without_opening_store(&config.db_path, &other) {
+                    if matches!(&other, Commands::Doctor { .. }) {
+                        let status = crate::storage::compute_storage_status(
+                            &config.db_path,
+                            &config.storage_hygiene,
+                        );
+                        eprintln!(
+                            "Doctor: no store at {:?} yet. Storage diagnostics (no-open): store_bytes={}, wal_bytes={}, wal_age_secs={:?}, wal_recovery_artifact_count={}, wal_recovery_artifact_bytes={}",
+                            config.db_path,
+                            status.store_bytes,
+                            status.wal_bytes,
+                            status.wal_age_secs,
+                            status.wal_recovery_artifact_count,
+                            status.wal_recovery_artifact_bytes,
+                        );
+                    } else {
+                        eprintln!(
+                            "No store at {:?} yet; nothing to read. Run setup before querying.",
+                            config.db_path
+                        );
+                    }
+                    return Ok(());
+                }
+                // Refuse a reserved ingest destination before the store is
+                // opened. On a fresh configured path the open itself creates
+                // the database, so a command that must be rejected would
+                // otherwise leave a store behind for the operator to clean up.
+                match &other {
+                    Commands::IngestScip { namespace, .. } | Commands::Ingest { namespace, .. } => {
+                        reject_reserved_ingest_destination(namespace)?;
+                    }
+                    _ => {}
                 }
                 let concrete_store: Arc<LadybugStore> = match LadybugStore::new(
                     config.db_path.to_string_lossy().to_string(),
@@ -8264,7 +15419,7 @@ async fn run() -> anyhow::Result<()> {
                                 "question": question,
                                 "top_k": top_k,
                             });
-                            let out = crate::server::handle_chat_ask(
+                            let out = crate::server::handle_chat_ask_cli(
                                 &args,
                                 embedder.clone(),
                                 vector_store.clone(),
@@ -8305,15 +15460,21 @@ async fn run() -> anyhow::Result<()> {
                             "namespace": namespace,
                         });
                         let out =
-                            crate::server::handle_graphql_query(&args, vector_store.clone()).await;
+                            crate::server::handle_graphql_query_with_auth(
+                                &args,
+                                &crate::rebac::current_authenticated_principal(),
+                                vector_store.clone(),
+                            )
+                            .await;
                         println!("{}", out);
                     }
                     Commands::Action { action } => {
                         let embedder = build_embedder()?;
                         bind_fallback_serving_descriptor(&vector_store, &embedder);
                         let args = action_command_to_json(&action)?;
-                        let out = crate::server::handle_action(
+                        let out = crate::server::handle_action_with_auth(
                             &args,
+                            &crate::rebac::current_authenticated_principal(),
                             embedder.clone(),
                             vector_store.clone(),
                         )
@@ -8329,8 +15490,9 @@ async fn run() -> anyhow::Result<()> {
                         let embedder = build_embedder()?;
                         bind_fallback_serving_descriptor(&vector_store, &embedder);
                         let args = scenario_command_to_json(&scenario)?;
-                        let out = crate::server::handle_scenario(
+                        let out = crate::server::handle_scenario_with_auth(
                             &args,
+                            &crate::rebac::current_authenticated_principal(),
                             embedder.clone(),
                             vector_store.clone(),
                         )
@@ -8364,8 +15526,12 @@ async fn run() -> anyhow::Result<()> {
                         if let Some(p) = principal {
                             args["principal"] = serde_json::json!(p);
                         }
-                        let out =
-                            crate::server::handle_object_view(&args, vector_store.clone()).await;
+                        let out = crate::server::handle_object_view_with_auth(
+                            &args,
+                            &crate::rebac::current_authenticated_principal(),
+                            vector_store.clone(),
+                        )
+                        .await;
                         println!("{}", out);
                         let parsed: serde_json::Value =
                             serde_json::from_str(&out).unwrap_or_default();
@@ -8402,7 +15568,7 @@ async fn run() -> anyhow::Result<()> {
                         let embedder = build_embedder().ok();
                         let out = crate::server::handle_locate_with_auth(
                             &args,
-                            Some("admin"),
+                            Some(&crate::rebac::current_authenticated_principal()),
                             embedder.as_ref(),
                             vector_store.clone(),
                         )
@@ -8449,8 +15615,12 @@ async fn run() -> anyhow::Result<()> {
                         if let Some(p) = principal {
                             args["principal"] = serde_json::json!(p);
                         }
-                        let out =
-                            crate::server::handle_diff_tour(&args, vector_store.clone()).await;
+                        let out = crate::server::handle_diff_tour_with_auth(
+                            &args,
+                            Some(&crate::rebac::current_authenticated_principal()),
+                            vector_store.clone(),
+                        )
+                        .await;
                         println!("{}", out);
                         let parsed: serde_json::Value =
                             serde_json::from_str(&out).unwrap_or_default();
@@ -8502,8 +15672,12 @@ async fn run() -> anyhow::Result<()> {
                         if let Some(v) = principal {
                             args["principal"] = serde_json::json!(v);
                         }
-                        let out =
-                            crate::server::handle_insights(&args, vector_store.clone()).await;
+                        let out = crate::server::handle_insights_with_auth(
+                            &args,
+                            Some(&crate::rebac::current_authenticated_principal()),
+                            vector_store.clone(),
+                        )
+                        .await;
                         println!("{}", out);
                         let parsed: serde_json::Value =
                             serde_json::from_str(&out).unwrap_or_default();
@@ -8515,7 +15689,7 @@ async fn run() -> anyhow::Result<()> {
                         let embedder = build_embedder()?;
                         bind_fallback_serving_descriptor(&vector_store, &embedder);
                         let args = taxonomy_command_to_json(&taxonomy)?;
-                        let out = crate::server::handle_taxonomy(
+                        let out = crate::server::handle_taxonomy_cli(
                             &args,
                             embedder.clone(),
                             vector_store.clone(),
@@ -8528,8 +15702,26 @@ async fn run() -> anyhow::Result<()> {
                             std::process::exit(1);
                         }
                     }
+                    Commands::OntologyCatalog { catalog } => {
+                        let args = ontology_catalog_command_to_json(&catalog);
+                        let out = crate::handlers::ontology_catalog::handle_ontology_catalog(
+                            &args,
+                            vector_store.clone(),
+                        )
+                        .await;
+                        println!("{}", out);
+                        let parsed: serde_json::Value =
+                            serde_json::from_str(&out).unwrap_or_default();
+                        if parsed.get("ok").and_then(|v| v.as_bool()) != Some(true) {
+                            std::process::exit(1);
+                        }
+                    }
                     Commands::Doctor { namespace } => {
                         run_doctor(&read, namespace.as_deref()).await?;
+                    }
+                    Commands::MigrateTaxonomyIds { namespace, dry_run } => {
+                        run_migrate_taxonomy_ids(vector_store.clone(), namespace.as_deref(), dry_run)
+                            .await?;
                     }
                     Commands::Laya { .. } => {
                         unreachable!("handled before store open")
@@ -8547,6 +15739,7 @@ async fn run() -> anyhow::Result<()> {
                         scip_path,
                         namespace,
                     } => {
+                        reject_reserved_ingest_destination(&namespace)?;
                         let report = crate::parser::scip::ingest_scip_index(
                             vector_store.clone(),
                             &namespace,
@@ -8562,6 +15755,11 @@ async fn run() -> anyhow::Result<()> {
                         dry_run: _,
                         dry_run_mode: _,
                     } => {
+                        // Refuse a reserved staging destination before the
+                        // fallback store is prepared or `clear_ingested` can
+                        // run: clearing is destructive and must never touch a
+                        // namespace the operator was never allowed to name.
+                        reject_reserved_ingest_destination(&namespace)?;
                         let embedder = build_embedder()?;
                         prepare_fallback_write_store(&vector_store, &embedder, &namespace)
                             .await?;
@@ -8580,7 +15778,7 @@ async fn run() -> anyhow::Result<()> {
                             Ok(s) => s,
                             Err(e) => {
                                 eprintln!("Failed to load schema: {}", e);
-                                return Err(e.into());
+                                return Err(e);
                             }
                         };
                         // Opt-in pre-ingest hygiene: drop the ingester-owned
@@ -8736,27 +15934,13 @@ async fn run() -> anyhow::Result<()> {
                                 skipped += 1;
                                 continue;
                             }
-                            let mut changed = false;
-                            for key in ["related_to", "contained_by", "governs", "extracted_from"] {
-                                if let Some(arr) = metadata.get(key).and_then(|v| v.as_array()).cloned() {
-                                    let mut new_arr = Vec::with_capacity(arr.len());
-                                    for item in arr {
-                                        if let Some(s) = item.as_str() {
-                                            if let Some(resolved) = known.resolve(s) {
-                                                if resolved != s {
-                                                    new_arr.push(serde_json::Value::String(resolved));
-                                                    changed = true;
-                                                    continue;
-                                                }
-                                            }
-                                        }
-                                        new_arr.push(item);
-                                    }
-                                    if changed {
-                                        metadata[key] = serde_json::Value::Array(new_arr);
-                                    }
-                                }
-                            }
+                            // The same rewrite the post-ingest pass runs, so both
+                            // store plain `ns::path` targets and migrate pinned ones.
+                            let changed = crate::events::subscribers::post_ingest_normalize::normalize_payload_metadata(
+                                &known,
+                                &namespace,
+                                &mut metadata,
+                            );
                             if !changed {
                                 continue;
                             }
@@ -8810,19 +15994,11 @@ async fn run() -> anyhow::Result<()> {
                             .await?;
                         // The same handler `neurostrata_archive_memory` calls,
                         // so the CLI and the tool cannot disagree about what
-                        // "archived" means. It needs a bus to announce the
-                        // tombstone on, and a CLI archive only runs with no
-                        // daemon (a running one holds the database, above) --
-                        // so this bus has no subscribers and the pulse is
-                        // counted by nobody. The write is what was asked for.
-                        let bus = Arc::new(crate::events::ThalamicBus::new(daemon::BUS_CAPACITY));
-                        let arguments = serde_json::json!({ "namespace": namespace, "id": id });
-                        let outcome = crate::handlers::archive_memory::archive_memory(
-                            arguments,
-                            vector_store.clone(),
-                            bus,
-                        )
-                        .await;
+                        // "archived" means -- and as the trusted local
+                        // principal, so the handler's access-list gate sees
+                        // the configured identity rather than `anonymous`.
+                        let outcome =
+                            archive_from_cli(&namespace, &id, vector_store.clone()).await;
                         // The exit code comes from the variant, not from
                         // reading the handler's sentence for a prefix: a
                         // refusal printed on stderr must not report success to
@@ -8987,6 +16163,7 @@ async fn run() -> anyhow::Result<()> {
                     | Commands::Bench { .. }
                     | Commands::SemanticEval { .. }
                     | Commands::Namespace { .. }
+                    | Commands::Root { .. }
                     // THE OUTER match already handles Learn (src/main.rs ~2822);
                     // this inner catch-all can never see it.
                     | Commands::Learn { .. } => unreachable!(),

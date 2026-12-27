@@ -311,9 +311,11 @@ fn threshold_mb_uncached() -> u64 {
     match parse_threshold(raw.as_deref()) {
         Ok(value) => value,
         Err(warning) => {
-            // The binary installs no tracing subscriber, so `tracing::warn!`
-            // would vanish; operator diagnostics go to stderr. Warn once per
-            // bad value so a hot loop does not spam.
+            // Operator diagnostics on this path go directly to stderr via
+            // `eprintln!`, so they are visible regardless of the tracing
+            // subscriber state (the binary's global subscriber installed by
+            // `init_tracing` also writes to stderr). Warn once per bad
+            // value so a hot loop does not spam.
             if should_warn_invalid_threshold(raw.as_deref().unwrap_or("")) {
                 eprintln!("warning: {warning}");
             }
@@ -334,7 +336,7 @@ fn threshold_mb() -> u64 {
 }
 
 fn log_path() -> PathBuf {
-    let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
+    let home = crate::util::home_dir().unwrap_or_else(|| PathBuf::from("."));
     home.join(".config")
         .join("neurostrata")
         .join("memory-growth.log")
@@ -747,7 +749,7 @@ impl Drop for CallGuard {
             if let Err(e) = append(
                 &log_path,
                 &line(
-                    &self.tool.as_deref().unwrap_or(""),
+                    self.tool.as_deref().unwrap_or(""),
                     self.namespace.as_deref(),
                     self.before,
                     after,

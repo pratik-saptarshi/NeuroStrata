@@ -1,0 +1,268 @@
+{
+  "schema_version": 1,
+  "capabilities": [
+    {
+      "id": "fixture-memory-roundtrip",
+      "claim": "Adding a memory through the production add-memory handler persists it across store reopen and is observable through the production search-memory handler.",
+      "entrypoints": [
+        {
+          "kind": "rust_fn",
+          "file": "src/server.rs",
+          "symbol": "handle_add_memory"
+        },
+        {
+          "kind": "rust_fn",
+          "file": "src/server.rs",
+          "symbol": "handle_search_memory"
+        }
+      ],
+      "write_path": [
+        {
+          "kind": "rust_fn",
+          "file": "src/server.rs",
+          "symbol": "embed_dedup_and_upsert"
+        }
+      ],
+      "read_path": [
+        {
+          "kind": "rust_fn",
+          "file": "src/server.rs",
+          "symbol": "handle_search_memory"
+        }
+      ],
+      "witness": {
+        "runner": "rust-bin",
+        "target": "neurostrata-mcp",
+        "test": "server::tests::capability_fixture_add_memory_survives_reopen"
+      },
+      "persistence": {
+        "probe_test": "server::tests::capability_fixture_add_memory_survives_reopen",
+        "reopen": true
+      },
+      "mutation": {
+        "patch": "tests/capability-mutations/fixture-memory-roundtrip.patch",
+        "expected_failure": "CAPABILITY_FIXTURE_SENTINEL"
+      },
+      "docs": ["CONTRIBUTING.md", "docs/capabilities/README.md"]
+    },
+    {
+      "id": "ontology-catalog-roundtrip",
+      "claim": "The production ontology-catalog project handler persists the namespace-scoped managed graph across store reopen, and the production status handler reports it.",
+      "entrypoints": [
+        {
+          "kind": "rust_fn",
+          "file": "src/handlers/ontology_catalog.rs",
+          "symbol": "handle_ontology_catalog_with_principal"
+        }
+      ],
+      "write_path": [
+        {
+          "kind": "rust_fn",
+          "file": "src/handlers/ontology_catalog.rs",
+          "symbol": "handle_ontology_catalog_with_principal"
+        },
+        {
+          "kind": "rust_fn",
+          "file": "src/store/ladybug",
+          "symbol": "ontology_catalog_project"
+        }
+      ],
+      "read_path": [
+        {
+          "kind": "rust_fn",
+          "file": "src/handlers/ontology_catalog.rs",
+          "symbol": "handle_ontology_catalog_with_principal"
+        }
+      ],
+      "witness": {
+        "runner": "rust-bin",
+        "target": "neurostrata-mcp",
+        "test": "handlers::ontology_catalog::tests::capability_fixture_ontology_catalog_survives_reopen"
+      },
+      "persistence": {
+        "probe_test": "handlers::ontology_catalog::tests::capability_fixture_ontology_catalog_survives_reopen",
+        "reopen": true
+      },
+      "mutation": {
+        "patch": "tests/capability-mutations/ontology-catalog-roundtrip.patch",
+        "expected_failure": "ONTOLOGY_CATALOG_FIXTURE_MISSING"
+      },
+      "docs": ["CONTRIBUTING.md", "docs/capabilities/README.md"]
+    },
+    {
+      "id": "action-task-holder-guard",
+      "claim": "Applying a kinetic action that changes a claimed task's status through the production action handler refuses a non-holder or sessionless caller and accepts the task's holder session.",
+      "entrypoints": [
+        {
+          "kind": "rust_fn",
+          "file": "src/server.rs",
+          "symbol": "handle_action_with_auth"
+        },
+        {
+          "kind": "rust_fn",
+          "file": "src/rdf/action.rs",
+          "symbol": "stage_action"
+        }
+      ],
+      "write_path": [
+        {
+          "kind": "rust_fn",
+          "file": "src/rdf/action.rs",
+          "symbol": "stage_action"
+        },
+        {
+          "kind": "rust_fn",
+          "file": "src/task/mod.rs",
+          "symbol": "stage_task_transition_at"
+        }
+      ],
+      "read_path": [
+        {
+          "kind": "rust_fn",
+          "file": "src/task/claim.rs",
+          "symbol": "refuse_non_holder"
+        }
+      ],
+      "witness": {
+        "runner": "rust-bin",
+        "target": "neurostrata-mcp",
+        "test": "task::tests::an_action_changes_a_claimed_task_only_from_the_holder_session"
+      },
+      "persistence": null,
+      "mutation": {
+        "patch": "tests/capability-mutations/action-task-holder-guard.patch",
+        "expected_failure": "ACTION_TASK_HOLDER_GUARD_WITNESS"
+      },
+      "docs": [
+        "docs/features-api/subsystems/kinetic-actions.md",
+        "docs/features-api/mcp-and-http-api.md"
+      ]
+    },
+    {
+      "id": "session-end-report-queue",
+      "claim": "A lifecycle session report is persisted before it is sent and removed once the daemon answers; a full queue drains before a new report is persisted, and reports bound to another endpoint or token are neither flushed nor evicted by the active client.",
+      "entrypoints": [
+        {
+          "kind": "ts_fn",
+          "file": "plugins/core/index.ts",
+          "symbol": "handleHookEvent"
+        }
+      ],
+      "write_path": [
+        {
+          "kind": "ts_fn",
+          "file": "plugins/core/index.ts",
+          "symbol": "enqueuePendingSessionEvent"
+        }
+      ],
+      "read_path": [
+        {
+          "kind": "ts_fn",
+          "file": "plugins/core/index.ts",
+          "symbol": "livePendingEvents"
+        }
+      ],
+      "witness": {
+        "runner": "node-test",
+        "target": "plugins/core",
+        "test": "a full queue of reports bound to another token is not evicted by a new report (neurostrata-a6q2)"
+      },
+      "persistence": null,
+      "mutation": {
+        "patch": "tests/capability-mutations/session-end-report-queue.patch",
+        "expected_failure": "reports the active token cannot flush stay queued"
+      },
+      "docs": ["docs/extend/harness-plugins.md"]
+    },
+    {
+      "id": "harness-plugin-session-stamp",
+      "claim": "Hermes and OpenClaw plugin hooks stamp the harness's own session id and agent id on NeuroStrata tool calls, overriding caller-supplied values, and return updatedInput when only the session id changed.",
+      "entrypoints": [
+        {
+          "kind": "ts_fn",
+          "file": "plugins/hermes/index.ts",
+          "symbol": "handleHookEvent"
+        },
+        {
+          "kind": "ts_fn",
+          "file": "plugins/openclaw/index.ts",
+          "symbol": "handleHookEvent"
+        }
+      ],
+      "write_path": [
+        {
+          "kind": "ts_fn",
+          "file": "plugins/hermes/index.ts",
+          "symbol": "handleHookEvent"
+        },
+        {
+          "kind": "ts_fn",
+          "file": "plugins/openclaw/index.ts",
+          "symbol": "handleHookEvent"
+        }
+      ],
+      "read_path": [
+        {
+          "kind": "ts_fn",
+          "file": "plugins/core/index.ts",
+          "symbol": "stampHarnessSessionId"
+        }
+      ],
+      "witness": {
+        "runner": "node-test",
+        "target": "plugins/hermes",
+        "test": "790: PreToolUse stamps the host session id and keeps the worktree"
+      },
+      "persistence": null,
+      "mutation": {
+        "patch": "tests/capability-mutations/harness-plugin-session-stamp.patch",
+        "expected_failure": "HARNESS_SESSION_STAMP_WITNESS"
+      },
+      "docs": ["docs/extend/harness-plugins.md"]
+    },
+    {
+      "id": "single-active-handoff",
+      "claim": "A session end or compaction writes the handoff note only on the one task the session last claimed or noted, leaving its other tasks untouched, and an end still ends every live claim the session holds.",
+      "entrypoints": [
+        {
+          "kind": "rust_fn",
+          "file": "src/task/session_events.rs",
+          "symbol": "note_session_tasks"
+        },
+        {
+          "kind": "mcp_tool",
+          "file": "src/server.rs",
+          "symbol": "neurostrata_session_report"
+        }
+      ],
+      "write_path": [
+        {
+          "kind": "rust_fn",
+          "file": "src/task/session_events.rs",
+          "symbol": "note_session_tasks"
+        }
+      ],
+      "read_path": [
+        {
+          "kind": "rust_fn",
+          "file": "src/task/session_events.rs",
+          "symbol": "worked_on"
+        }
+      ],
+      "witness": {
+        "runner": "rust-bin",
+        "target": "neurostrata-mcp",
+        "test": "task::session_events::tests::handoff_note_tests::only_the_task_worked_on_gets_the_handoff"
+      },
+      "persistence": null,
+      "mutation": {
+        "patch": "tests/capability-mutations/single-active-handoff.patch",
+        "expected_failure": "SINGLE_ACTIVE_HANDOFF_WITNESS"
+      },
+      "docs": [
+        "docs/features-api/mcp-and-http-api.md",
+        "docs/extend/harness-plugins.md"
+      ]
+    }
+  ]
+}

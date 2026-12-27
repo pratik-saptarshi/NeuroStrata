@@ -54,6 +54,11 @@ impl ArchiveOutcome {
 /// type, malformed metadata -- reads as not archived. A typo or a wrong-typed
 /// sentinel must not hide a row; the safe reading of an unknown shape is
 /// "this row has not been tombstoned".
+///
+/// This is the write/API contract, not the search-visibility rule. Index and
+/// hydration backstops use [`crate::lexical::archived_flag`], which also
+/// recognizes the legacy non-zero integer tombstone some stored rows carry
+/// (#404). The producer keeps writing the canonical boolean shape.
 pub fn is_archived(payload: &MemoryPayload) -> bool {
     payload
         .metadata
@@ -106,7 +111,21 @@ pub async fn archive_memory(
             return ArchiveOutcome::Invalid("ERROR [NAMESPACE]: 'namespace' is missing. You MUST explicitly provide the namespace the memory lives in.".to_string())
         }
     };
+    let principal = crate::server::resolve_request_principal(
+        arguments.get("principal").and_then(|v| v.as_str()),
+    );
+    // Both addresses are checked before resolve_namespace consults the
+    // catalog; a malformed caller id must never reach a store read.
+    if let Err(e) = crate::domain::validate_namespace(namespace_arg) {
+        return ArchiveOutcome::Invalid(e.to_string());
+    }
+    if let Err(e) = crate::domain::validate_id_for_read(&id) {
+        return ArchiveOutcome::Invalid(e.to_string());
+    }
     let namespace = crate::server::resolve_namespace(&store, namespace_arg).await;
+    if let Err(e) = crate::domain::validate_id_for_namespace(&id, &namespace) {
+        return ArchiveOutcome::Invalid(e.to_string());
+    }
 
     // Retiring a row hides it from every future search, so the machine-wide
     // stratum keeps the same guard the destructive tools carry. The wording
@@ -125,17 +144,45 @@ pub async fn archive_memory(
         );
     }
 
-    let (vector, mut payload) = match store.get(&namespace, &id).await {
-        Ok(Some(found)) => found,
-        Ok(None) => return ArchiveOutcome::NotFound { namespace, id },
-        Err(e) => return ArchiveOutcome::Failed(format!("Failed to read memory {}: {}", id, e)),
-    };
+    let (effective_id, vector, mut payload) =
+        match crate::server::lookup_effective_row(store.as_ref(), &namespace, &id).await {
+            Ok(Some((effective, vector, payload))) => (effective, vector, payload),
+            Ok(None) => return ArchiveOutcome::NotFound { namespace, id },
+            Err(e) => {
+                return ArchiveOutcome::Failed(format!("Failed to read memory {}: {}", id, e))
+            }
+        };
+    // A row that carries an access list is writable only by a principal the
+    // list admits. A refusal is indistinguishable from a missing row, and it
+    // happens before any mutation so the stored row cannot change.
+    if crate::rebac::has_access_list(&payload.metadata)
+        && !crate::rebac::can_write_memory(&principal, &payload.user_id, &payload.metadata)
+    {
+        return ArchiveOutcome::NotFound { namespace, id };
+    }
     // A legacy scalar/string metadata cannot carry the tombstone without
     // discarding whatever it did hold, so it is refused rather than clobbered.
     if !payload.metadata.is_object() {
         return ArchiveOutcome::Invalid(format!(
             "Memory {} has legacy-shaped metadata (not a JSON object) and cannot be archived automatically. Re-add it with object metadata first.",
-            id
+            effective_id
+        ));
+    }
+
+    // Issue #436: archiving an in-progress task hides it from recall while
+    // leaving its claim live in the push gate and session-start snapshot.
+    // Refuse and name both ways out so the caller never strands a claim.
+    if payload.memory_type == "task"
+        && payload
+            .metadata
+            .get("task")
+            .and_then(|t| t.get("status"))
+            .and_then(|s| s.as_str())
+            == Some("in_progress")
+    {
+        return ArchiveOutcome::Invalid(format!(
+            "ERROR: Task {} is in_progress and cannot be archived while claimed. Release it first via neurostrata_task_update (status: \"open\"), or drop it via neurostrata_task_complete (resolution: \"wont_do\", reason: \"...\").",
+            effective_id
         ));
     }
 
@@ -153,8 +200,11 @@ pub async fn archive_memory(
     if payload.metadata.get("facets_bitemporal").is_some() {
         crate::domain::retract_inferred_facets(&mut payload.metadata, now_ts);
     }
-    if let Err(e) = store.upsert(&namespace, &id, vector, payload).await {
-        return ArchiveOutcome::Failed(format!("Failed to archive memory {}: {}", id, e));
+    if let Err(e) = store
+        .upsert(&namespace, &effective_id, vector, payload)
+        .await
+    {
+        return ArchiveOutcome::Failed(format!("Failed to archive memory {}: {}", effective_id, e));
     }
     if std::env::var_os("NEUROSTRATA_LEARNING_DIR").is_some() {
         match crate::learning::recorder::LearningRecorder::open(
@@ -165,12 +215,12 @@ pub async fn archive_memory(
         {
             Ok(recorder) => {
                 let outcome = crate::learning::observation::LearningOutcome {
-                    outcome_id: format!("archive-{}-{}", now_ts, id),
+                    outcome_id: format!("archive-{}-{}", now_ts, effective_id),
                     occurred_at: now_ts,
                     namespace: namespace.clone(),
                     connection_id: None,
                     task_id: None,
-                    target_ids: vec![id.clone()],
+                    target_ids: vec![effective_id.clone()],
                     kind: crate::learning::observation::LearningOutcomeKind::MemoryArchived,
                 };
                 if let Err(e) = recorder.record_outcome(&outcome).await {
@@ -181,15 +231,30 @@ pub async fn archive_memory(
         }
     }
 
-    bus.emit(
-        ThalamicPulse::Archived {
-            id: id.clone(),
-            namespace: namespace.clone(),
-        },
-        &RecursionToken::root(),
-    );
+    // Class M (Wave 3): the tombstone's sync record goes through
+    // `emit_checked` -- a failed durable append is a Failed outcome, not a
+    // silent success the mesh never hears about. The pulse names the
+    // canonical/effective row, which is the one the store actually archived.
+    if let Err(err) = bus
+        .emit_checked(
+            ThalamicPulse::Archived {
+                id: effective_id.clone(),
+                namespace: namespace.clone(),
+            },
+            &RecursionToken::root(),
+        )
+        .await
+    {
+        return ArchiveOutcome::Failed(format!(
+            "Archived memory {}, but its durable event record failed: {}",
+            effective_id, err
+        ));
+    }
 
-    ArchiveOutcome::Archived { namespace, id }
+    ArchiveOutcome::Archived {
+        namespace,
+        id: effective_id,
+    }
 }
 
 /// The archive handler as the MCP tool surface wants it: one sentence, either
@@ -434,6 +499,147 @@ mod tests {
             is_archived(&p),
             "the field archive_memory writes reads as archived"
         );
+    }
+
+    /// A row an older release stored under a noncanonical spelling is
+    /// archived where it lives: the write must not fork a canonical twin.
+    #[tokio::test]
+    async fn archiving_a_pre_existing_noncanonical_row_does_not_fork() {
+        use crate::traits::VectorStore;
+        let store: Arc<dyn VectorStore> = Arc::new(crate::guard::testkit::MockStore::new());
+        store
+            .upsert(
+                "probe",
+                "Probe::row-1",
+                vec![0.1, 0.2, 0.3, 0.4],
+                payload_fixture(),
+            )
+            .await
+            .unwrap();
+        let bus = Arc::new(ThalamicBus::new(8));
+
+        let outcome = archive_memory(
+            serde_json::json!({ "namespace": "probe", "id": "Probe::row-1" }),
+            store.clone(),
+            bus,
+        )
+        .await;
+        assert!(outcome.is_archived(), "{outcome:?}");
+        let (_, raw) = store
+            .get("probe", "Probe::row-1")
+            .await
+            .unwrap()
+            .expect("the raw row is the one archived");
+        assert!(is_archived(&raw));
+        assert!(
+            store.get("probe", "probe::row-1").await.unwrap().is_none(),
+            "the canonical spelling must not be created as a fork"
+        );
+    }
+
+    /// A canonical row stays archivable when the caller spells the namespace
+    /// prefix in another case; the canonical fallback finds the live row.
+    #[tokio::test]
+    async fn archiving_a_canonical_row_through_another_case_resolves_it() {
+        use crate::traits::VectorStore;
+        let store: Arc<dyn VectorStore> = Arc::new(crate::guard::testkit::MockStore::new());
+        store
+            .upsert(
+                "probe",
+                "probe::row-2",
+                vec![0.1, 0.2, 0.3, 0.4],
+                payload_fixture(),
+            )
+            .await
+            .unwrap();
+        let bus = Arc::new(ThalamicBus::new(8));
+
+        let outcome = archive_memory(
+            serde_json::json!({ "namespace": "probe", "id": "Probe::row-2" }),
+            store.clone(),
+            bus,
+        )
+        .await;
+        assert!(outcome.is_archived(), "{outcome:?}");
+        let (_, canonical) = store
+            .get("probe", "probe::row-2")
+            .await
+            .unwrap()
+            .expect("the canonical row is still readable");
+        assert!(is_archived(&canonical));
+        assert!(store.get("probe", "Probe::row-2").await.unwrap().is_none());
+    }
+
+    /// A row that carries an access list is writable only by a principal the
+    /// list admits. A viewer may read it but not archive it: the refusal is
+    /// the missing-row sentence and the row stays live. An editor entry is
+    /// admitted, and a row without an access list keeps today's behavior.
+    #[tokio::test]
+    async fn archiving_gates_on_write_permission_only_when_an_access_list_exists() {
+        use crate::traits::VectorStore;
+        let store: Arc<dyn VectorStore> = Arc::new(crate::guard::testkit::MockStore::new());
+        let mut restricted = payload_fixture();
+        restricted.user_id = "owner-user".to_string();
+        restricted.metadata = json!({
+            "visible_to": ["viewer-user", { "principal": "editor-user", "role": "editor" }]
+        });
+        store
+            .upsert("probe", "row-1", vec![0.1, 0.2, 0.3, 0.4], restricted)
+            .await
+            .unwrap();
+        let bus = || Arc::new(ThalamicBus::new(8));
+
+        let outcome = crate::server::with_authenticated_principal(
+            "viewer-user",
+            archive_memory(
+                json!({ "namespace": "probe", "id": "row-1" }),
+                store.clone(),
+                bus(),
+            ),
+        )
+        .await;
+        assert_eq!(
+            outcome.to_string(),
+            "No memory with id row-1 in namespace probe.",
+            "a viewer gets the missing-row answer, not a hint that the row exists"
+        );
+        let (_, kept) = store.get("probe", "row-1").await.unwrap().unwrap();
+        assert!(
+            !is_archived(&kept),
+            "a refused archive must not tombstone the row"
+        );
+
+        let outcome = crate::server::with_authenticated_principal(
+            "editor-user",
+            archive_memory(
+                json!({ "namespace": "probe", "id": "row-1" }),
+                store.clone(),
+                bus(),
+            ),
+        )
+        .await;
+        assert!(outcome.is_archived(), "{outcome:?}");
+
+        // No access list: any principal archives exactly as before.
+        store
+            .upsert(
+                "probe",
+                "row-2",
+                vec![0.1, 0.2, 0.3, 0.4],
+                payload_fixture(),
+            )
+            .await
+            .unwrap();
+        let outcome = crate::server::with_authenticated_principal(
+            "stranger",
+            archive_memory(
+                json!({ "namespace": "probe", "id": "row-2" }),
+                store.clone(),
+                bus(),
+            ),
+        )
+        .await;
+        assert!(outcome.is_archived(), "{outcome:?}");
     }
 
     fn payload_fixture() -> MemoryPayload {

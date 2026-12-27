@@ -83,6 +83,101 @@ pub mod store {
             Ok(Self)
         }
     }
+
+    /// Stand-in for `src/store/ontology_catalog.rs`'s metadata contract.
+    ///
+    /// `src/rdf/shacl.rs` is compiled here via `#[path]`, so this mirrors the
+    /// accept/reject surface the ontology SHACL rule calls. The production
+    /// parser remains authoritative.
+    ///
+    /// Error strings mirror production `OntologyCatalogError` `Display`
+    /// output (`"<code>: <message>"`) because the SHACL assertions pin exact
+    /// `ShaclViolation` values. A bare message here would drift from the
+    /// violation text production embeds in `why`, even when the accept/reject
+    /// decision is unchanged.
+    pub mod ontology_catalog {
+        use serde_json::Value;
+
+        pub const ONTOLOGY_MEMORY_TYPE: &str = "ontology";
+
+        pub struct OntologyMetadata;
+
+        fn err(code: &str, message: impl Into<String>) -> String {
+            format!("{code}: {}", message.into())
+        }
+
+        impl OntologyMetadata {
+            pub fn from_metadata(metadata: &Value) -> Result<Self, String> {
+                let Some(envelope) = metadata.get("ontology") else {
+                    return Ok(Self);
+                };
+                let Some(envelope) = envelope.as_object() else {
+                    return Err(err(
+                        "INVALID_ONTOLOGY_METADATA",
+                        "metadata.ontology must be an object",
+                    ));
+                };
+                if let Some(value) = envelope.get("format") {
+                    let Some(raw) = value.as_str() else {
+                        return Err(err(
+                            "INVALID_ONTOLOGY_FORMAT",
+                            "metadata.ontology.format must be a string",
+                        ));
+                    };
+                    if !raw.eq_ignore_ascii_case("turtle") && !raw.eq_ignore_ascii_case("ttl") {
+                        return Err(err(
+                            "INVALID_ONTOLOGY_FORMAT",
+                            format!("unsupported ontology format '{raw}'; supported: turtle, ttl"),
+                        ));
+                    }
+                }
+                if let Some(value) = envelope.get("schema_role") {
+                    let Some(raw) = value.as_str() else {
+                        return Err(err(
+                            "INVALID_ONTOLOGY_SCHEMA_ROLE",
+                            "metadata.ontology.schema_role must be a string",
+                        ));
+                    };
+                    match raw {
+                        "ontology" | "shacl" => {}
+                        other => {
+                            return Err(err(
+                                "INVALID_ONTOLOGY_SCHEMA_ROLE",
+                                format!(
+                                    "unsupported ontology schema_role '{other}'; supported: ontology, shacl"
+                                ),
+                            ))
+                        }
+                    }
+                }
+                for key in ["ontology_iri", "version"] {
+                    if envelope.get(key).is_some_and(|v| !v.is_string()) {
+                        return Err(err(
+                            "INVALID_ONTOLOGY_METADATA",
+                            format!("metadata.ontology.{key} must be a string"),
+                        ));
+                    }
+                }
+                for key in ["imports", "applies_to"] {
+                    if let Some(value) = envelope.get(key) {
+                        let Some(items) = value.as_array() else {
+                            return Err(err(
+                                "INVALID_ONTOLOGY_METADATA",
+                                format!("metadata.ontology.{key} must be an array of strings"),
+                            ));
+                        };
+                        if items.iter().any(|item| !item.is_string()) {
+                            return Err(err(
+                                "INVALID_ONTOLOGY_METADATA",
+                                format!("metadata.ontology.{key} must be an array of strings"),
+                            ));
+                        }
+                    }
+                }
+                Ok(Self)
+            }
+        }
+    }
 }
 
 pub mod rdf {
@@ -271,7 +366,7 @@ pub mod rdf {
             match explicit.as_deref() {
                 Some(tier @ ("formal_verified" | "human_governed" | "empirical_verified")) => {
                     let has_evidence = |needles: &[&str]| {
-                        source.as_deref().map_or(false, |s| {
+                        source.as_deref().is_some_and(|s| {
                             let lower = s.to_lowercase();
                             needles.iter().any(|needle| lower.contains(needle))
                         })
@@ -334,7 +429,7 @@ pub mod rdf {
         pub fn stale_after_parse(value: &Value, now: i64) -> Option<bool> {
             // A negative epoch is malformed, not "stale since 1970" — coercing it to
             // zero would make every corrupt row look expired.
-            let epoch = |secs: i64| (secs >= 0).then(|| secs < now);
+            let epoch = |secs: i64| (secs >= 0).then_some(secs < now);
             match value {
                 Value::String(s) => {
                     // Try RFC3339 first, then bare epoch-seconds string.
@@ -359,6 +454,8 @@ pub mod multimodal;
 pub mod rebac;
 #[path = "../src/rdf/shacl.rs"]
 mod shacl;
+#[path = "../src/util.rs"]
+pub mod util;
 
 use shacl::validate_memory;
 use traits::MemoryPayload;
@@ -677,8 +774,8 @@ fn shipped_has_source_exists_and_preserves_provenance_semantics() {
 /// counterpart in src/rdf/provenance.rs.
 #[test]
 fn provenance_stand_in_matches_shipped_epistemic_semantics() {
-    let shipped = std::fs::read_to_string("src/rdf/provenance.rs")
-        .expect("src/rdf/provenance.rs readable");
+    let shipped =
+        std::fs::read_to_string("src/rdf/provenance.rs").expect("src/rdf/provenance.rs readable");
     let test_src = std::fs::read_to_string("tests/shacl_validation_test.rs")
         .expect("tests/shacl_validation_test.rs readable");
 
@@ -714,4 +811,16 @@ fn test_shacl_violation_structure() {
         assert!(!violation.field.is_empty());
         assert!(!violation.why.is_empty());
     }
+}
+
+#[test]
+fn w3c_shacl_rule_source_violation_is_reported() {
+    let payload = create_rule_payload_no_source();
+    let violations = validate_memory(&payload);
+    assert!(
+        violations.iter().any(
+            |v| v.field == "metadata.source" && v.why.contains("source is required for a rule")
+        ),
+        "rule without source must be reported through the public validate_memory: {violations:?}"
+    );
 }

@@ -559,6 +559,9 @@ fn record_paths_in_project_ledger(
     let Some(root) = project_root.filter(|s| !s.trim().is_empty()) else {
         return;
     };
+    if crate::task::is_home_without_git(std::path::Path::new(root)) {
+        return;
+    }
     let ledger_path = std::path::Path::new(root).join(".NeuroStrata/session_queries.json");
     if let Some(parent) = ledger_path.parent() {
         let _ = std::fs::create_dir_all(parent);
@@ -598,6 +601,7 @@ pub async fn execute_locate(
     request: &LocateRequest,
     trusted_principal: Option<&str>,
 ) -> anyhow::Result<LocateResponse> {
+    crate::server::check_namespace_arg(&request.namespace).map_err(anyhow::Error::msg)?;
     let namespace = crate::server::resolve_namespace(store, &request.namespace).await;
     let query = request.query.trim().to_string();
     let max_locations = request
@@ -624,7 +628,7 @@ pub async fn execute_locate(
     };
 
     let principal = resolve_principal(
-        trusted_principal.unwrap_or("admin"),
+        trusted_principal.unwrap_or(&crate::server::current_authenticated_principal()),
         request.principal.as_deref(),
     );
 
@@ -681,7 +685,7 @@ pub async fn execute_locate(
         if let Some(raw_calls) = row.payload.metadata.get("calls").and_then(|v| v.as_array()) {
             for c in raw_calls.iter().filter_map(|v| v.as_str()) {
                 let terminal = c
-                    .rsplit(|ch: char| ch == ':' || ch == '.')
+                    .rsplit([':', '.'])
                     .next()
                     .unwrap_or(c)
                     .to_ascii_lowercase();
@@ -736,16 +740,16 @@ pub async fn execute_locate(
         .downcast_ref::<crate::store::LadybugStore>()
     {
         if let Ok(lex_outcome) = ls
-            .search_tantivy_lexical_with_options(
-                &namespace,
-                &query,
-                fetch_limit,
-                false,
-                false,
-                &[],
-                &principal,
-                true,
-            )
+            .search_tantivy_lexical_with_options(crate::store::ladybug::TantivyLexicalRequest {
+                namespace: &namespace,
+                query: &query,
+                limit: fetch_limit,
+                include_tasks: false,
+                include_archived: false,
+                domains: &[],
+                principal: &principal,
+                include_code_ast: true,
+            })
             .await
         {
             for (rank, hit) in lex_outcome.results.iter().enumerate() {
@@ -764,18 +768,18 @@ pub async fn execute_locate(
                     + slot_plan.expansion_taken
                     + slot_plan.remaining_taken) as usize;
                 if let Ok(hyb_outcome) = ls
-                    .search_hybrid_with_domain(
-                        &namespace,
-                        vec,
-                        hyb_limit.max(fetch_limit),
-                        false,
-                        false,
-                        true,
-                        &[],
-                        Some(&query),
-                        false,
-                        SearchMode::Hybrid,
-                    )
+                    .search_hybrid_with_domain(crate::store::ladybug::HybridDomainSearchRequest {
+                        namespace: &namespace,
+                        vector: vec,
+                        limit: hyb_limit.max(fetch_limit),
+                        include_tasks: false,
+                        include_archived: false,
+                        include_code_ast: true,
+                        domains: &[],
+                        query_text: Some(&query),
+                        exact: false,
+                        search_mode: SearchMode::Hybrid,
+                    })
                     .await
                 {
                     for (rank, hit) in hyb_outcome.results.iter().enumerate() {
@@ -1061,10 +1065,24 @@ pub async fn execute_locate(
     {
         for path in &selected_paths {
             if let Ok(hits) = ls
-                .memories_for_file(&namespace, None, path, None, true, &[], &[], 20)
+                .memories_for_file(crate::traits::MemoriesForFileRequest {
+                    namespace: &namespace,
+                    source: None,
+                    path,
+                    symbol: None,
+                    include_ancestors: true,
+                    memory_types: &[],
+                    exclude_ids: &[],
+                    limit: 20,
+                })
                 .await
             {
                 for hit in hits {
+                    // A citation is not governance: the scan below decides which
+                    // cited paths this tool reads as governed, as before.
+                    if !hit.match_kind.is_link() {
+                        continue;
+                    }
                     if let Some(row) = rows_by_id.get(&hit.id) {
                         if extract_failed_attempt(row).is_some() {
                             continue;
@@ -1411,6 +1429,26 @@ mod tests {
             .await
             .unwrap();
 
+        // 4b. A rule that only cites src/daemon.rs in refs: memories_for_file
+        // serves it as a citation, which is not governance.
+        store
+            .upsert(
+                ns,
+                "cites-daemon-only",
+                vec![0.1; 384],
+                MemoryPayload {
+                    content: "The daemon port is fixed at 34343.".to_string(),
+                    location: String::new(),
+                    location_lines: String::new(),
+                    memory_type: "rule".to_string(),
+                    metadata: json!({ "refs": [{ "file": "src/daemon.rs" }] }),
+                    user_id: "test".to_string(),
+                    agent_name: None,
+                },
+            )
+            .await
+            .unwrap();
+
         // 5. Failed attempt memory on src/daemon.rs
         store
             .upsert(
@@ -1464,6 +1502,9 @@ mod tests {
             .unwrap();
 
         let project_dir = tempfile::tempdir().expect("project_dir");
+        // A marked project: on Windows the temp folder is under the home
+        // folder, where an unmarked folder is never a project root.
+        std::fs::create_dir_all(project_dir.path().join(".NeuroStrata")).unwrap();
         let req = LocateRequest {
             namespace: ns.to_string(),
             query: "check_caller_path".to_string(),
@@ -1491,6 +1532,11 @@ mod tests {
         assert!(top
             .governing_rule_ids
             .contains(&"neurostrata-p1ex".to_string()));
+        assert!(
+            !top.governing_rule_ids
+                .contains(&"cites-daemon-only".to_string()),
+            "a rule that only cites the file does not govern it"
+        );
         assert!(top.why.contains("check_caller_path"));
 
         assert!(resp
@@ -1629,6 +1675,126 @@ mod tests {
             1,
             "one dispatch across {} paths must count once, got {count}",
             paths.len()
+        );
+    }
+
+    /// §2.7: a non-admin authenticated caller cannot become admin by putting
+    /// `principal: "admin"` in the request; the admin-owned row stays hidden.
+    #[tokio::test]
+    async fn locate_non_admin_cannot_impersonate_admin_via_request_principal() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store: Arc<dyn VectorStore> =
+            Arc::new(LadybugStore::new(dir.path().join("db"), 384).expect("store init"));
+        let ns = "LocatePrincipalNs";
+        store.init(ns).await.unwrap();
+        store
+            .upsert(
+                ns,
+                "sym-admin-owned",
+                vec![0.1; 384],
+                MemoryPayload {
+                    content: "functions check_principal in src/priv.rs\nlines 1-9\n\nfn check_principal() {}".to_string(),
+                    location: "src/priv.rs".to_string(),
+                    location_lines: "1-9".to_string(),
+                    memory_type: "code_ast".to_string(),
+                    metadata: json!({
+                        "domain": "code_ast",
+                        "symbol": "check_principal",
+                        "symbol_kind": "functions",
+                        "visible_to": ["admin"],
+                    }),
+                    user_id: "admin".to_string(),
+                    agent_name: None,
+                },
+            )
+            .await
+            .unwrap();
+
+        let project_dir = tempfile::tempdir().expect("project_dir");
+        std::fs::create_dir_all(project_dir.path().join(".NeuroStrata")).unwrap();
+        let req = LocateRequest {
+            namespace: ns.to_string(),
+            query: "check_principal".to_string(),
+            path_prefix: None,
+            symbols_only: None,
+            max_locations: Some(8),
+            max_bytes: Some(6144),
+            project_root: Some(project_dir.path().to_string_lossy().to_string()),
+            principal: Some("admin".to_string()),
+        };
+
+        let impersonated = execute_locate(&store, None, &req, Some("bob"))
+            .await
+            .expect("locate");
+        assert!(
+            impersonated.locations.is_empty(),
+            "bob must not see admin-owned rows via the request principal field"
+        );
+        let as_admin = execute_locate(&store, None, &req, Some("admin"))
+            .await
+            .expect("locate");
+        assert!(!as_admin.locations.is_empty(), "admin sees the row");
+    }
+
+    /// §2.7 / #672 P2-11: with no trusted principal argument, locate must use
+    /// the request-scoped principal (the task-local the daemon installs), not
+    /// the process-wide config/env fallback.
+    #[tokio::test]
+    async fn locate_uses_request_scoped_principal_when_no_trusted_principal() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store: Arc<dyn VectorStore> =
+            Arc::new(LadybugStore::new(dir.path().join("db"), 384).expect("store init"));
+        let ns = "LocateScopedPrincipalNs";
+        store.init(ns).await.unwrap();
+        store
+            .upsert(
+                ns,
+                "sym-alice-owned",
+                vec![0.1; 384],
+                MemoryPayload {
+                    content: "functions scoped_principal in src/priv.rs\nlines 1-9\n\nfn scoped_principal() {}".to_string(),
+                    location: "src/priv.rs".to_string(),
+                    location_lines: "1-9".to_string(),
+                    memory_type: "code_ast".to_string(),
+                    metadata: json!({
+                        "domain": "code_ast",
+                        "symbol": "scoped_principal",
+                        "symbol_kind": "functions",
+                        "visible_to": ["alice"],
+                    }),
+                    user_id: "alice".to_string(),
+                    agent_name: None,
+                },
+            )
+            .await
+            .unwrap();
+
+        let project_dir = tempfile::tempdir().expect("project_dir");
+        std::fs::create_dir_all(project_dir.path().join(".NeuroStrata")).unwrap();
+        let req = LocateRequest {
+            namespace: ns.to_string(),
+            query: "scoped_principal".to_string(),
+            path_prefix: None,
+            symbols_only: None,
+            max_locations: Some(8),
+            max_bytes: Some(6144),
+            project_root: Some(project_dir.path().to_string_lossy().to_string()),
+            principal: None,
+        };
+
+        // Outside any request scope the process fallback applies; inside the
+        // scope the task-local principal must win. Only the scoped half is
+        // asserted: the process fallback is env/config dependent and other
+        // tests mutate those globals in parallel.
+        let scoped = crate::server::with_authenticated_principal_for_test(
+            "alice",
+            execute_locate(&store, None, &req, None),
+        )
+        .await
+        .expect("locate");
+        assert!(
+            !scoped.locations.is_empty(),
+            "the request-scoped principal must be honored when no trusted principal is passed"
         );
     }
 }

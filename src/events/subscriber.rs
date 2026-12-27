@@ -1,3 +1,4 @@
+use super::DurableDelivery;
 use super::ThalamicPulse;
 use crate::traits::VectorStore;
 use async_trait::async_trait;
@@ -112,6 +113,41 @@ pub struct SubscriberContext<'a> {
     pub ts: i64,
 }
 
+impl<'a> SubscriberContext<'a> {
+    /// Construction path for external subscribers. The three fields are the
+    /// whole struct: a downstream `SubscriberContext { store, namespace, ts }`
+    /// literal keeps compiling. Durable identity is task-local state instead
+    /// of a public field, so adding durability did not break that API.
+    pub fn new(store: &'a dyn VectorStore, namespace: &'a str, ts: i64) -> Self {
+        Self {
+            store,
+            namespace,
+            ts,
+        }
+    }
+}
+
+tokio::task_local! {
+    /// Durable identity of the subscriber invocation in progress. Task-local
+    /// rather than a context field: the bus sets it around each invocation,
+    /// and subscribers that only handle live events never have to know it
+    /// exists.
+    static DELIVERY: Option<DurableDelivery>;
+}
+
+/// The durable identity of the current subscriber invocation, if any.
+pub fn current_delivery() -> Option<DurableDelivery> {
+    DELIVERY.try_with(|delivery| *delivery).unwrap_or(None)
+}
+
+/// Run `future` with a durable delivery identity visible to its subscribers.
+pub async fn with_delivery<F: std::future::Future>(
+    delivery: Option<DurableDelivery>,
+    future: F,
+) -> F::Output {
+    DELIVERY.scope(delivery, future).await
+}
+
 /// A consumer of thalamic pulses.
 ///
 /// A subscriber opts in by matching on the pulse and returning `Ok(())` for the
@@ -137,6 +173,12 @@ pub trait MemorySubscriber: Send + Sync {
     fn retry_on_timeout(&self) -> bool {
         false
     }
+
+    /// Rebind a mesh-publishing subscriber after the project's mesh pointer or
+    /// manifest epoch changes at runtime. Default no-op: every subscriber
+    /// except `MeshOutbox` is mesh-agnostic. The daemon calls this from its
+    /// drain loop, which already re-resolves the pointer each tick.
+    fn refresh_mesh_binding(&self, _binding: super::MeshCapture, _outbox_dir: &std::path::Path) {}
 }
 
 /// What the bus lost or had to interrupt, published on the backpressure watch
@@ -177,6 +219,13 @@ pub enum BackpressureEvent {
     /// gives `GuardEventLog`'s `payload_hash`. The full text stays in the
     /// local WARN log.
     SubscriberPanic { name: &'static str, payload: String },
+    /// A durable delivery failed and is retried with bounded exponential
+    /// backoff. `attempts` is the consecutive-failure count behind the pause.
+    DurableRetry {
+        class: &'static str,
+        seq: u64,
+        attempts: u32,
+    },
 }
 
 /// A read-only snapshot of what the bus has done, for the metrics endpoint.
@@ -186,16 +235,29 @@ pub struct BusMetrics {
     /// entered the queue, whether or not it was later dropped to make room.
     pub events_emitted: u64,
     /// Pulses the dispatcher has finished running through its subscribers.
-    /// Together with `queue_depth` and `drops_oldest` this closes the books on
-    /// `events_emitted`: every accepted pulse is in exactly one of those three
-    /// terms while the dispatcher is idle between pulses.
+    /// Together with `queue_depth`, `drops_oldest`, `poison_drops`, and
+    /// `poison_stranded` this closes the books on `events_emitted`: every
+    /// accepted pulse is in one of those terms while the dispatcher is idle
+    /// between pulses.
     pub dispatcher_handled: u64,
+    /// Pulses the dispatcher popped from the queue and skipped without invoking
+    /// subscribers because the subscriber-registry lock was poisoned. These
+    /// pulses are also included in `dispatcher_handled` so the idle accounting
+    /// invariant holds (#470).
+    pub dispatcher_skipped: u64,
     /// Subscribers currently registered.
     pub subscribers: usize,
     /// Pulses waiting for the dispatcher right now.
     pub queue_depth: usize,
     /// Pulses dropped from a full queue: the oldest pulse, dropped to make room.
     pub drops_oldest: u64,
+    /// Incoming pulses dropped because the queue lock was poisoned at push time
+    /// (#470). Never counted under `drops_oldest` or published as
+    /// [`BackpressureEvent::Dropped`], so queue-full metrics mean queue-full.
+    pub poison_drops: u64,
+    /// Previously queued pulses left unreachable inside a poisoned queue when
+    /// the queue transitions to poisoned (#470).
+    pub poison_stranded: u64,
     /// Subscriber panics caught by the dispatcher.
     pub subscriber_panics: u64,
     /// Subscriber invocations abandoned for exceeding their timeout.
@@ -205,6 +267,17 @@ pub struct BusMetrics {
     /// Subscriber invocations that returned `Err` to the dispatcher: logged,
     /// counted, and never propagated to the caller of the storage write.
     pub subscriber_failures: u64,
+    /// Audit appends that failed at the durable outbox and fell back to the
+    /// ordinary bounded queue. A non-zero value means the audit trail is
+    /// temporarily lossy; the failure is also logged at `ERROR`.
+    pub audit_append_failures: u64,
+    /// Whether a durable event outbox is attached to this bus.
+    pub outbox_attached: bool,
+    /// Unacknowledged outbox entries replayed into the queue when the bus was
+    /// constructed. These are handled in addition to `events_emitted`.
+    pub outbox_replayed: u64,
+    /// Failed durable deliveries that entered bounded exponential backoff.
+    pub durable_retries: u64,
 }
 
 #[cfg(test)]

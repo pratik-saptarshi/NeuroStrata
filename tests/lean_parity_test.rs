@@ -7,7 +7,7 @@
 //! Three contracts:
 //! 1. the kernel compiles standalone with zero `--extern` flags (Aeneas/Charon
 //!    extractability precondition);
-//! 2. the exhaustive 1,273-row truth table produced by the Rust kernel equals the
+//! 2. the exhaustive 4,493-row truth table produced by the Rust kernel equals the
 //!    one emitted by `lake --dir proofs exe neurostrata-proofs`;
 //! 3. no Lean proof source carries a `sorry` placeholder or an `axiom`.
 
@@ -16,128 +16,43 @@
 #[path = "../src/formal_kernel.rs"]
 mod formal_kernel;
 
+mod lean_parity_helpers;
+use lean_parity_helpers::*;
+
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use formal_kernel::{
     action_gate_tag, action_revert_tag, action_task_effect_tag, allocate_hybrid_slots,
-    cert_verdict_tag, claim_decision_tag, claim_scope_verdict_tag, classify_merge_decision_tag,
-    classify_tour_stop, epoch_gate_tag, evaluate_action_gate, evaluate_action_revert,
-    evaluate_action_task_effect, evaluate_claim_decision, evaluate_claim_scope_gate,
-    evaluate_connector_post_gate, evaluate_connector_pre_gate, evaluate_import_precheck,
-    evaluate_insight_define, evaluate_procedure_fire, evaluate_reducer_total,
-    evaluate_retention_gate, evaluate_scenario_commit, evaluate_seq_continuity,
-    evaluate_sovereignty_gate, hash_verdict_tag, import_precheck_tag, intersect_var_bounds,
-    is_action_memory_shareable, is_memory_valid_at, join_task_status, kernel_rule_tag,
-    lifecycle_can_transition, owl2rl_rule_tag, procedure_fire_tag, resolve_cross_file_call,
-    resolve_scenario_row, retention_verdict_tag, seq_decision_tag, sovereignty_decision_tag,
-    step_verdict_tag, task_step_tag, verify_certificate_chain, verify_certificate_chain_slices,
-    verify_certificate_hash, verify_derivation_certificate, verify_derivation_step_structure,
-    ActionMemoryKind, ActionReceiptState, ActionTaskTargetStatus, EpistemicStatus,
-    KernelActionReceiptState, KernelCertVerdict, KernelCertificateStep, KernelCertificateVerdict,
-    KernelConnectorOp, KernelConnectorPostGateInput, KernelConnectorPostVerdict,
-    KernelConnectorPreGateInput, KernelConnectorPreVerdict, KernelHashVerdict, KernelOwl2RlRuleId,
-    KernelProcedureTrust, KernelStepVerdict, ReducerOpKind, TwinBoundError,
+    claim_decision_tag, claim_scope_verdict_tag, classify_merge_decision_tag, classify_tour_stop,
+    epoch_gate_tag, evaluate_action_gate, evaluate_action_revert, evaluate_action_task_effect,
+    evaluate_claim_decision, evaluate_claim_scope_gate, evaluate_connector_post_gate,
+    evaluate_connector_pre_gate, evaluate_import_precheck, evaluate_insight_define,
+    evaluate_procedure_fire, evaluate_reducer_total, evaluate_retention_gate,
+    evaluate_scenario_commit, evaluate_seq_continuity, evaluate_sovereignty_gate, handover_allowed,
+    holder_status_tag, import_precheck_tag, intersect_var_bounds, is_action_memory_shareable,
+    is_memory_valid_at, join_task_status, kernel_rule_tag, lifecycle_can_transition,
+    may_change_status, procedure_fire_tag, resolve_cross_file_call, resolve_scenario_row,
+    retention_verdict_tag, seq_decision_tag, sovereignty_decision_tag, task_step_ends_claim,
+    task_step_tag, verify_derivation_certificate, ActionMemoryKind, ActionReceiptState,
+    ActionTaskTargetStatus, EpistemicStatus, KernelActionReceiptState, KernelCertificateStep,
+    KernelCertificateVerdict, KernelClaimState, KernelConnectorOp, KernelConnectorPostGateInput,
+    KernelConnectorPostVerdict, KernelConnectorPreGateInput, KernelConnectorPreVerdict,
+    KernelHolderRelation, KernelProcedureTrust, ReducerOpKind, TwinBoundError,
 };
 
-/// The statuses in the exact order used by `proofs/Main.lean`.
-const TASK_STATUSES: [formal_kernel::KernelTaskStatus; 4] = [
-    formal_kernel::KernelTaskStatus::Open,
-    formal_kernel::KernelTaskStatus::InProgress,
-    formal_kernel::KernelTaskStatus::Blocked,
-    formal_kernel::KernelTaskStatus::Done,
-];
+/// Pre-allocation hint for the canonical truth table, in `proofs/Main.lean`
+/// order. It is a capacity hint only: the live parity test asserts this count
+/// for the Rust table and compares that table line by line with the Lean
+/// executable's output, and its per-section asserts pin each section. So a
+/// drift shows up as a failed assertion, not as a silently wrong capacity;
+/// keep this number in sync when a section is added.
+const CANONICAL_TRUTH_TABLE_LINES: usize = 4493;
 
-/// The lifecycle states in the exact order used by `proofs/Main.lean`.
-const LIFECYCLE_STATES: [formal_kernel::KernelLifecycleState; 4] = [
-    formal_kernel::KernelLifecycleState::Active,
-    formal_kernel::KernelLifecycleState::Archived,
-    formal_kernel::KernelLifecycleState::Superseded,
-    formal_kernel::KernelLifecycleState::Tombstoned,
-];
-
-fn bool_str(b: bool) -> &'static str {
-    if b {
-        "true"
-    } else {
-        "false"
-    }
-}
-
-fn connector_post_verdict_tag(v: KernelConnectorPostVerdict) -> &'static str {
-    match v {
-        KernelConnectorPostVerdict::AllowPostOutput => "allow_post_output",
-        KernelConnectorPostVerdict::DenyObservedBoundsExceeded => "deny_observed_bounds_exceeded",
-        KernelConnectorPostVerdict::DenySourceDigestMismatch => "deny_source_digest_mismatch",
-        KernelConnectorPostVerdict::DenyCasConflict => "deny_cas_conflict",
-    }
-}
-
-/// Fixed-size 64-element bool array with the given prefix set, rest `false`.
-fn bool_array_64(prefix: &[bool]) -> [bool; 64] {
-    let mut arr = [false; 64];
-    for (i, &b) in prefix.iter().enumerate() {
-        arr[i] = b;
-    }
-    arr
-}
-
-/// Render a `[bool; 64]` exactly like Lean prints its `List Bool` literal:
-/// `[true,true,false,...]` (no spaces after commas), matching the hardcoded
-/// `CERT_CHAIN` rows in `proofs/Main.lean`.
-fn bool_array_str(b: &[bool; 64]) -> String {
-    let parts: Vec<String> = b
-        .iter()
-        .map(|x| {
-            if *x {
-                "true".to_string()
-            } else {
-                "false".to_string()
-            }
-        })
-        .collect();
-    format!("[{}]", parts.join(","))
-}
-
-/// Render a bool slice exactly like Lean prints a `List Bool` literal.
-fn bool_slice_str(b: &[bool]) -> String {
-    let parts: Vec<String> = b
-        .iter()
-        .map(|x| {
-            if *x {
-                "true".to_string()
-            } else {
-                "false".to_string()
-            }
-        })
-        .collect();
-    format!("[{}]", parts.join(","))
-}
-
-/// Render certificate step witnesses as `tag:pc:avail,...`.
-fn cert_steps_str(steps: &[KernelCertificateStep]) -> String {
-    let parts: Vec<String> = steps
-        .iter()
-        .map(|s| {
-            format!(
-                "{}:{}:{}",
-                s.rule_tag, s.premise_count, s.premises_available
-            )
-        })
-        .collect();
-    format!("[{}]", parts.join(","))
-}
-
-fn repo_root() -> PathBuf {
-    // CARGO_MANIFEST_DIR points at the crate root that owns this test target.
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-}
-
-/// Generates the canonical 1011-line truth table in `proofs/Main.lean` order:
-/// 891 base/action/code-intel/ontology rows + 120 taxonomy rows.
+/// Generates the canonical truth table in `proofs/Main.lean` order.
 fn generate_rust_truth_table() -> Vec<String> {
-    let mut lines: Vec<String> = Vec::with_capacity(1273);
+    let mut lines: Vec<String> = Vec::with_capacity(CANONICAL_TRUTH_TABLE_LINES);
 
     for &from in TASK_STATUSES.iter() {
         for &to in TASK_STATUSES.iter() {
@@ -153,6 +68,20 @@ fn generate_rust_truth_table() -> Vec<String> {
                         tag
                     ));
                 }
+            }
+        }
+    }
+
+    for &from in TASK_STATUSES.iter() {
+        for &to in TASK_STATUSES.iter() {
+            for &holds_claim in [false, true].iter() {
+                lines.push(format!(
+                    "TASK_ENDS_CLAIM|{}|{}|{}|{}",
+                    from.as_str(),
+                    to.as_str(),
+                    bool_str(holds_claim),
+                    bool_str(task_step_ends_claim(from, to, holds_claim))
+                ));
             }
         }
     }
@@ -205,26 +134,87 @@ fn generate_rust_truth_table() -> Vec<String> {
         ));
     }
 
-    // TASK_CLAIM: 24 rows (4 statuses × 2 same_session × 3 age cases)
-    let age_cases: [(&str, Option<i64>); 3] =
-        [("none", None), ("live", Some(1800)), ("stale", Some(3601))];
+    // TASK_CLAIM: 384 rows (4 statuses × 3 holder relations × 4 claim states
+    // × takeover × has_reason × names_holder)
+    let relations: [(&str, KernelHolderRelation); 3] = [
+        ("unheld", KernelHolderRelation::Unheld),
+        ("caller", KernelHolderRelation::Caller),
+        ("other", KernelHolderRelation::Other),
+    ];
+    let claim_states: [(&str, KernelClaimState); 4] = [
+        ("live", KernelClaimState::Live),
+        (
+            "ended_by_holder_session",
+            KernelClaimState::EndedByHolderSession,
+        ),
+        ("ended_other", KernelClaimState::EndedOther),
+        ("stale", KernelClaimState::Stale),
+    ];
     for &status in TASK_STATUSES.iter() {
-        for &same_session in [false, true].iter() {
-            for &(age_label, age_secs) in age_cases.iter() {
-                let tag = claim_decision_tag(evaluate_claim_decision(
-                    status,
-                    same_session,
-                    age_secs,
-                    3600,
-                ));
+        for &(relation_label, relation) in relations.iter() {
+            for &(state_label, state) in claim_states.iter() {
+                for &takeover in [false, true].iter() {
+                    for &has_reason in [false, true].iter() {
+                        for &names_holder in [false, true].iter() {
+                            let tag = claim_decision_tag(evaluate_claim_decision(
+                                status,
+                                relation,
+                                state,
+                                takeover,
+                                has_reason,
+                                names_holder,
+                            ));
+                            lines.push(format!(
+                                "TASK_CLAIM|{}|{}|{}|{}|{}|{}|{}",
+                                status.as_str(),
+                                relation_label,
+                                state_label,
+                                bool_str(takeover),
+                                bool_str(has_reason),
+                                bool_str(names_holder),
+                                tag
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // HOLDER_STATUS: 24 rows (claim object × 3 holder relations × 4 claim
+    // states); the session dimension is the adapter's mapping, not a kernel
+    // input. The status→state mapping (a row with a claim object uses the
+    // claim's liveness whatever its status; an unclaimed row uses main's
+    // rule: in_progress the task's last update, every other status Stale)
+    // lives in Rust task::claim::refuse_non_holder and is outside the
+    // kernel/Lean parity surface, which verifies the holder rule; no row
+    // below covers that mapping.
+    for &has_object in [false, true].iter() {
+        for &(relation_label, relation) in relations.iter() {
+            for &(state_label, state) in claim_states.iter() {
+                let tag = holder_status_tag(may_change_status(has_object, relation, state));
                 lines.push(format!(
-                    "TASK_CLAIM|{}|{}|{}|{}",
-                    status.as_str(),
-                    bool_str(same_session),
-                    age_label,
+                    "HOLDER_STATUS|{}|{}|{}|{}",
+                    bool_str(has_object),
+                    relation_label,
+                    state_label,
                     tag
                 ));
             }
+        }
+    }
+
+    // HANDOVER: 20 rows (4 claim states × 5 ages since the end, grace 60 s;
+    // the negative age is #672 PR #631 P3-5)
+    for &(state_label, state) in claim_states.iter() {
+        for secs in [None, Some(-1i64), Some(0), Some(60), Some(61)] {
+            let secs_label = secs.map_or_else(|| "none".to_string(), |s| s.to_string());
+            lines.push(format!(
+                "HANDOVER|{}|{}|60|{}",
+                state_label,
+                secs_label,
+                bool_str(handover_allowed(state, secs, 60))
+            ));
         }
     }
 
@@ -1119,7 +1109,7 @@ fn generate_rust_truth_table() -> Vec<String> {
         }
     }
 
-    // DERIVATION_STEP: 52 rows (26 rules x 2: min, min-1). >= min is valid.
+    // DERIVATION_STEP: 72 rows (36 rules x 2: min, min-1). >= min is valid.
     for &rule in formal_kernel::KernelOwl2RlRuleId::ALL.iter() {
         let pc_ok = rule.min_premise_count();
         let pc_bad = pc_ok.saturating_sub(1);
@@ -1144,7 +1134,7 @@ fn generate_rust_truth_table() -> Vec<String> {
     }
 
     // CERT_CHAIN: 7 rows (baseline 4 + short-list fail-closed 2 + 64-cap 1)
-    let short_cases: [(usize, &[bool], &[bool], &[bool], bool); 6] = [
+    let short_cases: [ShortCertChainCase<'_>; 6] = [
         (2, &[true, true], &[true, true], &[true, true], true),
         (2, &[true, true], &[true, true], &[true, true], false),
         (2, &[true, true], &[true, false], &[true, true], true),
@@ -1222,8 +1212,20 @@ fn generate_rust_truth_table() -> Vec<String> {
         premise_count: 2,
         premises_available: false,
     };
+    let tag_cls_int1 = kernel_rule_tag(formal_kernel::KernelOwl2RlRuleId::ClsInt1);
+    let tag_cls_oo = kernel_rule_tag(formal_kernel::KernelOwl2RlRuleId::ClsOo);
+    let step_cls_int1 = KernelCertificateStep {
+        rule_tag: tag_cls_int1,
+        premise_count: 4,
+        premises_available: true,
+    };
+    let step_cls_oo = KernelCertificateStep {
+        rule_tag: tag_cls_oo,
+        premise_count: 3,
+        premises_available: true,
+    };
     let big_steps: Vec<KernelCertificateStep> = (0..70).map(|_| step_sco).collect();
-    let full_cases: [(u8, bool, &[KernelCertificateStep], bool, &str); 8] = [
+    let full_cases: [(u8, bool, &[KernelCertificateStep], bool, &str); 10] = [
         (1, true, &[step_sco, step_trp], true, "[8:2:true,2:3:true]"),
         (1, true, &[step_bad_rule], true, "[255:2:true]"),
         (1, true, &[step_bad_pc], true, "[8:1:true]"),
@@ -1232,6 +1234,8 @@ fn generate_rust_truth_table() -> Vec<String> {
         (2, true, &[step_sco], true, "[8:2:true]"),
         (1, true, &[step_sco], false, "[8:2:true]"),
         (1, true, &big_steps, true, "70x[8:2:true]"),
+        (1, true, &[step_cls_int1], true, "[22:4:true]"),
+        (1, true, &[step_cls_oo], true, "[29:3:true]"),
     ];
     for (profile, digest, steps, proof, label) in full_cases.iter() {
         let verdict = verify_derivation_certificate(*profile, *digest, steps, *proof);
@@ -1250,6 +1254,178 @@ fn generate_rust_truth_table() -> Vec<String> {
                 KernelCertificateVerdict::PremiseCountMismatch => "premise_count_mismatch",
                 KernelCertificateVerdict::BrokenChain => "broken_chain",
             }
+        ));
+    }
+
+    // WORKING_SET_GC: 2,560 rows (4 tiers × 5 ages × 2 idle TTLs × 4 node
+    // costs × 4 projections × 2 frame caps × 2 reference states).
+    let working_set_tiers = [
+        formal_kernel::WorkingSetTier::Immortal,
+        formal_kernel::WorkingSetTier::PinnedRoot,
+        formal_kernel::WorkingSetTier::YoungGen,
+        formal_kernel::WorkingSetTier::EvictedStub,
+    ];
+    for &tier in working_set_tiers.iter() {
+        for &turn_age in [0u32, 1, 3, 4, u32::MAX].iter() {
+            for &max_idle_turns in [0u32, 3].iter() {
+                for &node_bytes in [0u32, 1, 256, u32::MAX].iter() {
+                    for &projected_frame_bytes in [0u32, 4096, 4097, u32::MAX].iter() {
+                        for &max_frame_bytes in [0u32, 4096].iter() {
+                            for &is_re_referenced in [false, true].iter() {
+                                let action = formal_kernel::evaluate_working_set_eviction(
+                                    formal_kernel::WorkingSetEvictionInput {
+                                        tier,
+                                        turn_age,
+                                        max_idle_turns,
+                                        node_bytes,
+                                        projected_frame_bytes,
+                                        max_frame_bytes,
+                                        is_re_referenced,
+                                    },
+                                );
+                                lines.push(format!(
+                                    "WORKING_SET_GC|{}|{}|{}|{}|{}|{}|{}|{}",
+                                    working_set_tier_tag(tier),
+                                    turn_age,
+                                    max_idle_turns,
+                                    node_bytes,
+                                    projected_frame_bytes,
+                                    max_frame_bytes,
+                                    bool_str(is_re_referenced),
+                                    working_set_action_tag(action)
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // WORKING_SET_CACHE_TIER: 4 tiers × 2 system-channel states = 8 rows.
+    for &tier in working_set_tiers.iter() {
+        for &has_system_channel in [false, true].iter() {
+            let cache_tier =
+                formal_kernel::evaluate_working_set_cache_tier(tier, has_system_channel);
+            lines.push(format!(
+                "WORKING_SET_CACHE_TIER|{}|{}|{}",
+                working_set_tier_tag(tier),
+                bool_str(has_system_channel),
+                cache_tier.as_tag()
+            ));
+        }
+    }
+
+    // WORKING_SET_STRIDE_FOLD: 4 × 4 × 2 × 2 × 2 = 128 rows.
+    for &total_messages in [0u32, 12, 20, 28].iter() {
+        for &message_index in [0u32, 7, 8, 19].iter() {
+            for &hot_tail_count in [0u32, 12].iter() {
+                for &stride in [0u32, 8].iter() {
+                    for &is_protected in [false, true].iter() {
+                        let action = formal_kernel::evaluate_working_set_stride_fold(
+                            formal_kernel::WorkingSetStrideInput {
+                                total_messages,
+                                message_index,
+                                hot_tail_count,
+                                stride,
+                                is_protected_system_or_pinned: is_protected,
+                            },
+                        );
+                        lines.push(format!(
+                            "WORKING_SET_STRIDE_FOLD|{}|{}|{}|{}|{}|{}",
+                            total_messages,
+                            message_index,
+                            hot_tail_count,
+                            stride,
+                            bool_str(is_protected),
+                            action.as_tag()
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    // SHELL_READONLY: read-only command heads and redirects, one row
+    // per case in ShellExemption.lean `readOnlyParityCases` (same order).
+    for (label, cmd) in [
+        ("ls", "ls -la"),
+        ("ls_d", "ls -d dir"),
+        ("grep_F", "grep -F x f"),
+        ("cat_force", "cat force.txt"),
+        ("find_depth", "find . -depth"),
+        ("cat", "cat Cargo.toml"),
+        ("head", "head -n 5 a.txt"),
+        ("tail", "tail -f log.txt"),
+        ("wc", "wc -l a b"),
+        ("grep", "grep -rn foo src"),
+        ("cd_chain", "cd src && ls"),
+        ("pipe", "cat a | grep b | wc -l"),
+        ("find", "find . -name x"),
+        ("find_exec", "find . -exec rm {} ;"),
+        ("find_execdir", "find . -execdir rm {} +"),
+        ("find_ok", "find . -ok rm {} ;"),
+        ("find_okdir", "find . -okdir rm {} ;"),
+        ("find_delete", "find . -delete"),
+        ("find_fls", "find . -fls out"),
+        ("find_fprint", "find . -fprint out"),
+        ("find_fprintf", "find . -fprintf out x"),
+        ("find_fprint0", "find . -fprint0 out"),
+        ("find_exec_plain", "find . -exec rm x"),
+        ("find_execdir_plain", "find . -execdir rm x"),
+        ("find_ok_plain", "find . -ok rm x"),
+        ("find_okdir_plain", "find . -okdir rm x"),
+        ("fd2_devnull", "ls 2>/dev/null"),
+        ("fd_dup", "ls 2>&1"),
+        ("to_file", "ls > out.txt"),
+        ("fd2_file", "ls 2>err.txt"),
+        ("input", "cat < a.txt"),
+        ("lone_amp", "ls &"),
+        ("subst", "ls $(pwd)"),
+        ("backtick", "ls `pwd`"),
+        ("chain_find_delete", "ls && find . -delete"),
+        ("find_exec_empty_quotes", r#"find . -ex''ec rm x"#),
+        ("find_exec_backslash", r#"find . -ex\ec rm x"#),
+        ("find_ok_backslash", r#"find . -o\k rm x"#),
+        ("find_exec_expansion", r#"find . ${PWD:0:0}-exec rm x"#),
+        ("find_exec_dollar", r#"find . $X-exec rm x"#),
+        ("find_exec_braces", r#"find . -{ex,}ec rm x"#),
+        ("grep_dollar", r#"grep x$ f"#),
+        ("cat_inner_quote", r#"cat 'a'"b"'c'"#),
+        ("grep_quoted_token", r#"grep -rn "TODO" src"#),
+        ("cat_quoted_file", r#"cat 'README.md'"#),
+        ("find_quoted_name", r#"find . -name '*.rs'"#),
+        ("find_quoted_exec", r#"find . '-exec' rm x"#),
+        ("env_cat", r#"LD_PRELOAD=./x.so cat a"#),
+        ("env_ls", r#"LC_ALL=C ls"#),
+        ("dot_slash_ls", "./ls -la"),
+        ("abs_path_ls", "/usr/bin/ls -la"),
+        ("find_glob_delete", "find . -?elete"),
+        ("ls_tilde", "ls ~"),
+        ("cat_plain_punct", "cat a,b:c@d+e=f.txt"),
+        ("grep_plain", "grep -rn TODO src"),
+        ("fd_dup_glued_devnull", "ls 2>&1>/dev/null"),
+        ("semi_fd2_devnull", "ls;2>/dev/null cat a"),
+        (
+            "git_nbsp_config",
+            "git -C x\u{a0}-c\u{a0}core.fsmonitor=calc status",
+        ),
+        ("git_nbsp_output", "git diff HEAD\u{a0}--output=out.txt"),
+        ("git_status_nbsp", "git status\u{a0}"),
+        (
+            "git_lsep_config",
+            "git -C x\u{2028}-c\u{2028}core.fsmonitor=calc status",
+        ),
+        ("ls_cr", "ls\r"),
+        ("ls_nel", "ls\u{85}-la"),
+        ("cat_bom", "cat a\u{feff}"),
+        ("ls_vt", "ls\u{0b}-la"),
+        ("ls_ideographic", "ls\u{3000}-la"),
+    ] {
+        lines.push(format!(
+            "SHELL_READONLY|{}|{}",
+            label,
+            bool_str(formal_kernel::evaluate_shell_exemption(cmd))
         ));
     }
 
@@ -1338,6 +1514,7 @@ fn shell_exemption_json_reader_regressions() {
 /// invokes `rustc -D warnings --crate-type=lib` with zero `--extern` flags).
 /// Kani runs in its own CI step, so skip the duplicate run here.
 #[test]
+#[cfg_attr(windows, ignore = "needs bash and Aeneas; Linux CI runs it")]
 fn formal_kernel_compiles_standalone_for_aeneas_extraction() {
     let root = repo_root();
     let script = root
@@ -1367,6 +1544,7 @@ fn formal_kernel_compiles_standalone_for_aeneas_extraction() {
 }
 
 #[test]
+#[cfg_attr(windows, ignore = "needs bash and Kani; Linux CI runs it")]
 fn ci_kani_wrapper_dispatches_standalone_file_to_driver() {
     let root = repo_root();
     let workflow =
@@ -1401,7 +1579,7 @@ fn ci_kani_wrapper_dispatches_standalone_file_to_driver() {
     let status = Command::new("bash")
         .arg("-c")
         .arg(format!(
-            "set -euo pipefail\nTC_LIB=/unused\nKANI_VER=0.68.0\n{setup}\nchmod +x \"$HOME/.cargo/bin/kani\"\n\"$HOME/.cargo/bin/kani\" src/formal_kernel.rs"
+            "set -euo pipefail\nTC_LIB=/unused\nKANI_VER=0.68.0\nKANI_HOME=\"$HOME/.kani/kani-${{KANI_VER}}\"\nKANI_WRAPPER=\"$HOME/.cargo/bin/kani\"\n{setup}\nchmod +x \"$KANI_WRAPPER\"\n\"$KANI_WRAPPER\" src/formal_kernel.rs"
         ))
         .env("HOME", temp.path())
         .env("KANI_ARGS_OUT", &args_out)
@@ -1414,23 +1592,123 @@ fn ci_kani_wrapper_dispatches_standalone_file_to_driver() {
     );
 }
 
+/// F0125 (#746): the TASK_CLAIM section is a census, not a sample. Every
+/// decision the kernel can return has a witness row, and the rows produce
+/// nothing the census does not list -- so a new branch cannot ship with no
+/// parity row, and a census entry cannot outlive its branch.
+#[test]
+fn every_claim_decision_has_a_parity_row() {
+    use formal_kernel::KernelClaimDecision as D;
+    use formal_kernel::KernelClaimState as S;
+    use formal_kernel::KernelHolderRelation as R;
+    use formal_kernel::KernelTaskStatus as T;
+
+    type Input = (T, R, S, bool, bool, bool);
+    let census: &[(D, Input)] = &[
+        (
+            D::IdempotentSameSession,
+            (T::InProgress, R::Caller, S::Live, false, false, false),
+        ),
+        (
+            D::RefuseLiveHolder,
+            (T::InProgress, R::Other, S::Live, false, false, false),
+        ),
+        (
+            D::TakeoverStaleHolder,
+            (T::InProgress, R::Other, S::Stale, false, false, false),
+        ),
+        (
+            D::ClaimFromOpen,
+            (T::Open, R::Unheld, S::Stale, false, false, false),
+        ),
+        (
+            D::DelegateToFsm,
+            (T::Blocked, R::Unheld, S::Stale, false, false, false),
+        ),
+        (
+            D::ReviveOwnEnded,
+            (
+                T::InProgress,
+                R::Caller,
+                S::EndedByHolderSession,
+                false,
+                false,
+                false,
+            ),
+        ),
+        (
+            D::ExplicitTakeover,
+            (T::InProgress, R::Other, S::Live, true, true, true),
+        ),
+        (
+            D::RefuseTakeoverWithoutReason,
+            (T::InProgress, R::Other, S::Live, true, false, true),
+        ),
+        (
+            D::RefuseTakeoverHolderChanged,
+            (T::InProgress, R::Other, S::Live, true, true, false),
+        ),
+    ];
+
+    let mut produced = std::collections::HashSet::new();
+    for &status in TASK_STATUSES.iter() {
+        for relation in [R::Unheld, R::Caller, R::Other] {
+            for state in [S::Live, S::EndedByHolderSession, S::EndedOther, S::Stale] {
+                for takeover in [false, true] {
+                    for has_reason in [false, true] {
+                        for names_holder in [false, true] {
+                            produced.insert(claim_decision_tag(evaluate_claim_decision(
+                                status,
+                                relation,
+                                state,
+                                takeover,
+                                has_reason,
+                                names_holder,
+                            )));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let census_tags: std::collections::HashSet<&str> =
+        census.iter().map(|(d, _)| claim_decision_tag(*d)).collect();
+    assert_eq!(
+        census_tags, produced,
+        "the census and the parity rows must name the same decisions"
+    );
+    for &(decision, (status, relation, state, takeover, has_reason, names_holder)) in census {
+        assert_eq!(
+            evaluate_claim_decision(status, relation, state, takeover, has_reason, names_holder),
+            decision,
+            "witness for {}",
+            claim_decision_tag(decision)
+        );
+    }
+    let rows = generate_rust_truth_table()
+        .iter()
+        .filter(|l| l.starts_with("TASK_CLAIM|"))
+        .count();
+    assert_eq!(rows, TASK_STATUSES.len() * 3 * 4 * 2 * 2 * 2);
+}
+
 /// Live parity: the Rust kernel's exhaustive truth table must equal the Lean
 /// generated executable's stdout line-for-line.
 #[test]
+#[cfg_attr(windows, ignore = "needs Lean (lake); Linux CI runs it")]
 fn rust_formal_kernel_truth_table_matches_lean_cli() {
     let rust_lines = generate_rust_truth_table();
+    // The expected total is a literal, independent of the capacity hint above:
+    // a drift in either one is visible, and the line-for-line Lean comparison
+    // below is the real check. Section-count assertions pin the breakdown.
     assert_eq!(
         rust_lines.len(),
-        1273,
-        "expected 1273 canonical lines (891 base/action/code-intel/ontology + 120 taxonomy + 144 workflow + 17 Kani parity + 32 WAL verdict + 69 derivation-cert)"
+        4493,
+        "expected 4493 canonical lines; section asserts below are authoritative"
     );
 
-    // Section-count verification: 64 TASK_FSM + 16 LIFECYCLE + 128 MESH_MERGE
-    // + 3 EPOCH_GATE + 24 TASK_CLAIM + 32 SOVEREIGNTY_GATE + 8 IMPORT_PRECHECK
-    // + 60 PROCEDURE_FIRE + 16 TWIN_CRDT_STATUS + 6 TWIN_CRDT_SEQ + 32 RETENTION_GATE
-    // + 32 CLAIM_SCOPE_GATE + 32 ACTION_GATE + 32 ACTION_REVERT + 16 ACTION_TASK_EFFECT
-    // + 4 ACTION_SHAREABLE + 72 HYBRID_SLOTS + ...,
-    // matching the exact generation order in `proofs/Main.lean`.
+    // Section-count verification (authoritative breakdown; matches generation
+    // order in `proofs/Main.lean` and generator in this test).
     let section_counts = rust_lines.iter().fold(HashMap::new(), |mut acc, line| {
         *acc.entry(line.split('|').next().unwrap_or("")).or_insert(0) += 1;
         acc
@@ -1439,6 +1717,11 @@ fn rust_formal_kernel_truth_table_matches_lean_cli() {
         *section_counts.get("TASK_FSM").unwrap_or(&0),
         64,
         "expected 64 TASK_FSM rows"
+    );
+    assert_eq!(
+        *section_counts.get("TASK_ENDS_CLAIM").unwrap_or(&0),
+        32,
+        "expected 32 TASK_ENDS_CLAIM rows"
     );
     assert_eq!(
         *section_counts.get("LIFECYCLE").unwrap_or(&0),
@@ -1457,8 +1740,18 @@ fn rust_formal_kernel_truth_table_matches_lean_cli() {
     );
     assert_eq!(
         *section_counts.get("TASK_CLAIM").unwrap_or(&0),
+        384,
+        "expected 384 TASK_CLAIM rows"
+    );
+    assert_eq!(
+        *section_counts.get("HOLDER_STATUS").unwrap_or(&0),
         24,
-        "expected 24 TASK_CLAIM rows"
+        "expected 24 HOLDER_STATUS rows"
+    );
+    assert_eq!(
+        *section_counts.get("HANDOVER").unwrap_or(&0),
+        20,
+        "expected 20 HANDOVER rows"
     );
     assert_eq!(
         *section_counts.get("SOVEREIGNTY_GATE").unwrap_or(&0),
@@ -1572,8 +1865,8 @@ fn rust_formal_kernel_truth_table_matches_lean_cli() {
     );
     assert_eq!(
         *section_counts.get("DERIVATION_STEP").unwrap_or(&0),
-        52,
-        "expected 52 DERIVATION_STEP rows"
+        72,
+        "expected 72 DERIVATION_STEP rows"
     );
     assert_eq!(
         *section_counts.get("CERT_CHAIN").unwrap_or(&0),
@@ -1587,8 +1880,82 @@ fn rust_formal_kernel_truth_table_matches_lean_cli() {
     );
     assert_eq!(
         *section_counts.get("CERT_FULL").unwrap_or(&0),
+        10,
+        "expected 10 CERT_FULL rows (includes cls-int1/cls-oo tag fixtures)"
+    );
+    assert_eq!(
+        *section_counts.get("WORKING_SET_GC").unwrap_or(&0),
+        2560,
+        "expected 2560 WORKING_SET_GC rows"
+    );
+    assert_eq!(
+        *section_counts.get("WORKING_SET_CACHE_TIER").unwrap_or(&0),
         8,
-        "expected 8 CERT_FULL rows"
+        "expected 8 WORKING_SET_CACHE_TIER rows"
+    );
+    assert_eq!(
+        *section_counts.get("WORKING_SET_STRIDE_FOLD").unwrap_or(&0),
+        128,
+        "expected 128 WORKING_SET_STRIDE_FOLD rows"
+    );
+    assert_eq!(
+        *section_counts.get("SHELL_READONLY").unwrap_or(&0),
+        66,
+        "expected 66 SHELL_READONLY rows"
+    );
+    assert_eq!(
+        *section_counts
+            .get("CONNECTOR_RESOLVE_POST_BOUNDED")
+            .unwrap_or(&0),
+        4,
+        "expected 4 CONNECTOR_RESOLVE_POST_BOUNDED rows"
+    );
+    assert_eq!(
+        *section_counts
+            .get("CONNECTOR_WRITEBACK_POST_BOUNDED")
+            .unwrap_or(&0),
+        4,
+        "expected 4 CONNECTOR_WRITEBACK_POST_BOUNDED rows"
+    );
+    assert_eq!(
+        *section_counts.get("PROCEDURE_NEXT_DUE").unwrap_or(&0),
+        9,
+        "expected 9 PROCEDURE_NEXT_DUE rows"
+    );
+    assert_eq!(
+        *section_counts.get("TAXONOMY_CLASSIFY").unwrap_or(&0),
+        16,
+        "expected 16 TAXONOMY_CLASSIFY rows"
+    );
+    assert_eq!(
+        *section_counts.get("TAXONOMY_COVERAGE").unwrap_or(&0),
+        7,
+        "expected 7 TAXONOMY_COVERAGE rows"
+    );
+    assert_eq!(
+        *section_counts.get("TAXONOMY_DAG").unwrap_or(&0),
+        9,
+        "expected 9 TAXONOMY_DAG rows"
+    );
+    assert_eq!(
+        *section_counts.get("TAXONOMY_DAG_3NODE").unwrap_or(&0),
+        64,
+        "expected 64 TAXONOMY_DAG_3NODE rows"
+    );
+    assert_eq!(
+        *section_counts.get("TAXONOMY_FRONTIER").unwrap_or(&0),
+        6,
+        "expected 6 TAXONOMY_FRONTIER rows"
+    );
+    assert_eq!(
+        *section_counts.get("TAXONOMY_REALIZATION").unwrap_or(&0),
+        6,
+        "expected 6 TAXONOMY_REALIZATION rows"
+    );
+    assert_eq!(
+        *section_counts.get("TAXONOMY_SKOS").unwrap_or(&0),
+        12,
+        "expected 12 TAXONOMY_SKOS rows"
     );
 
     let lake = find_lake().expect(
@@ -1649,9 +2016,33 @@ fn rust_formal_kernel_truth_table_matches_lean_cli() {
         "MESH_MERGE|archived|superseded|false|false|true|apply",
         "TASK_FSM|open|done|true|false|err_extraction_required",
         "TASK_FSM|in_progress|done|true|false|err_extraction_required",
-        "TASK_CLAIM|in_progress|true|live|idempotent_same_session",
-        "TASK_CLAIM|in_progress|false|live|refuse_live_holder",
-        "TASK_CLAIM|in_progress|false|stale|takeover_stale_holder",
+        "TASK_ENDS_CLAIM|in_progress|blocked|true|true",
+        "TASK_ENDS_CLAIM|open|blocked|false|false",
+        "TASK_CLAIM|in_progress|caller|live|false|false|false|idempotent_same_session",
+        "TASK_CLAIM|in_progress|caller|stale|false|false|false|idempotent_same_session",
+        "TASK_CLAIM|in_progress|caller|ended_by_holder_session|false|false|false|revive_own_ended",
+        "TASK_CLAIM|in_progress|caller|ended_other|false|false|false|takeover_stale_holder",
+        "TASK_CLAIM|in_progress|other|live|false|false|false|refuse_live_holder",
+        "TASK_CLAIM|in_progress|other|live|false|true|false|refuse_live_holder",
+        "TASK_CLAIM|in_progress|other|live|true|false|false|refuse_takeover_without_reason",
+        "TASK_CLAIM|in_progress|other|live|true|true|true|explicit_takeover",
+        "TASK_CLAIM|in_progress|other|live|true|true|false|refuse_takeover_holder_changed",
+        "TASK_CLAIM|in_progress|unheld|live|true|true|false|refuse_live_holder",
+        "TASK_CLAIM|in_progress|other|stale|false|false|false|takeover_stale_holder",
+        "TASK_CLAIM|in_progress|other|ended_by_holder_session|false|false|false|takeover_stale_holder",
+        "HANDOVER|live|none|60|false",
+        "HANDOVER|live|0|60|false",
+        "HANDOVER|ended_by_holder_session|60|60|true",
+        "HANDOVER|ended_by_holder_session|61|60|false",
+        "HANDOVER|ended_by_holder_session|none|60|false",
+        "HANDOVER|ended_by_holder_session|-1|60|false",
+        "HANDOVER|ended_other|0|60|false",
+        "HANDOVER|stale|0|60|false",
+        "HOLDER_STATUS|true|other|live|refuse_not_holder",
+        "HOLDER_STATUS|true|caller|live|allow",
+        "HOLDER_STATUS|true|other|stale|allow",
+        "HOLDER_STATUS|false|other|live|allow",
+        "HOLDER_STATUS|true|unheld|live|allow",
         "SOVEREIGNTY_GATE|true|false|false|true|true|not_shareable",
         "SOVEREIGNTY_GATE|true|true|true|true|true|forbidden_runtime_counter",
         "IMPORT_PRECHECK|true|false|false|refuse_private_sovereign",
@@ -1702,9 +2093,42 @@ fn rust_formal_kernel_truth_table_matches_lean_cli() {
         "DERIVATION_STEP|cax-dw|2|premise_count_mismatch",
         "DERIVATION_STEP|owl-universe|0|valid",
         "CERT_FULL|1|true|70x[8:2:true]|true|valid",
+        "CERT_FULL|1|true|[22:4:true]|true|valid",
+        "CERT_FULL|1|true|[29:3:true]|true|valid",
         "CERT_FULL|1|true|[255:2:true]|true|unknown_rule",
         "CERT_HASH|42|42|valid",
         "CERT_HASH|42|99|mismatch",
+        "WORKING_SET_GC|Immortal|4|3|256|4097|4096|false|retain_full",
+        "WORKING_SET_GC|EvictedStub|4|3|256|4096|4096|true|promote_to_young_gen",
+        "WORKING_SET_GC|YoungGen|4|3|256|0|4096|false|demote_to_stub",
+        "WORKING_SET_GC|PinnedRoot|1|3|256|4097|4096|false|demote_to_stub",
+        "WORKING_SET_CACHE_TIER|Immortal|true|tier0_system_prefix",
+        "WORKING_SET_CACHE_TIER|Immortal|false|tier2_tail_delta",
+        "WORKING_SET_CACHE_TIER|EvictedStub|false|evicted_heap_stub",
+        "WORKING_SET_STRIDE_FOLD|20|7|12|8|false|fold_into_quantized_stub",
+        "WORKING_SET_STRIDE_FOLD|20|8|12|8|false|retain_raw_message",
+        "WORKING_SET_STRIDE_FOLD|28|19|12|8|false|retain_raw_message",
+        "WORKING_SET_STRIDE_FOLD|20|7|12|8|true|retain_raw_message",
+        "WORKING_SET_STRIDE_FOLD|12|8|12|8|false|retain_raw_message",
+        "WORKING_SET_STRIDE_FOLD|0|0|0|8|false|invalid_message_index",
+        "SHELL_READONLY|ls|true",
+        "SHELL_READONLY|tail|false",
+        "SHELL_READONLY|grep_F|false",
+        "SHELL_READONLY|ls_d|false",
+        "SHELL_READONLY|fd_dup|false",
+        "SHELL_READONLY|fd2_devnull|false",
+        "SHELL_READONLY|to_file|false",
+        "SHELL_READONLY|find_delete|false",
+        "SHELL_READONLY|chain_find_delete|false",
+        "SHELL_READONLY|find_exec_empty_quotes|false",
+        "SHELL_READONLY|find_exec_backslash|false",
+        "SHELL_READONLY|env_cat|false",
+        "SHELL_READONLY|find_quoted_name|false",
+        "SHELL_READONLY|dot_slash_ls|false",
+        "SHELL_READONLY|ls_tilde|false",
+        "SHELL_READONLY|fd_dup_glued_devnull|false",
+        "SHELL_READONLY|semi_fd2_devnull|false",
+        "SHELL_READONLY|git_nbsp_config|false",
     ] {
         assert!(
             rust_lines.iter().any(|l| l == expected),
@@ -2302,4 +2726,279 @@ fn exhaustive_three_node_dag_and_monotonicity_properties() {
             }
         }
     }
+}
+
+/// One row of the canonical OWL 2 RL rule table.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Owl2RlRuleRow {
+    tag: u8,
+    variant: String,
+    name: String,
+    min_premises: u8,
+}
+
+fn canonical_owl2rl_rule_rows() -> Vec<Owl2RlRuleRow> {
+    let root = repo_root();
+    let src = std::fs::read_to_string(root.join("src/schemas/owl2rl-rules.v1.json"))
+        .expect("read canonical owl2rl rule table");
+    let json: serde_json::Value = serde_json::from_str(&src).expect("parse owl2rl rule table");
+    json["rules"]
+        .as_array()
+        .expect("rules array")
+        .iter()
+        .map(|r| Owl2RlRuleRow {
+            tag: r["tag"].as_u64().expect("tag") as u8,
+            variant: r["variant"].as_str().expect("variant").to_string(),
+            name: r["name"].as_str().expect("name").to_string(),
+            min_premises: r["minPremises"].as_u64().expect("minPremises") as u8,
+        })
+        .collect()
+}
+
+fn rule_rows_mismatch(
+    label: &str,
+    expected: &[Owl2RlRuleRow],
+    actual: &[Owl2RlRuleRow],
+) -> Option<String> {
+    if expected.len() != actual.len() {
+        return Some(format!(
+            "{label}: rule count mismatch: expected {}, got {}",
+            expected.len(),
+            actual.len()
+        ));
+    }
+    for (i, (e, a)) in expected.iter().zip(actual.iter()).enumerate() {
+        if e != a {
+            return Some(format!(
+                "{label}: rule row {i} drifted: expected {e:?}, got {a:?}"
+            ));
+        }
+    }
+    None
+}
+
+fn assert_rule_rows_equal(label: &str, expected: &[Owl2RlRuleRow], actual: &[Owl2RlRuleRow]) {
+    if let Some(err) = rule_rows_mismatch(label, expected, actual) {
+        panic!("{err}");
+    }
+}
+
+fn parse_lean_rule_rows(lean: &str) -> Vec<Owl2RlRuleRow> {
+    let begin = lean
+        .lines()
+        .position(|l| l.trim() == "-- BEGIN GENERATED OWL2RL RULE TABLE")
+        .expect("generated Lean block start marker");
+    let end = lean
+        .lines()
+        .position(|l| l.trim() == "-- END GENERATED OWL2RL RULE TABLE")
+        .expect("generated Lean block end marker");
+    let lines: Vec<&str> = lean.lines().collect();
+    assert!(begin < end, "Lean generated markers out of order");
+    let block = &lines[begin + 1..end];
+
+    let mut variants: Vec<String> = Vec::new();
+    let mut in_inductive = false;
+    for line in block {
+        let t = line.trim();
+        if t.starts_with("inductive Owl2RlRuleId") {
+            in_inductive = true;
+            continue;
+        }
+        if in_inductive {
+            if t.starts_with("deriving ") {
+                in_inductive = false;
+                continue;
+            }
+            if let Some(v) = t.strip_prefix("| ") {
+                variants.push(v.trim().to_string());
+            }
+        }
+    }
+
+    let mut names: HashMap<String, String> = HashMap::new();
+    let mut in_as_str = false;
+    for line in block {
+        let t = line.trim();
+        if t.starts_with("def Owl2RlRuleId.asStr") {
+            in_as_str = true;
+            continue;
+        }
+        if in_as_str {
+            if t.is_empty() || t.starts_with("def ") || t.starts_with("/--") {
+                in_as_str = false;
+                continue;
+            }
+            if let Some(rest) = t.strip_prefix("| .") {
+                let (v, rhs) = rest.split_once(" => ").expect("asStr arm");
+                let name = rhs.trim().trim_matches('"').to_string();
+                names.insert(v.trim().to_string(), name);
+            }
+        }
+    }
+
+    let mut mins: HashMap<String, u8> = HashMap::new();
+    let mut in_min = false;
+    for line in block {
+        let t = line.trim();
+        if t.starts_with("def minPremiseCount") {
+            in_min = true;
+            continue;
+        }
+        if in_min {
+            if t.is_empty() || t.starts_with("def ") || t.starts_with("/--") {
+                in_min = false;
+                continue;
+            }
+            if let Some(rest) = t.strip_prefix("| .") {
+                let (v, rhs) = rest.split_once(" => ").expect("minPremiseCount arm");
+                mins.insert(
+                    v.trim().to_string(),
+                    rhs.trim().parse().expect("premise count"),
+                );
+            }
+        }
+    }
+
+    let mut tags: HashMap<String, u8> = HashMap::new();
+    let mut in_tag = false;
+    for line in block {
+        let t = line.trim();
+        if t.starts_with("def ruleFromTag") {
+            in_tag = true;
+            continue;
+        }
+        if in_tag {
+            if t.is_empty() || t.starts_with("def ") || t.starts_with("/--") {
+                in_tag = false;
+                continue;
+            }
+            if let Some(rest) = t.strip_prefix("| ") {
+                if rest.starts_with("_ =>") {
+                    in_tag = false;
+                    continue;
+                }
+                let (tag_s, rhs) = rest.split_once(" => ").expect("ruleFromTag arm");
+                let tag: u8 = tag_s.trim().parse().expect("tag");
+                let v = rhs.trim().strip_prefix("some .").expect("some variant");
+                tags.insert(v.to_string(), tag);
+            }
+        }
+    }
+
+    let mut all_rules: Vec<String> = Vec::new();
+    let mut in_all = false;
+    for line in block {
+        let t = line.trim();
+        if t.starts_with("def allRules") {
+            in_all = true;
+            continue;
+        }
+        if in_all {
+            if t == "]" {
+                in_all = false;
+                continue;
+            }
+            if let Some(v) = t.strip_prefix(".") {
+                all_rules.push(v.trim_end_matches(',').trim().to_string());
+            }
+        }
+    }
+    assert_eq!(
+        all_rules, variants,
+        "Lean allRules must list the generated variants in tag order"
+    );
+
+    variants
+        .iter()
+        .enumerate()
+        .map(|(i, v)| {
+            let tag = *tags
+                .get(v)
+                .unwrap_or_else(|| panic!("missing Lean tag for {v}"));
+            assert_eq!(tag as usize, i, "Lean ruleFromTag order drifted at {v}");
+            Owl2RlRuleRow {
+                tag,
+                variant: v.clone(),
+                name: names
+                    .get(v)
+                    .unwrap_or_else(|| panic!("missing Lean asStr for {v}"))
+                    .clone(),
+                min_premises: *mins
+                    .get(v)
+                    .unwrap_or_else(|| panic!("missing Lean minPremiseCount for {v}")),
+            }
+        })
+        .collect()
+}
+
+#[test]
+fn owl2rl_rule_table_is_generated_from_single_source() {
+    // #746 F0426: canonical JSON drives the Rust kernel table, the generated
+    // Lean mirror, and (in-crate) Owl2RlRuleId. Every copy must agree.
+    let source = canonical_owl2rl_rule_rows();
+    assert_eq!(source.len(), 36, "canonical rule count");
+
+    let kernel: Vec<Owl2RlRuleRow> = formal_kernel::KernelOwl2RlRuleId::ALL
+        .iter()
+        .enumerate()
+        .map(|(i, &rule)| {
+            let tag = kernel_rule_tag(rule);
+            assert_eq!(tag as usize, i, "kernel tag must equal canonical index");
+            Owl2RlRuleRow {
+                tag,
+                variant: format!("{rule:?}"),
+                name: rule.as_str().to_string(),
+                min_premises: rule.min_premise_count(),
+            }
+        })
+        .collect();
+    assert_rule_rows_equal("kernel", &source, &kernel);
+
+    let lean_path = repo_root().join("proofs/NeuroStrata/DerivationCertificate.lean");
+    let lean_src = std::fs::read_to_string(&lean_path)
+        .unwrap_or_else(|e| panic!("cannot read {}: {e}", lean_path.display()));
+    let lean_rows = parse_lean_rule_rows(&lean_src);
+    let expected_lean: Vec<Owl2RlRuleRow> = source
+        .iter()
+        .map(|r| {
+            let mut v = r.variant.chars();
+            let lean_variant = match v.next() {
+                Some(first) => first.to_lowercase().collect::<String>() + v.as_str(),
+                None => String::new(),
+            };
+            Owl2RlRuleRow {
+                tag: r.tag,
+                variant: lean_variant,
+                name: r.name.clone(),
+                min_premises: r.min_premises,
+            }
+        })
+        .collect();
+    assert_rule_rows_equal("lean", &expected_lean, &lean_rows);
+
+    // Mutation sensitivity: mutating one table entry must fail parity.
+    let mut mutated_name = source.clone();
+    mutated_name[0].name.push_str("-mutated");
+    assert!(
+        rule_rows_mismatch("kernel", &mutated_name, &kernel).is_some(),
+        "mutated name must fail kernel parity"
+    );
+    let mut mutated_lean_name = expected_lean.clone();
+    mutated_lean_name[0].name.push_str("-mutated");
+    assert!(
+        rule_rows_mismatch("lean", &mutated_lean_name, &lean_rows).is_some(),
+        "mutated name must fail Lean parity"
+    );
+    let mut mutated_min = source.clone();
+    mutated_min[3].min_premises += 1;
+    assert!(
+        rule_rows_mismatch("kernel", &mutated_min, &kernel).is_some(),
+        "mutated minPremises must fail kernel parity"
+    );
+    let mut mutated_lean_min = expected_lean.clone();
+    mutated_lean_min[3].min_premises += 1;
+    assert!(
+        rule_rows_mismatch("lean", &mutated_lean_min, &lean_rows).is_some(),
+        "mutated minPremises must fail Lean parity"
+    );
 }

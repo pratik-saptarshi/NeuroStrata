@@ -52,6 +52,24 @@ pub fn generation_key(namespace: &str, source_key: &str) -> String {
     format!("{}{}{}", namespace, NAMESPACE_SEPARATOR, source_key)
 }
 
+/// Unambiguous provenance for the owner of a staged publication.
+///
+/// `generation_key` joins with `::`, which is also legal inside a namespace,
+/// so lookalike owners (`("probe", "sub::src")` and `("probe::sub", "src")`)
+/// collide on one pointer row. Length-prefixing each segment keeps their lease
+/// ids distinct, letting recovery tell which owner actually published the
+/// pending generation instead of collapsing the two into one.
+pub fn stage_lease_id(namespace: &str, source_key: &str, generation: u64) -> String {
+    format!(
+        "{}:{}+{}:{}@{}",
+        namespace.len(),
+        namespace,
+        source_key.len(),
+        source_key,
+        generation
+    )
+}
+
 /// Splits a generation-scoped id back into its three segments.
 ///
 /// Returns `None` for anything that is not generation-scoped: a bare path
@@ -100,6 +118,61 @@ pub fn logical_path_of(id: &str) -> &str {
         return rest;
     }
     id
+}
+
+/// The generation-free spelling of a generation-scoped id: `ns::G::path`
+/// becomes `ns::path`. `None` for an id that is not generation-scoped.
+///
+/// A rule's relation targets are stored this way so they outlive the ingest
+/// generation that was active when the rule was written: edges are relinked to
+/// whichever generation is published, but the stored target never names one.
+pub fn unpinned_target(id: &str) -> Option<String> {
+    let (namespace, _, logical_path) = split_scoped_id(id)?;
+    Some(format!(
+        "{}{}{}",
+        namespace, NAMESPACE_SEPARATOR, logical_path
+    ))
+}
+
+/// The logical path a declared target names inside `namespace`: `ns::path`
+/// and `ns::G::path` both give `path`. `None` when the target does not start
+/// with this namespace's prefix, or nothing follows it.
+pub fn own_namespace_path<'a>(namespace: &str, declared: &'a str) -> Option<&'a str> {
+    let rest = declared
+        .strip_prefix(namespace)?
+        .strip_prefix(NAMESPACE_SEPARATOR)?;
+    let path = match rest.split_once(NAMESPACE_SEPARATOR) {
+        Some((generation, path)) if generation.parse::<u64>().is_ok() => path,
+        _ => rest,
+    };
+    (!path.is_empty()).then_some(path)
+}
+
+/// Whether a declared target is this namespace's `ns::path` spelling: own
+/// namespace, no generation segment. This is the form post-ingest
+/// normalization stores, so checks that look for targets still needing
+/// resolution must not count it.
+pub fn is_unpinned_own_target(namespace: &str, declared: &str) -> bool {
+    split_scoped_id(declared).is_none() && own_namespace_path(namespace, declared).is_some()
+}
+
+/// Whether `declared` is already the stored form of the node it `resolved`
+/// to: a plain own-namespace target whose resolution, with its generation
+/// segment removed, gives back `declared` itself. This is exactly when
+/// post-ingest normalization leaves the target unchanged. A plain target that
+/// resolves to a node of a different path is not stored.
+/// A row with exact edge targets never binds the resolved generation node, so
+/// its plain target is never stored in this sense.
+pub fn is_stored_plain_target(
+    namespace: &str,
+    exact_row: bool,
+    declared: &str,
+    resolved: &str,
+) -> bool {
+    if exact_row || resolved.is_empty() || !is_unpinned_own_target(namespace, declared) {
+        return false;
+    }
+    unpinned_target(resolved).as_deref().unwrap_or(resolved) == declared
 }
 
 /// Spellings an exact-mode target may bind, in order: the declared id first,
@@ -184,6 +257,27 @@ mod tests {
     use super::*;
 
     #[test]
+    fn stage_lease_id_keeps_lookalike_namespaces_distinct() {
+        // The separator is legal inside a namespace, so these two owner pairs
+        // share a generation_key. Their stage leases must still differ or a
+        // recovery could hand one owner's pending relink to the other.
+        let owner = ("probe", "sub::src");
+        let lookalike = ("probe::sub", "src");
+        assert_eq!(
+            generation_key(owner.0, owner.1),
+            generation_key(lookalike.0, lookalike.1)
+        );
+        assert_ne!(
+            stage_lease_id(owner.0, owner.1, 7),
+            stage_lease_id(lookalike.0, lookalike.1, 7)
+        );
+        assert_eq!(
+            stage_lease_id(owner.0, owner.1, 7),
+            stage_lease_id(owner.0, owner.1, 7)
+        );
+    }
+
+    #[test]
     fn a_generation_scoped_id_round_trips() {
         let id = generation_scoped_id("NeuroStrata", 7, "src/lib.rs");
         assert_eq!(id, "NeuroStrata::7::src/lib.rs");
@@ -253,6 +347,43 @@ mod tests {
     fn a_bare_path_is_returned_unchanged() {
         assert_eq!(split_scoped_id("src/lib.rs"), None);
         assert_eq!(logical_path_of("src/lib.rs"), "src/lib.rs");
+    }
+
+    #[test]
+    fn only_an_own_namespace_target_without_a_generation_is_unpinned() {
+        assert!(is_unpinned_own_target("ns", "ns::src/lib.rs"));
+        assert!(!is_unpinned_own_target("ns", "ns::3::src/lib.rs"));
+        assert!(!is_unpinned_own_target("ns", "other::src/lib.rs"));
+        assert!(!is_unpinned_own_target("ns", "src/lib.rs"));
+    }
+
+    #[test]
+    fn a_plain_target_is_stored_only_when_it_resolves_to_its_own_path() {
+        assert!(is_stored_plain_target(
+            "ns",
+            false,
+            "ns::src/x.rs",
+            "ns::3::src/x.rs"
+        ));
+        assert!(!is_stored_plain_target(
+            "ns",
+            false,
+            "ns::missing/src/x.rs",
+            "ns::3::src/x.rs"
+        ));
+        assert!(!is_stored_plain_target("ns", false, "ns::src/x.rs", ""));
+        assert!(!is_stored_plain_target(
+            "ns",
+            false,
+            "ns::3::src/x.rs",
+            "ns::3::src/x.rs"
+        ));
+        assert!(!is_stored_plain_target(
+            "ns",
+            true,
+            "ns::src/x.rs",
+            "ns::3::src/x.rs"
+        ));
     }
 
     #[test]

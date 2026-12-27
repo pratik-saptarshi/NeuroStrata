@@ -1,6 +1,11 @@
 {
   "schema_version": 1,
-  "allowed_root_files": ["README.md", "manifest.json"],
+  "allowed_root_files": [
+    "README.md",
+    "manifest.json",
+    "capabilities.json",
+    "capabilities.schema.json"
+  ],
   "tiers": {
     "vision": {
       "dir": "docs/vision",
@@ -20,7 +25,6 @@
         "mcp-and-http-api.md",
         "cli-reference.md",
         "feature-catalog.md",
-        "ui-guide.md",
         "episodic-recall.md",
         "limitations.md",
         "subsystems/central-executive.md",
@@ -46,7 +50,8 @@
     "docs/releases",
     "docs/assets",
     "docs/archive",
-    "docs/superpowers"
+    "docs/superpowers",
+    "docs/capabilities"
   ],
   "prohibited_filename_substrings": [
     "cognee",
@@ -59,7 +64,7 @@
     {
       "id": "vision-core-thesis",
       "tier": "vision",
-      "watch_paths": ["src/formal_kernel.rs"],
+      "watch_paths": ["src/formal_kernel.rs", "src/formal_kernel_shell.rs"],
       "target_doc": "docs/vision/product-vision.md",
       "required_headings": [
         "# NeuroStrata Product Vision",
@@ -175,7 +180,7 @@
     {
       "id": "harness-plugin-extension",
       "tier": "extend",
-      "watch_paths": ["plugins/core/index.ts"],
+      "watch_paths": ["plugins/core/index.ts", "plugins/core/shell_exempt.ts"],
       "target_doc": "docs/extend/harness-plugins.md",
       "required_headings": [
         "# Agent Harness Plugin Interface",
@@ -209,7 +214,8 @@
         "src/kernel/mod.rs",
         "src/kernel/ports.rs",
         "src/connectors/mod.rs",
-        "src/formal_kernel.rs"
+        "src/formal_kernel.rs",
+        "src/formal_kernel_shell.rs"
       ],
       "target_doc": "docs/features-api/agent-kernel-and-data-connectors.md",
       "required_headings": [

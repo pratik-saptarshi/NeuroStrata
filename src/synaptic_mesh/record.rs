@@ -10,12 +10,21 @@
 //! transitions (`tests::transitions_match_spec_table` enforces the table from
 //! §"Lifecycle state machine" and §"Concurrent merge policy").
 
+use std::collections::BTreeMap;
+
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 /// On-disk schema version. Bumping is a breaking change for older daemons.
 pub const MESH_RECORD_SCHEMA_VERSION: &str = "synaptic-mesh-record/v1";
+
+/// Signing-scheme version for whole-record canonical-JSON signatures, which
+/// authenticate the ordering metadata (`bus_generation`, `applied_origins`).
+/// Legacy records carry `None` (or an explicit `1`).
+pub const SIGNATURE_SCHEME_WHOLE_RECORD_V2: u8 = 2;
+/// Explicit legacy v1 stamp: known like None, never an unknown scheme.
+pub const SIGNATURE_SCHEME_LEGACY_V1: u8 = 1;
 
 /// Optional RDF projection block for a mesh record (canonical N-Quads).
 ///
@@ -28,6 +37,95 @@ pub struct RdfBlock {
     pub format: String,
     pub canonical_hash: String,
     pub quads: String,
+}
+
+/// What ONE outbox incarnation has delivered to a record: the origin identity
+/// is the writing node, so two nodes that happen to draw the same generation
+/// number keep separate watermarks instead of collapsing into one slot (J7).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OriginWatermark {
+    /// Highest sequence from this origin that a record has accepted.
+    pub seq: u64,
+    /// Newest event time (unix seconds) accepted from this origin.
+    pub at: i64,
+}
+
+/// What one outbox generation has already delivered to a record.
+///
+/// Outbox sequences are per-origin counters: a recreated outbox restarts at 1
+/// and two nodes' outboxes are independent. A replay is therefore only
+/// recognisable against the history of what each origin already delivered, not
+/// against the single sequence of the record's latest revision.
+///
+/// `seq`/`at` are the aggregate maxima across every origin, kept first-class so
+/// a reader that predates [`Self::origins`] still sees a conservative watermark
+/// (it can only suppress, never roll back). Readers that understand `origins`
+/// attribute each delivery to its origin and never trust one outbox's sequence
+/// for another's. The aggregate is NOT the ordering identity: when it disagrees
+/// with the per-origin view, the per-origin view wins.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AppliedOrigin {
+    /// Highest sequence from this generation that a record has accepted,
+    /// across every origin.
+    pub seq: u64,
+    /// Newest event time (unix seconds) accepted from this generation, across
+    /// every origin. Event time is the only ordering available ACROSS origins.
+    pub at: i64,
+    /// Per-origin watermarks keyed by the node identity that produced the
+    /// delivery. Empty on records written before origin attribution existed;
+    /// such a record's aggregate is treated as one anonymous origin.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub origins: BTreeMap<String, OriginWatermark>,
+}
+
+impl AppliedOrigin {
+    /// A watermark with no origin attribution yet.
+    pub fn new(seq: u64, at: i64) -> Self {
+        Self {
+            seq,
+            at,
+            origins: BTreeMap::new(),
+        }
+    }
+
+    /// What `origin` has already delivered under this generation, if known.
+    ///
+    /// A legacy record (no per-origin attribution, `origins` empty) returns
+    /// `None`: its aggregate cannot be attributed to `origin`, so callers must
+    /// not use it to suppress a different origin's first delivery (K5). Use
+    /// [`Self::legacy_aggregate`] when the unattributed aggregate is needed.
+    pub fn for_origin(&self, origin: &str) -> Option<OriginWatermark> {
+        self.origins.get(origin).copied()
+    }
+
+    /// The unattributed aggregate watermark carried by a legacy record (one
+    /// with no per-origin attribution). `None` when per-origin attribution is
+    /// present, because the aggregate must not stand in for a named origin.
+    // Only the K5 regression test reads it today; the explicit API (rather
+    // than reaching into the fields) is kept so a future caller can opt in.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn legacy_aggregate(&self) -> Option<OriginWatermark> {
+        if self.origins.is_empty() {
+            Some(OriginWatermark {
+                seq: self.seq,
+                at: self.at,
+            })
+        } else {
+            None
+        }
+    }
+
+    /// Merge one delivery into both the per-origin slot and the aggregate.
+    pub fn record(&mut self, origin: &str, seq: u64, at: i64) {
+        self.seq = self.seq.max(seq);
+        self.at = self.at.max(at);
+        let slot = self
+            .origins
+            .entry(origin.to_string())
+            .or_insert(OriginWatermark { seq, at });
+        slot.seq = slot.seq.max(seq);
+        slot.at = slot.at.max(at);
+    }
 }
 
 /// A single mesh record (memory or procedure).
@@ -59,6 +157,28 @@ pub struct MeshRecord {
     /// diff uses `(id, update_id)` as the identity tuple; a record at the
     /// same `update_id` is a no-op.
     pub update_id: Uuid,
+    /// Durable event sequence of the operation that wrote this revision.
+    /// Revision ids derived from a bus key are UUIDv5 and carry NO time
+    /// ordering, so a durable replay must be ordered by its sequence instead
+    /// of by `update_id`. Legacy/local records leave this `None`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bus_seq: Option<u64>,
+    /// The outbox generation that produced `bus_seq`. A sequence is only
+    /// comparable with another sequence from the same generation: a recreated
+    /// outbox restarts at 1, and two nodes' outboxes are independent counters.
+    /// `None` for records written before this field existed; those fall back to
+    /// the previous global-sequence comparison.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bus_generation: Option<u64>,
+    /// Per-origin applied watermarks, keyed by `bus_generation`: what each
+    /// outbox generation has already delivered to this record. Preserved
+    /// across origin changes so an intervened replay (an older pending event
+    /// retried after a newer event from another generation landed) is
+    /// recognised instead of overwriting the newer state. Like
+    /// `bus_generation`, it is covered by the signature: a tampered watermark
+    /// fails verification.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub applied_origins: BTreeMap<u64, AppliedOrigin>,
     /// The mesh epoch when this record was first published. Two gates compare
     /// it against the mesh manifest's current epoch: `import::epoch_gate`
     /// refuses to *replay* a record born in an older epoch, and the
@@ -67,6 +187,20 @@ pub struct MeshRecord {
     pub origin_mesh_epoch: u32,
     /// Local trust flag. Mirrors the spec's trust model.
     pub trust: super::manifest::Trust,
+    /// Version of the signing scheme the signature below was produced under.
+    ///
+    /// `Some(2)` = the whole-record canonical-JSON payload, which includes
+    /// the ordering metadata (`bus_generation`, `applied_origins`). It is
+    /// stamped by every signature current code produces, and it is itself
+    /// covered by the payload: a v2 record whose ordering fields were stripped
+    /// no longer verifies, so it cannot be downgraded to the v1 scheme (J2).
+    ///
+    /// `None` / `Some(1)` = a legacy record. Its signature may be the v1
+    /// canonical-JSON payload (ordering metadata excluded) or the RDF-only
+    /// payload; both are accepted only as legacy verification outcomes, and
+    /// any ordering metadata they carry is unauthenticated.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signature_scheme: Option<u8>,
     /// Optional Ed25519 signature.
     ///
     /// Records signed by current code carry a signature over the
@@ -150,6 +284,7 @@ pub struct Relationship {
 impl LifecycleState {
     /// Returns true iff `self -> next` is an allowed transition per the spec
     /// §"Lifecycle state machine" rules. Delegates to the pure kernel function.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn can_transition_to(self, next: LifecycleState) -> bool {
         let self_kernel = self.to_kernel();
         let next_kernel = next.to_kernel();
@@ -159,6 +294,7 @@ impl LifecycleState {
     /// Returns true iff this state is terminal (no further forward
     /// transitions allowed except tombstoning, which is the only escape).
     /// Delegates to the pure kernel function.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn is_terminal(self) -> bool {
         crate::formal_kernel::lifecycle_is_terminal(self.to_kernel())
     }
@@ -200,13 +336,42 @@ mod tests {
 
             relationships: vec![],
             update_id: Uuid::nil(),
+            bus_seq: None,
+            bus_generation: None,
+            applied_origins: BTreeMap::new(),
             origin_mesh_epoch: 1,
             trust: super::super::manifest::Trust::Trusted,
             signature: None,
             signer_did: None,
             public_key: None,
+            signature_scheme: None,
             patch: None,
         }
+    }
+
+    /// F0139/K5: a legacy aggregate (no per-origin attribution) must not
+    /// suppress a new origin's first delivery. `for_origin` returns None so
+    /// callers cannot mistake the unattributed aggregate for that origin's
+    /// history; `legacy_aggregate` exposes the aggregate explicitly.
+    #[test]
+    fn legacy_aggregate_does_not_impersonate_a_new_origin() {
+        let legacy = AppliedOrigin::new(42, 1_700_000_000);
+        assert!(
+            legacy.for_origin("node-a").is_none(),
+            "legacy aggregate must not suppress a new origin's first delivery"
+        );
+        let agg = legacy.legacy_aggregate().expect("legacy aggregate present");
+        assert_eq!(agg.seq, 42);
+        assert_eq!(agg.at, 1_700_000_000);
+
+        let mut attributed = AppliedOrigin::new(42, 1_700_000_000);
+        attributed.record("node-a", 7, 1_700_000_100);
+        assert!(attributed.for_origin("node-a").is_some());
+        assert!(attributed.for_origin("node-b").is_none());
+        assert!(
+            attributed.legacy_aggregate().is_none(),
+            "attributed watermark must not expose a legacy aggregate"
+        );
     }
 
     #[test]

@@ -1,7 +1,11 @@
 pub mod ladybug;
+pub mod ontology_catalog;
 pub(crate) mod wal_accounting;
 pub(crate) mod wal_header;
 
-pub use self::ladybug::{
-    expansion_slot_limit, reserve_normative_and_expansion_slots, LadybugStore,
-};
+/// Compile-only probe of the `crate::store::ladybug` surface, from outside
+/// that module so privacy and the re-exports are what it checks.
+#[cfg(test)]
+mod ladybug_api_probe;
+
+pub use self::ladybug::{reserve_normative_and_expansion_slots, LadybugStore};
