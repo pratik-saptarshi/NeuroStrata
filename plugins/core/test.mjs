@@ -14014,7 +14014,7 @@ describe('working-set GC cycles, sweep, and rendering', () => {
       status: overBudget
     })
     assert.ok(Buffer.byteLength(rendered.text) <= 4096)
-    const m = rendered.text.match(/ \[([^\]]+)\] \| Epoch:/)
+    const m = rendered.text.match(/ \[([^\]\n]{1,64})\] \| Epoch:/)
     assert.ok(m, `status bracket not found: ${rendered.text.slice(0, 240)}`)
     assert.ok(
       Buffer.byteLength(m[1]) <= 32,
