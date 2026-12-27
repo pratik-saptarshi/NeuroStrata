@@ -1,0 +1,6 @@
+{
+  "cliHookRunner": "plugins/codex/cli-hook.mjs",
+  "entry": "plugins/codex/dist/index.js",
+  "id": "neurostrata-codex",
+  "namespace": "NeuroStrata"
+}

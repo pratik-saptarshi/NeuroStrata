@@ -1,0 +1,26 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "NeuroStrata project root marker",
+  "description": "The file .NeuroStrata/config.json. The folder that holds it is a NeuroStrata project root. NeuroStrata checks the same rules in code (src/root_marker.rs); this schema documents them and is not loaded at runtime.",
+  "type": "object",
+  "required": ["version", "namespace"],
+  "properties": {
+    "version": {
+      "description": "File format version. A file with any other version is treated as unreadable.",
+      "type": "integer",
+      "const": 1
+    },
+    "namespace": {
+      "description": "The NeuroStrata namespace this project uses. 1-64 characters from A-Z a-z 0-9 . _ -, must not start with '.', and never contains ':'.",
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 64,
+      "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.-]*$"
+    },
+    "source_id": {
+      "description": "Optional source identifier. Recorded only.",
+      "type": "string"
+    }
+  },
+  "additionalProperties": true
+}

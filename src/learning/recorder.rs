@@ -102,7 +102,8 @@ mod tests {
     fn observation_jsonl_append_write_atomic() {
         // Append-only atomicity: two records must land on separate lines even if
         // we close and reopen before the second flush completes.
-        let tmpdir = std::env::temp_dir().join("ns_learn_test");
+        let dir = tempfile::tempdir().expect("temp dir");
+        let tmpdir = dir.path().join("first");
         std::fs::create_dir_all(&tmpdir).unwrap();
         let rec =
             futures::executor::block_on(LearningRecorder::open(tmpdir.clone(), None)).unwrap();
@@ -118,6 +119,7 @@ mod tests {
             result_memory_id: Some("mid-1".into()),
             input_payload_hash: PayloadHash("sha256:abc123".into()),
             candidates: vec![],
+            pair_features: None,
             embedder_id: "e".into(),
             embedder_dimensions: 4,
             selected_provider: "auto".into(),
@@ -130,7 +132,7 @@ mod tests {
         block_on(rec.record_observation(&v1)).unwrap();
         // Reopen separately to ensure append semantics, no pre-existing data
         // from previous test runs.
-        let tmpdir2 = std::env::temp_dir().join("ns_learn_test_2");
+        let tmpdir2 = dir.path().join("reopened");
         std::fs::create_dir_all(&tmpdir2).unwrap();
         let rec2 = block_on(LearningRecorder::open(tmpdir2.clone(), None)).unwrap();
         let v2 = DecisionObservation {
@@ -145,6 +147,7 @@ mod tests {
             result_memory_id: Some("mid-2".into()),
             input_payload_hash: PayloadHash("sha256:def456".into()),
             candidates: vec![],
+            pair_features: None,
             embedder_id: "e".into(),
             embedder_dimensions: 4,
             selected_provider: "auto".into(),

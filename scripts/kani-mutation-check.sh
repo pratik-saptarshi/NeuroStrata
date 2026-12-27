@@ -36,6 +36,15 @@ export PATH="$KANI_DIR:$PATH"
 work="$(mktemp -d "${TMPDIR:-/tmp}/kani-mutants.XXXXXX")"
 trap 'rm -rf "$work"' EXIT
 
+# The kernel includes the generated OWL 2 RL rule table and shell classifier
+# by relative path; each mutant copy lives in $work, so keep them beside it.
+if [ -f "$ROOT/src/owl2rl_kernel_rules_generated.rs" ]; then
+    cp "$ROOT/src/owl2rl_kernel_rules_generated.rs" "$work/"
+fi
+if [ -f "$ROOT/src/formal_kernel_shell.rs" ]; then
+    cp "$ROOT/src/formal_kernel_shell.rs" "$work/"
+fi
+
 failures=0
 
 check() {
@@ -86,6 +95,15 @@ check digest-order proof_evaluate_connector_post_gate_total \
 # H: swap the epoch decisions for older and newer candidates.
 check epoch-swap proof_epoch_gate_total \
     's/KernelEpochDecision::QuarantineOld\s*\} else \{\s*KernelEpochDecision::RefuseFuture/KernelEpochDecision::RefuseFuture\n    } else {\n        KernelEpochDecision::QuarantineOld/'
+
+# I: break working-set eviction (allow Immortal tier to demote).
+check ws-eviction proof_evaluate_working_set_eviction_total \
+    's/WorkingSetTier::Immortal => GcAction::RetainFull,/WorkingSetTier::Immortal => GcAction::DemoteToStub,/'
+
+# J: break quantized stride folding (frontier no longer steps on stride
+# boundaries, so the KV-cache prefix mutates every turn).
+check ws-stride proof_evaluate_working_set_stride_fold_contract \
+    's{\(foldable / stride\) \* stride}{foldable}'
 
 if [ "$failures" -ne 0 ]; then
     echo "kani mutation check: $failures failure(s)" >&2

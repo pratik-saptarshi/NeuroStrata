@@ -751,11 +751,15 @@ mod tests {
             rdf: None,
             relationships: vec![],
             update_id: Uuid::new_v4(),
+            bus_seq: None,
+            bus_generation: None,
+            applied_origins: Default::default(),
             origin_mesh_epoch: 1,
             trust: Trust::Trusted,
             signature: None,
             signer_did: Some(did_a.clone()),
             public_key: None,
+            signature_scheme: None,
             patch: None,
         };
         // 1. Egress TaskDelta is rejected per repository sovereignty boundary
@@ -1188,12 +1192,16 @@ mod tests {
             metadata: serde_json::json!({ "eligibility": "shareable" }),
             rdf: None,
             relationships: vec![],
+            bus_seq: None,
+            bus_generation: None,
+            applied_origins: Default::default(),
             update_id,
             origin_mesh_epoch: 1,
             trust: Trust::Trusted,
             signature: None,
             signer_did: Some(expected_did.clone()),
             public_key: None,
+            signature_scheme: None,
             patch: None,
         };
         let rec_active = base_record(LifecycleState::Active, Uuid::new_v4());
@@ -1305,6 +1313,9 @@ mod tests {
                     },
                     content,
                     metadata: serde_json::json!({ "eligibility": "shareable" }),
+                    bus_seq: None,
+                    bus_generation: None,
+                    applied_origins: Default::default(),
                     rdf: None,
                     relationships: vec![],
                     update_id,
@@ -1313,6 +1324,7 @@ mod tests {
                     signature: None,
                     signer_did: Some(did_a.clone()),
                     public_key: None,
+                    signature_scheme: None,
                     patch: None,
                 }
             };

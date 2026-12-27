@@ -44,8 +44,13 @@ change — `list`/`get`/`upsert` suffice at task volume (hundreds, not millions)
         "created_at": "2026-10-08T10:00:00Z",
         "updated_at": "2026-10-08T10:12:00Z",
         "history": [
-          {"from": "open", "to": "in_progress", "at": "2026-10-08T10:12:00Z",
-           "by": "opencode", "note": "claim"}
+          {
+            "from": "open",
+            "to": "in_progress",
+            "at": "2026-10-08T10:12:00Z",
+            "by": "opencode",
+            "note": "claim"
+          }
         ]
       }
     }
@@ -62,7 +67,7 @@ change — `list`/`get`/`upsert` suffice at task volume (hundreds, not millions)
 - **status**: `open | in_progress | blocked | done`. Four states, one terminal.
   "Canceled" is `done` with `close_reason` — a fifth state buys nothing.
 - **priority**: 0–4, matching beads' P0–P4.
-- **history**: append-only transition log. This *is* Tier-3 task memory — the
+- **history**: append-only transition log. This _is_ Tier-3 task memory — the
   Breath prompt commits state here via `task_update(note=...)`, not to a
   separate log.
 - **blocked_by**: plain id list in metadata, not graph edges. Task graphs are
@@ -71,7 +76,7 @@ change — `list`/`get`/`upsert` suffice at task volume (hundreds, not millions)
 
 ### 1.2 Extraction edge
 
-The Lock 2 mechanism is a graph edge, declared in the *memory's* metadata and
+The Lock 2 mechanism is a graph edge, declared in the _memory's_ metadata and
 materialized by the existing `edge_specs` write path:
 
 ```json
@@ -157,52 +162,102 @@ async fn handle_task_setup(args: Value, emb: Arc<dyn Embedder>, store: Arc<dyn V
 ### 3.2 JSON schemas
 
 **neurostrata_task_create**
+
 ```json
-{ "name": "neurostrata_task_create",
+{
+  "name": "neurostrata_task_create",
   "description": "Create a tracked unit of work. Zero-Action Start: no file edits before a task exists and is claimed.",
-  "inputSchema": { "type": "object", "properties": {
-    "namespace":  { "type": "string" },
-    "title":      { "type": "string" },
-    "description":{ "type": "string" },
-    "task_type":  { "type": "string", "enum": ["task","bug","feature","epic"], "default": "task" },
-    "priority":   { "type": "integer", "minimum": 0, "maximum": 4, "default": 2 },
-    "labels":     { "type": "array", "items": { "type": "string" } },
-    "parent_id":  { "type": "string", "description": "Parent task id (epic decomposition). Writes a CONTAINS edge." },
-    "blocked_by": { "type": "array", "items": { "type": "string" } }
-  }, "required": ["namespace","title"] } }
+  "inputSchema": {
+    "type": "object",
+    "properties": {
+      "namespace": { "type": "string" },
+      "title": { "type": "string" },
+      "description": { "type": "string" },
+      "task_type": {
+        "type": "string",
+        "enum": ["task", "bug", "feature", "epic"],
+        "default": "task"
+      },
+      "priority": {
+        "type": "integer",
+        "minimum": 0,
+        "maximum": 4,
+        "default": 2
+      },
+      "labels": { "type": "array", "items": { "type": "string" } },
+      "parent_id": {
+        "type": "string",
+        "description": "Parent task id (epic decomposition). Writes a CONTAINS edge."
+      },
+      "blocked_by": { "type": "array", "items": { "type": "string" } }
+    },
+    "required": ["namespace", "title"]
+  }
+}
 ```
 
-**neurostrata_task_claim** — `{id, namespace, assignee, session_id}` →
-transition open→in_progress. Error if claimed by another live session. A
-successful claim records the caller's current Git branch and canonical worktree
-path for strict-gate scoping (§5.3).
+**neurostrata_task_claim** — `{id, namespace, assignee, session_id, agent_id?,
+takeover?, reason?, holder_session_id?}` → transition open→in_progress. Error if
+claimed by another live session, unless `takeover: true` with a `reason` and the
+holder's `holder_session_id` (§5.3.1). A successful
+claim records the caller's current Git branch and canonical worktree path for
+strict-gate scoping (§5.3).
 
 **neurostrata_task_update**
+
 ```json
-{ "properties": {
-    "id": {"type":"string"}, "namespace": {"type":"string"},
-    "title": {"type":"string","maxLength":200,"description":"New title. Rewrites content, re-embeds, appends 'renamed: old -> new' to history."},
-    "status": {"type":"string","enum":["open","in_progress","blocked"]},
-    "note": {"type":"string","description":"Appended to history. The Breath prompt lands here."},
-    "priority": {"type":"integer"}, "assignee": {"type":"string"},
-    "add_labels": {"type":"array","items":{"type":"string"}},
-    "blocked_by": {"type":"array","items":{"type":"string"}}
-  }, "required": ["id","namespace"] }
+{
+  "properties": {
+    "id": { "type": "string" },
+    "namespace": { "type": "string" },
+    "title": {
+      "type": "string",
+      "maxLength": 200,
+      "description": "New title. Rewrites content, re-embeds, appends 'renamed: old -> new' to history."
+    },
+    "status": { "type": "string", "enum": ["open", "in_progress", "blocked"] },
+    "note": {
+      "type": "string",
+      "description": "Appended to history. The Breath prompt lands here."
+    },
+    "priority": { "type": "integer" },
+    "assignee": { "type": "string" },
+    "add_labels": { "type": "array", "items": { "type": "string" } },
+    "blocked_by": { "type": "array", "items": { "type": "string" } }
+  },
+  "required": ["id", "namespace"]
+}
 ```
-`status:"done"` here ⇒ hard error: *"done is reachable only via
-neurostrata_task_complete, which requires memory extraction (Lock 2)."*
+
+`status:"done"` here ⇒ hard error: _"done is reachable only via
+neurostrata_task_complete, which requires memory extraction (Lock 2)."_
 
 **neurostrata_task_list**
+
 ```json
-{ "properties": {
-    "namespace": {"type":"string"},
-    "status": {"type":"string","enum":["open","in_progress","blocked","done"]},
-    "assignee": {"type":"string"},
-    "ready": {"type":"boolean","description":"open AND not retired AND all blocked_by tasks are done. A retired blocker counts as done -- it is history -- unless the row at the end of its supersession chain still carries the work. This is `bd ready`."},
-    "include_done": {"type":"boolean","default":false},
-    "include_retired": {"type":"boolean","default":false,"description":"Include retired rows (superseded or expired). They come back labelled retired:true -- history, not work."}
-  }, "required": ["namespace"] }
+{
+  "properties": {
+    "namespace": { "type": "string" },
+    "status": {
+      "type": "string",
+      "enum": ["open", "in_progress", "blocked", "done"]
+    },
+    "assignee": { "type": "string" },
+    "ready": {
+      "type": "boolean",
+      "description": "open AND not retired AND all blocked_by tasks are done. A retired blocker counts as done -- it is history -- unless the row at the end of its supersession chain still carries the work. This is `bd ready`."
+    },
+    "include_done": { "type": "boolean", "default": false },
+    "include_retired": {
+      "type": "boolean",
+      "default": false,
+      "description": "Include retired rows (superseded or expired). They come back labelled retired:true -- history, not work."
+    }
+  },
+  "required": ["namespace"]
+}
 ```
+
 Kills a separate `task_ready` tool: one filter flag instead.
 
 Retired rows are hidden from the default listing, exactly as the gate does not
@@ -211,22 +266,35 @@ a retired row is history. `include_retired: true` shows them for the audit,
 labelled `retired: true`, so nobody reads a superseded claim as live work.
 
 **neurostrata_task_complete** (Q2 — the Lock 2 enforcement point)
+
 ```json
-{ "properties": {
-    "id": {"type":"string"}, "namespace": {"type":"string"},
-    "reason": {"type":"string"},
-    "memory": { "type": "object", "description": "Extraction written inline, atomically with completion.",
+{
+  "properties": {
+    "id": { "type": "string" },
+    "namespace": { "type": "string" },
+    "reason": { "type": "string" },
+    "memory": {
+      "type": "object",
+      "description": "Extraction written inline, atomically with completion.",
       "properties": {
-        "content": {"type":"string"},
-        "memory_type": {"type":"string","default":"fact"},
-        "locations": {"type":"array","items":{"type":"object"}}
-      }, "required": ["content"] },
-    "link_memory_id": {"type":"string","description":"Id of an already-written memory to bind via EXTRACTED_FROM."}
-  }, "required": ["id","namespace"] }
+        "content": { "type": "string" },
+        "memory_type": { "type": "string", "default": "fact" },
+        "locations": { "type": "array", "items": { "type": "object" } }
+      },
+      "required": ["content"]
+    },
+    "link_memory_id": {
+      "type": "string",
+      "description": "Id of an already-written memory to bind via EXTRACTED_FROM."
+    }
+  },
+  "required": ["id", "namespace"]
+}
 ```
 
 Success requires **at least one inbound EXTRACTED_FROM edge after the call**,
 achieved three ways, checked in order:
+
 1. Edge already exists (memory written earlier with `extracted_from: [id]`).
 2. `link_memory_id` given → handler fetches that memory, appends
    `extracted_from: [id]` to its metadata, re-upserts with its existing vector
@@ -250,54 +318,107 @@ Success returns `{task, extracted_memory_ids, transition}` as JSON text.
 unextracted_done[], counts}`. Same engine as the git gate (§5), non-blocking.
 
 **neurostrata_bootstrap** (Q3 — new project, MCP-as-instructor)
+
 ```json
-{ "properties": { "namespace": {"type":"string"}, "project_root": {"type":"string"},
-                  "project_description": {"type":"string"} },
-  "required": ["namespace","project_root"] }
+{
+  "properties": {
+    "namespace": { "type": "string" },
+    "project_root": { "type": "string" },
+    "project_description": { "type": "string" }
+  },
+  "required": ["namespace", "project_root"]
+}
 ```
+
 Returns (text JSON the agent executes):
+
 ```json
 {
   "namespace": "MyProj",
   "files": [
-    {"path": "AGENTS.md", "overwrite": false, "content": "<template incl. task rules>"},
-    {"path": ".NeuroStrata/docs/.gitkeep", "overwrite": false, "content": ""}
+    {
+      "path": "AGENTS.md",
+      "overwrite": false,
+      "content": "<template incl. task rules>"
+    },
+    { "path": ".NeuroStrata/docs/.gitkeep", "overwrite": false, "content": "" }
   ],
-  "first_task": {"id": "myproj-a1b2", "title": "Ingest codebase AST and write 3 initial architectural rules"},
-  "hooks": {"install_command": "neurostrata-mcp hooks install"},
+  "first_task": {
+    "id": "myproj-a1b2",
+    "title": "Ingest codebase AST and write 3 initial architectural rules"
+  },
+  "hooks": { "install_command": "neurostrata-mcp hooks install" },
   "instructions": [
-    {"step": 1, "action": "write_file", "path": "AGENTS.md"},
-    {"step": 2, "action": "run", "cmd": "neurostrata-mcp hooks install"},
-    {"step": 3, "action": "call_tool", "tool": "neurostrata_task_claim",
-     "params": {"id": "myproj-a1b2"}},
-    {"step": 4, "action": "call_tool", "tool": "neurostrata_ingest_directory"}
+    { "step": 1, "action": "write_file", "path": "AGENTS.md" },
+    { "step": 2, "action": "run", "cmd": "neurostrata-mcp hooks install" },
+    {
+      "step": 3,
+      "action": "call_tool",
+      "tool": "neurostrata_task_claim",
+      "params": { "id": "myproj-a1b2" }
+    },
+    { "step": 4, "action": "call_tool", "tool": "neurostrata_ingest_directory" }
   ],
   "rule": "Zero-Action Start is now active: no file edits without a claimed task."
 }
 ```
+
 `first_task` is created server-side by the call — the instructor leaves
 concrete work, not advice.
 
 **neurostrata_task_setup** (Q3/Q6 — existing project)
-```json
-{ "properties": { "namespace": {"type":"string"}, "project_root": {"type":"string"} },
-  "required": ["namespace","project_root"] }
-```
-Server scans (git remote, package manifests, CI configs, `.beads/`, existing
-hooks, AGENTS.md) and returns:
+
 ```json
 {
-  "detected": {"git_remote": "github:me/proj", "languages": ["rust"],
-               "ci": ["github-actions"], "agents_md": true,
-               "beads_dir": true, "existing_hooks": ["pre-push"]},
-  "suggested_rules": [{"content": "...", "memory_type": "rule", "rationale": "detected cargo workspace"}],
-  "conflicts": [{"kind": "legacy_hook", "path": ".git/hooks/pre-push",
-                 "resolution": "neurostrata-mcp hooks install --force replaces it"}],
-  "tasks_created": [{"id": "proj-c3d4", "title": "Migrate 12 beads issues",
-                     "metadata_hint": "run: neurostrata-mcp task import proj --from-beads .beads/beads.jsonl"}],
-  "instructions": [ {"step": 1, "action": "run", "cmd": "neurostrata-mcp task import ..."}, "..." ]
+  "properties": {
+    "namespace": { "type": "string" },
+    "project_root": { "type": "string" }
+  },
+  "required": ["namespace", "project_root"]
 }
 ```
+
+Server scans (git remote, package manifests, CI configs, `.beads/`, existing
+hooks, AGENTS.md) and returns:
+
+```json
+{
+  "detected": {
+    "git_remote": "github:me/proj",
+    "languages": ["rust"],
+    "ci": ["github-actions"],
+    "agents_md": true,
+    "beads_dir": true,
+    "existing_hooks": ["pre-push"]
+  },
+  "suggested_rules": [
+    {
+      "content": "...",
+      "memory_type": "rule",
+      "rationale": "detected cargo workspace"
+    }
+  ],
+  "conflicts": [
+    {
+      "kind": "legacy_hook",
+      "path": ".git/hooks/pre-push",
+      "resolution": "neurostrata-mcp hooks install --force replaces it"
+    }
+  ],
+  "tasks_created": [
+    {
+      "id": "proj-c3d4",
+      "title": "Migrate 12 beads issues",
+      "metadata_hint": "run: neurostrata-mcp task import proj --from-beads .beads/beads.jsonl"
+    }
+  ],
+  "instructions": [
+    { "step": 1, "action": "run", "cmd": "neurostrata-mcp task import ..." },
+    "..."
+  ]
+}
+```
+
 Setup never writes repo files itself — it returns instructions and creates
 tasks. Repo mutation happens through one explicit CLI (`hooks install`) or the
 agent. Keeps the MCP surface side-effect-light and auditable.
@@ -328,6 +449,7 @@ neurostrata-mcp hooks install [--force]            # writes .git/hooks/pre-push
 ```
 
 `task gate` mirrors the `Backup` dispatch in `main.rs`:
+
 1. `probe_daemon()` responsive → `POST /tasks/gate`, print verdict, exit by it.
    ~10 ms, no DB open, no lock fight with the daemon (which is the single
    writer — direct open while the daemon runs is already refused elsewhere).
@@ -372,6 +494,7 @@ exit 0   # 0 and 2 both pass here unless --strict flips 2 to blocking
 ### 5.3 Gate rules (`src/task/gate.rs`, shared engine)
 
 Violation iff:
+
 1. A strict caller-supplied branch/worktree scope matches an unfinished
    `in_progress` claim's branch or canonical worktree. Matching either identity
    blocks: a branch joins its worktrees, while the path also covers detached
@@ -414,7 +537,7 @@ by the live row at the end of its chain).
 **A lesson belongs to the work, not to one row id.** The row that replaced a
 finished task is the same work under a new id, so the lesson extracted from
 the old id discharges the successor too: `extracted_from` may name any id in
-the task's lineage (the row itself, then the rows it replaced). A *retired*
+the task's lineage (the row itself, then the rows it replaced). A _retired_
 lesson discharges nothing — the store hides it from search, and the gate
 refuses to forgive it: the store hides; the gate refuses to forgive.
 
@@ -436,6 +559,111 @@ a claim. The release is an explicit act: `neurostrata_task_update` with
 Open` unclaim edge), and the supersede reply names the successor id and that
 call, so the claim is released deliberately rather than by accident.
 
+### 5.3.1 The claim object
+
+A claim is one structured object at `metadata.task.claim`, written by
+`task_claim` and kept by `task_update` and `task_complete`
+(`src/task/claim.rs`). Its fields:
+
+| Field        | Meaning                                                                                                                                           |
+| ------------ | ------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `holder`     | `session_id`, plus `agent_id` when a subagent holds it                                                                                            |
+| `worktree`   | worktree the claim was taken in                                                                                                                   |
+| `branch`     | branch the claim was taken on                                                                                                                     |
+| `claimed_at` | when this holder took the task                                                                                                                    |
+| `seen_at`    | the holder's own last call                                                                                                                        |
+| `ended`      | absent while held; else `reason` (`released`, `completed`, `stale`, `taken_over`, `handed_over`, `session_ended`), `at`, and `by`/`note` when set |
+| `history`    | earlier holders, oldest first, each with `holder`, `claimed_at` and how it `ended`                                                                |
+
+**Liveness.** A claim is live when its holder's own `seen_at` is younger than
+`gate::STALE_AFTER_SECS` (3600 s). The holder's own calls renew `seen_at`,
+at most once per 300 s (`SEEN_AT_REFRESH_SECS`): `task_claim`, `task_update`
+and `task_complete`, and every call the daemon credits to the holder's task
+(a lookup, `get_snapshot`, the edit guard, a tool receipt). A note from
+another session never renews it.
+
+**Legacy rows.** A row with only the old fields reads as a claim with unknown
+`claimed_at` and `seen_at`. It is judged by the task's `updated_at` and the
+holder's calls do not renew it. Holder checks do not apply to it until it is
+claimed again.
+
+**Callers with no session id** write the old fields only, as before:
+`task_claim` still refuses an absent or empty `session_id` and treats
+`"unknown"` as none; `task_update` and `task_complete` treat absent, empty
+and `"unknown"` as none. Their claim is judged by the same liveness as any
+other (a claim object's `seen_at`), and a claim object already on the row
+stays as the record of earlier holders; a live one is ended as taken over.
+
+**Decisions.** Whether a claim call takes, renews, revives, hands over or
+refuses is one pure function of
+the caller's relation to the holder (holder, other, none; a caller is the
+holder when the session ids match, whatever the agent id) and the claim's
+state (live, stale, ended). It lives in `src/formal_kernel.rs`
+(`evaluate_claim_decision`), with Lean theorems in
+`proofs/NeuroStrata/TaskClaim.lean` and one parity row per branch in
+`tests/lean_parity_test.rs`. The holder's own session revives a claim its own
+session end closed (`ReviveOwnEnded`), unless another session has claimed the
+task since; any call it makes that the daemon credits to the task revives it
+too. Another session's live claim is refused until it goes stale or the
+holder releases it, unless the caller asks for an explicit takeover
+(`takeover: true`), gives a `reason` and names the session it replaces
+(`holder_session_id`); a takeover without a reason is refused, and so is one
+naming a session that no longer holds the claim, so a late or retried takeover
+never evicts the session that took it since (`ExplicitTakeover`,
+`RefuseTakeoverWithoutReason`, `RefuseTakeoverHolderChanged`). Agents take
+over only on the owner's word: the takeover is for a holder that vanished
+without an end signal, not for hurrying a busy one.
+
+**Holder checks.** While the task is in progress and its claim object is live,
+only the holder's session (any agent id) may change the task's status through
+`task_update` or complete it (`may_change_status` in the kernel; `TaskClaim.lean`
+and the parity rows prove the holder rule only, while the status→state forcing
+lives in `task::claim::refuse_non_holder` outside the verified surface). The
+refusal names the holder,
+when it was last seen, and both ways forward. Notes and other field changes
+stay open to every session. A legacy claim (no claim object) and a claim that
+is not live are not checked. A caller with no session id is not exempt: the
+adapter resolves no session against a holder to the `Other` relation, so the
+kernel refuses it while the claim is live. This finishes R04 of the
+2026-10-24 deep-dive verdict.
+
+**How a claim ends.** Release ends it `released`. Completion ends it
+`completed`; a done row keeps the old fields as before. A takeover of a stale
+holder archives that holder in `history` as `stale`; an explicit takeover
+archives it as `taken_over`, with `by` naming the new holder and `note` the
+reason. A session's end ends its claims `session_ended`, and a handover ends
+them `handed_over`.
+
+**Session end and handover.** The harness plugins report a session's start,
+end and compaction to `POST /session/event` (`src/task/session_events.rs`).
+End writes a handoff note on each task the session holds (status, an excerpt
+of the last assistant message, the paths the session looked up) and ends its
+claims; compaction writes the note and keeps the claims. The looked-up paths
+are whitespace-free and path-shaped only: a spaced path is omitted on purpose
+so the single-line label cannot carry planted prose, and stays available in
+the originating tool result and the raw session record. A start that names
+the session it replaces (`replaces`; on `/clear` the plugin can tell) moves
+that session's claims in the folder to the new session, keeping the agent id.
+A claim the old session's own end closed moves only within
+`HANDOVER_GRACE_SECS` (60 s) of that end (`handover_allowed` in
+`src/formal_kernel.rs`, with its Lean theorems); a claim another session has
+taken since, or one ended another way, never moves. Codex ends the old
+session only after the next prompt, so its start carries `replaced_ended`
+and the daemon writes the old session's handoff before the handover.
+
+**Which task a call counts toward.** A call counts toward a task its session
+holds: first a claim in the caller's folder, then one anywhere; within each,
+a subagent's own claim before its session's, and the latest claim on a tie.
+A session that holds nothing gets no task: there is no folder-wide fallback,
+because the handover gives a session after `/clear` its predecessor's
+claims.
+
+**Compatibility copy.** `assignee`, `session_id`, `branch` and `worktree` on
+`metadata.task` remain only for the push gate and older readers. They are a
+copy of the claim, read and written only in `src/task/claim.rs`; the
+AST/source tripwire test `the_compatibility_fields_are_touched_only_in_claim_rs`
+guards it (a heuristic scan over `src/` with an allow-list, not a proof).
+
 The counts describe the namespace's task rows, retired ones included and
 counted apart in `counts.retired`; the violations describe the live ones.
 
@@ -452,7 +680,7 @@ directory timestamp.
 Consequences, not documentation:
 
 1. **Snapshot injection.** `handle_get_snapshot` prepends claimed/ready tasks
-   and the line *"Zero-Action Start: claim or create a task before editing."*
+   and the line _"Zero-Action Start: claim or create a task before editing."_
    Every session starts inside the task system because the mandatory pre-flight
    tool carries it. No new tool call required of the agent.
 2. **The done funnel** (§2): `done` unreachable except through extraction.
@@ -461,7 +689,7 @@ Consequences, not documentation:
    the task — duplicate work fails loudly at claim time, not at merge time.
 5. **Breath prompt lands on the task:** `task_update(note=...)` appends
    history; Tier-3 state is the task record, so mid-task recovery is `task_list`
-   + `get`, not log archaeology.
+   - `get`, not log archaeology.
 6. **Future shim point (core stays agnostic):** `guard` may query the gate
    verdict to refuse file writes with no claimed task. Core exposes the verdict;
    `plugins/<client>/` decides to enforce. Not in v1.
@@ -493,8 +721,8 @@ enforcement). Idempotency key: `bead_id`; re-runs skip. After import,
 3. If `beads_dir` detected: agent runs the §7 import (task created for it).
 4. Agent writes suggested rules via `neurostrata_add_memory` (each is a task
    if there are >3 — otherwise just do it).
-5. `neurostrata_task_complete` on the setup tasks — which *forces the first
-   extractions*, seeding the memory graph from the migration itself.
+5. `neurostrata_task_complete` on the setup tasks — which _forces the first
+   extractions_, seeding the memory graph from the migration itself.
 6. First push runs the gate. System is live.
 
 ## 9. Rejected Alternatives (one line each)

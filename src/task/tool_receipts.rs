@@ -715,6 +715,26 @@ pub fn build_dispatch_receipt(
     )
 }
 
+/// A file-touch `context_plan` reply as the `memories_for_file` reply its
+/// receipt reads: the memories sent whole, across the files. `None` when no
+/// file was looked up (a control call, a refusal, every lookup failed), so
+/// such a call records nothing.
+pub fn file_touch_receipt_text(reply: &str) -> Option<String> {
+    let v: Value = serde_json::from_str(reply).ok()?;
+    let files = v.get("files")?.as_array()?;
+    if !files.iter().any(|f| f.get("error").is_none()) {
+        return None;
+    }
+    let memories: Vec<Value> = files
+        .iter()
+        .filter_map(|f| f.get("memories").and_then(Value::as_array))
+        .flatten()
+        .filter_map(|m| m.get("id").cloned())
+        .map(|id| json!({ "id": id }))
+        .collect();
+    Some(json!({ "memories": memories }).to_string())
+}
+
 /// For `neurostrata_taxonomy` dispatch only: recover the requested operation
 /// from call args when the handler response carried no top-level `operation`
 /// (e.g. an error path). Never stores raw args — only the bounded op string.
@@ -1046,6 +1066,51 @@ mod tests {
             original,
             "quarantine copy must hold the untouched original"
         );
+    }
+
+    /// A hook rewriting the ledger holds `<ledger>.lock`; the daemon's single
+    /// mutation path must wait for it rather than rename a stale snapshot over
+    /// a receipt the hook has not seen.
+    #[test]
+    fn mutate_session_ledger_respects_an_external_hook_lock() {
+        use fs2::FileExt;
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let path = tmp.path().join(".NeuroStrata/session_queries.json");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, r#"{"namespace":"ns","queries":[],"events":[]}"#).unwrap();
+        let lock = std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .open(path.with_file_name("session_queries.json.lock"))
+            .unwrap();
+        lock.lock_exclusive().unwrap();
+
+        let (called_tx, called_rx) = mpsc::channel();
+        let (proceed_tx, proceed_rx) = mpsc::channel();
+        let ledger = path.clone();
+        let writer = std::thread::spawn(move || {
+            mutate_session_ledger(&ledger, "ns", |doc| {
+                called_tx.send(()).unwrap();
+                proceed_rx.recv().unwrap();
+                append_event(doc, json!({"event_id": "from-daemon"}));
+            });
+        });
+
+        assert!(
+            called_rx.recv_timeout(Duration::from_millis(150)).is_err(),
+            "the mutation must wait while the hook holds the ledger lock"
+        );
+        lock.unlock().unwrap();
+        called_rx
+            .recv()
+            .expect("mutation resumes after the hook releases");
+        proceed_tx.send(()).unwrap();
+        writer.join().unwrap();
+        let doc: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(doc["events"][0]["event_id"], json!("from-daemon"));
     }
 
     #[test]

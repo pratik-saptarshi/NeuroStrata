@@ -279,6 +279,13 @@ fn materialize(
     let certified = adapter
         .materialize_owl2_rl_with_proofs(base, CERT_NAMESPACE, limits.max_inferred_triples, profile)
         .map_err(|e| anyhow::anyhow!("certified materialization failed: {e}"))?;
+    if certified.truncated {
+        bail!(
+            "certified materialization incomplete: inferred budget exhausted (inferred {} triples, profile {})",
+            certified.inferred_triples.len(),
+            profile.as_str()
+        );
+    }
     if certified.inferred_triples.len() > limits.max_dataset_quads {
         bail!(
             "materialized dataset exceeded max_dataset_quads budget ({})",
@@ -314,7 +321,11 @@ fn materialize(
         base_triple_count: certified.certificate.base_triple_count,
         inferred_triple_count: certified.certificate.inferred_triple_count,
         certificate_sha256: certified.certificate.certificate_sha256,
-        rule_selection: "full_owl2_rl".to_string(),
+        rule_selection: if profile == ReasoningProfile::Rdfs {
+            "rdfs_restricted".to_string()
+        } else {
+            "full_owl2_rl".to_string()
+        },
         inference_graph: certified.inference_graph,
         rdf_star_annotations: certified.rdf_star_annotations,
     })
@@ -766,6 +777,105 @@ mod tests {
         assert!(format!("{err}").contains("materialization"), "{err}");
     }
 
+    #[tokio::test]
+    async fn truncated_certified_closure_bails_before_competency_query_execution() {
+        // #718 P1-2 / #746: truncated (budget-exhausted, partial) closure must
+        // fail the competency run before ANY query is evaluated. Production path:
+        // run_with_limits -> build_dataset -> materialize() -> adapter certifies
+        // -> materialize() bails on certified.truncated (competency.rs:282-287).
+        //
+        // Fixture: prp-fp base where the post-pass injects owl:sameAs that the
+        // upstream reasoner does not emit. We cap max_inferred_triples so the
+        // main phase fits but the post-pass exceeds the remaining budget, yielding
+        // a certified truncated result (not an InferredLimitExceeded main-phase
+        // error). The ASK is satisfiable from base triples alone, so if the bail
+        // were removed/inverted the runner would execute it and return Ok(PASS).
+        let nq = "\
+<http://ex.org/p> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <http://www.w3.org/2002/07/owl#FunctionalProperty> .
+<http://ex.org/x> <http://ex.org/p> <http://ex.org/a> .
+<http://ex.org/x> <http://ex.org/p> <http://ex.org/b> .
+";
+        let f = fixture(
+            "owl-rl",
+            nq,
+            vec![ask(
+                "base-visible",
+                "ASK { <http://ex.org/x> <http://ex.org/p> <http://ex.org/a> }",
+                true,
+            )],
+        );
+
+        let limits = Limits::default();
+        let (_ds, base) = build_dataset(nq, &limits).expect("dataset builds");
+        let full = ReasoningAdapter::new()
+            .materialize_owl2_rl_with_proofs(&base, CERT_NAMESPACE, 50_000, ReasoningProfile::OwlRl)
+            .expect("full materialization must certify");
+        assert!(!full.truncated, "unbounded run must not truncate");
+
+        // Find a cap that produces an end-to-end truncated certificate
+        // (Ok + truncated=true), not a main-phase InferredLimitExceeded.
+        let mut trunc_cap = None;
+        for cap in 0..=full.inferred_triples.len() {
+            match ReasoningAdapter::new().materialize_owl2_rl_with_proofs(
+                &base,
+                CERT_NAMESPACE,
+                cap,
+                ReasoningProfile::OwlRl,
+            ) {
+                Ok(out) if out.truncated => {
+                    trunc_cap = Some((cap, out.inferred_triples.len()));
+                    break;
+                }
+                Ok(_) | Err(_) => {}
+            }
+        }
+        let (cap, prefix_len) = trunc_cap.unwrap_or_else(|| {
+            let mut diag = Vec::new();
+            for cap in 0..=full.inferred_triples.len() {
+                match ReasoningAdapter::new().materialize_owl2_rl_with_proofs(
+                    &base,
+                    CERT_NAMESPACE,
+                    cap,
+                    ReasoningProfile::OwlRl,
+                ) {
+                    Ok(out) => diag.push(format!(
+                        "cap={cap} => Ok(truncated={},len={})",
+                        out.truncated,
+                        out.inferred_triples.len()
+                    )),
+                    Err(e) => diag.push(format!("cap={cap} => Err({e})")),
+                }
+            }
+            panic!(
+                "no truncation window. full_len={} diags:\n{}",
+                full.inferred_triples.len(),
+                diag.join("\n")
+            );
+        });
+        assert!(prefix_len <= cap, "truncated prefix must respect cap");
+
+        let err = run_with_limits(
+            &f,
+            &Limits {
+                max_inferred_triples: cap,
+                ..Limits::default()
+            },
+            b"inline",
+        )
+        .await
+        .unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("incomplete") && msg.contains("inferred budget exhausted"),
+            "competency must bail on truncated closure before query eval: {msg}"
+        );
+        // Discriminator: error is the materialization bail, not query execution.
+        assert!(
+            !msg.contains("base-visible") && !msg.contains("verdict"),
+            "bail must precede query evaluation/output: {msg}"
+        );
+    }
+
     // ---- I3: certified named-graph isolation + RDF-star provenance ----
     #[test]
     fn i3_materialization_isolates_inferences_and_persists_provenance() {
@@ -818,12 +928,14 @@ mod tests {
     fn i3_failed_certificate_yields_no_inferences_or_provenance() {
         use crate::rdf::reasoning::inference_graph_iri;
 
-        let mut limits = Limits::default();
-        limits.max_inferred_triples = 0;
+        let limits = Limits {
+            max_inferred_triples: 0,
+            ..Limits::default()
+        };
         let (mut dataset, base) = build_dataset(BASE_NQ, &limits).expect("dataset builds");
         assert!(materialize(ReasoningProfile::OwlRl, &base, &mut dataset, &limits).is_err());
         let inf_graph = oxrdf::GraphName::NamedNode(NamedNode::new_unchecked(
-            &inference_graph_iri(CERT_NAMESPACE),
+            inference_graph_iri(CERT_NAMESPACE).as_str(),
         ));
         assert_eq!(dataset.quads_for_graph_name(&inf_graph).count(), 0);
     }
@@ -1031,10 +1143,10 @@ mod tests {
         )])).await;
         let m = r
             .materialization
-            .expect("rdfs still materializes via full closure");
+            .expect("rdfs still materializes via the restricted closure");
         assert_eq!(m.requested_profile, "rdfs");
         assert_eq!(m.applied_profile, "rdfs");
-        assert_eq!(m.rule_selection, "full_owl2_rl");
+        assert_eq!(m.rule_selection, "rdfs_restricted");
         assert!(m.inferred_triple_count > 0);
     }
 

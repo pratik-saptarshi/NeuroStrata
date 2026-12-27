@@ -29,6 +29,22 @@ pub fn memory_vocabulary() -> &'static serde_json::Value {
     })
 }
 
+/// Namespaces beginning with this prefix belong to the internal staging
+/// machinery, not to an operator's project. They are reserved so an ingest can
+/// never treat scratch space as a destination.
+pub const INTERNAL_INGEST_STAGE_PREFIX: &str = "__neurostrata_ingest_stage__";
+
+/// Whether `namespace` is reserved for internal ingest staging.
+///
+/// Prefix matching covers both the bare staging namespace and every
+/// generation-suffixed variant the store creates from it.
+pub fn is_reserved_ingest_destination(namespace: &str) -> bool {
+    namespace
+        .trim()
+        .to_ascii_lowercase()
+        .starts_with(INTERNAL_INGEST_STAGE_PREFIX)
+}
+
 /// Represents a stored memory payload
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct MemoryPayload {
@@ -45,6 +61,13 @@ pub struct MemoryPayload {
 
 /// One row of the task ledger as the executive port sees it: the task's id and
 /// its stored payload, without the surrounding vector or evidence paths.
+///
+/// Part of the documented executive-port surface (spec §3.2.2,
+/// `docs/features-api/agent-kernel-and-data-connectors.md`). Its only in-crate
+/// consumers today are the task-store round-trip tests, so the production bin
+/// sees it as unused; the port is kept because it is the kernel's task ledger
+/// contract, not test scaffolding.
+#[allow(dead_code)]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TaskSummaryRow {
     pub id: String,
@@ -54,6 +77,13 @@ pub struct TaskSummaryRow {
 /// Read-side task ledger surface (spec §3.1). Separate from `VectorStore` so
 /// the central kernel's executive port can read tasks and count extractions
 /// without reaching into the concrete `LadybugStore`.
+///
+/// Part of the documented executive-port surface (spec §3.2.2,
+/// `docs/features-api/agent-kernel-and-data-connectors.md`). The bin has no
+/// production caller yet (the daemon exposes tasks through its task tools), and
+/// the task-store round-trip tests are the only consumers; the port stays
+/// because it is the kernel's task ledger contract, not test scaffolding.
+#[allow(dead_code)]
 #[async_trait]
 pub trait TaskStore: Send + Sync {
     /// Load one task row's payload by id, or `None` when it does not exist.
@@ -203,14 +233,109 @@ pub struct SearchEvidence {
     pub derivation: Vec<String>,
 }
 
+/// How many direct matches closest by meaning always keep a place in a hybrid
+/// result. Rank fusion gives a row found by both the meaning and the keyword
+/// list extra credit, so without this a row that is middling on both lists can
+/// push out a rule that is 1st-3rd by meaning and absent from the keyword list.
+pub const MEANING_KEPT: usize = 2;
+
+/// Derivation tag on the DirectMatch of a row that slot reservation kept for
+/// being among the `MEANING_KEPT` closest by meaning. Internal to ranking.
+pub const MEANING_TOP_DERIVATION: &str = "meaning-top";
+
+/// Derivation prefix carrying a DirectMatch's vector rank (`meaning-rank:3`),
+/// written by the Ladybug hybrid search so that every later reservation, after
+/// any filter, keeps the best-ranked rows that are still there. Internal.
+pub const MEANING_RANK_PREFIX: &str = "meaning-rank:";
+
+/// Whether a derivation only steers ranking and is left out wherever
+/// derivations are shown.
+pub fn is_ranking_derivation(d: &str) -> bool {
+    d == MEANING_TOP_DERIVATION || d.starts_with(MEANING_RANK_PREFIX)
+}
+
+/// A copy of `evidence` without ranking derivations, for replies that
+/// serialize evidence whole.
+pub fn evidence_without_ranking(
+    evidence: &Option<Vec<SearchEvidence>>,
+) -> Option<Vec<SearchEvidence>> {
+    evidence.as_ref().map(|evs| {
+        evs.iter()
+            .map(|e| {
+                let mut e = e.clone();
+                e.derivation.retain(|d| !is_ranking_derivation(d));
+                e
+            })
+            .collect()
+    })
+}
+
+/// The vector rank recorded on a result's DirectMatch, if any.
+pub fn meaning_rank(evidence: &Option<Vec<SearchEvidence>>) -> Option<usize> {
+    evidence.as_ref()?.iter().find_map(|e| {
+        (e.kind == EvidenceKind::DirectMatch)
+            .then(|| {
+                e.derivation
+                    .iter()
+                    .find_map(|d| d.strip_prefix(MEANING_RANK_PREFIX)?.parse().ok())
+            })
+            .flatten()
+    })
+}
+
+/// Moves the `MEANING_KEPT` results with the best meaning rank among those
+/// `eligible` accepts to the front, best first, keeping the order of the rest.
+/// For callers that pick a few rows of their own kind from a search page.
+pub fn put_meaning_kept_first(
+    results: &mut Vec<SearchResult>,
+    eligible: impl Fn(&SearchResult) -> bool,
+) {
+    put_best_ranked_first(results, |r| {
+        eligible(r).then(|| meaning_rank(&r.evidence)).flatten()
+    });
+}
+
+/// Moves the `MEANING_KEPT` items with the best `rank` to the front, best
+/// first, keeping the order of the rest; items without a rank stay put.
+pub fn put_best_ranked_first<T>(items: &mut Vec<T>, rank: impl Fn(&T) -> Option<usize>) {
+    let mut ranked: Vec<(usize, usize)> = items
+        .iter()
+        .enumerate()
+        .filter_map(|(i, r)| rank(r).map(|rank| (rank, i)))
+        .collect();
+    ranked.sort();
+    let front: Vec<usize> = ranked
+        .into_iter()
+        .take(MEANING_KEPT)
+        .map(|(_, i)| i)
+        .collect();
+    if front.is_empty() {
+        return;
+    }
+    let mut slots: Vec<Option<T>> = std::mem::take(items).into_iter().map(Some).collect();
+    let mut out: Vec<T> = front.iter().filter_map(|&i| slots[i].take()).collect();
+    out.extend(slots.into_iter().flatten());
+    *items = out;
+}
+
+/// Whether slot reservation kept this result for its meaning rank.
+pub fn is_meaning_top(evidence: &Option<Vec<SearchEvidence>>) -> bool {
+    evidence.as_ref().is_some_and(|evs| {
+        evs.iter().any(|e| {
+            e.kind == EvidenceKind::DirectMatch
+                && e.derivation.iter().any(|d| d == MEANING_TOP_DERIVATION)
+        })
+    })
+}
+
 /// Returns true when the evidence carries a DirectMatch — the shared
 /// predicate used by both the recall path (buffer.rs) and the search
 /// handler's access-count bump (server.rs). One definition, two callers,
 /// so they cannot drift.
 pub fn is_direct_match(evidence: &Option<Vec<SearchEvidence>>) -> bool {
-    evidence.as_ref().map_or(false, |evs| {
-        evs.iter().any(|e| e.kind == EvidenceKind::DirectMatch)
-    })
+    evidence
+        .as_ref()
+        .is_some_and(|evs| evs.iter().any(|e| e.kind == EvidenceKind::DirectMatch))
 }
 
 /// How the domain filter affected the search results.
@@ -240,13 +365,72 @@ pub struct DomainSearchOutcome {
     pub incomplete: bool,
 }
 
+/// The request one domain-filtered search carries. Borrowed so a caller keeps
+/// ownership of the vector and the domain keys, and grouped so the store port
+/// stays readable as it grows.
+#[derive(Debug)]
+pub struct DomainSearchRequest<'a> {
+    pub namespace: &'a str,
+    pub vector: Vec<f32>,
+    pub limit: usize,
+    pub include_tasks: bool,
+    pub include_archived: bool,
+    pub domains: &'a [String],
+    pub query_text: Option<&'a str>,
+    pub exact: bool,
+}
+
 /// The outcome of an in-house lexical search.
+///
+/// `incomplete` and `next_offset` were added to make bounded scans honest.
+/// This is an intentional source-breaking addition to a binary-internal type;
+/// downstream constructors and exhaustive matches must migrate to
+/// [`LexicalSearchOutcome::new`] and a wildcard arm.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct LexicalSearchOutcome {
     pub results: Vec<SearchResult>,
     /// True when a requested domain filter actually selected the rows.
     /// False covers both "no filter asked for" and the documented fallback.
     pub domain_filter_applied: bool,
+    /// True only when the candidate fetch filled its window, so the index may
+    /// still hold matches below this page. A short fetch is exhausted.
+    pub incomplete: bool,
+    /// Backend-specific diagnostic position for this page. On Tantivy the
+    /// backend scanned and consumed candidates up to this position; on fallback
+    /// stores it is the number of candidates returned. This is a diagnostic
+    /// count/position only — the MCP-side continuation uses the opaque
+    /// `snapshot` token plus `offset`, which freezes page boundaries against
+    /// concurrent writes and never advances past a candidate the caller did
+    /// not receive.
+    pub next_offset: usize,
+}
+
+impl LexicalSearchOutcome {
+    /// Construct a complete, first-page outcome. Callers that detect a bounded
+    /// scan set [`Self::incomplete`] and [`Self::next_offset`] explicitly.
+    pub fn new(results: Vec<SearchResult>, domain_filter_applied: bool) -> Self {
+        Self {
+            results,
+            domain_filter_applied,
+            incomplete: false,
+            next_offset: 0,
+        }
+    }
+}
+
+/// The request one in-house lexical search carries. Borrowed so the caller
+/// keeps ownership of the query, the domain keys and the principal.
+#[derive(Debug)]
+pub struct LexicalSearchRequest<'a> {
+    pub namespace: &'a str,
+    pub query: &'a str,
+    pub limit: usize,
+    pub include_tasks: bool,
+    pub include_archived: bool,
+    pub domains: &'a [String],
+    pub principal: &'a str,
+    pub fuzzy_max_distance: usize,
 }
 
 /// What an attempt to move a memory between namespaces found.
@@ -444,6 +628,14 @@ pub trait VectorStore: Send + Sync + AsAny {
         None
     }
 
+    /// The task-ledger port when this store implements one. Callers that need
+    /// task rows read them through this port instead of listing a namespace
+    /// and filtering by memory type themselves; `None` keeps a store without
+    /// a task ledger on its ordinary `list` path.
+    fn task_store(&self) -> Option<&dyn TaskStore> {
+        None
+    }
+
     /// Insert or update a memory with its associated vector and metadata.
     async fn upsert(
         &self,
@@ -452,6 +644,59 @@ pub trait VectorStore: Send + Sync + AsAny {
         vector: Vec<f32>,
         payload: MemoryPayload,
     ) -> Result<UpsertReport>;
+
+    /// Write one new machine-made record, such as a `guard_event` audit row.
+    ///
+    /// The caller mints a fresh id, and the metadata declares no edges,
+    /// topology or domain. Such a row has nothing for `upsert`'s pre-write
+    /// reads to resolve, so a store may write it in one statement, without
+    /// mention detection on its text. An existing id is refused, never
+    /// overwritten: a replayed delivery under a fixed id must find the
+    /// committed row as it was.
+    ///
+    /// The default is a `get`, then an `upsert`. That refusal is best-effort,
+    /// not atomic: two concurrent appends under one id can both pass the
+    /// existence check and the second silently overwrites the first. A store
+    /// that must uphold the refusal under concurrency overrides it with a
+    /// single `CREATE` turn (as `LadybugStore` does). If the existence check
+    /// itself fails, the default fails closed -- it cannot prove the id free,
+    /// so it writes nothing rather than risk overwriting a row.
+    async fn append_record(
+        &self,
+        namespace: &str,
+        id: &str,
+        vector: Vec<f32>,
+        payload: MemoryPayload,
+    ) -> Result<()> {
+        let existing = self.get(namespace, id).await.map_err(|error| {
+            anyhow::anyhow!(
+                "append_record: cannot prove id '{id}' is free -- the existence check failed ({error:#}); no write was attempted"
+            )
+        })?;
+        if existing.is_some() {
+            anyhow::bail!("append_record: a row with id {id} already exists");
+        }
+        self.upsert(namespace, id, vector, payload)
+            .await
+            .map(|_| ())
+    }
+
+    /// Write a machine-made record under a fixed id, such as the export
+    /// freshness flag: update it in place when this namespace owns it, create
+    /// it when no row has the id, and never touch a row another namespace
+    /// owns. Same limits as `append_record`, and one write turn with no store
+    /// reads before it. The default is a plain `upsert`.
+    async fn put_record(
+        &self,
+        namespace: &str,
+        id: &str,
+        vector: Vec<f32>,
+        payload: MemoryPayload,
+    ) -> Result<()> {
+        self.upsert(namespace, id, vector, payload)
+            .await
+            .map(|_| ())
+    }
 
     /// Atomically increment an integer metadata counter on one row.
     ///
@@ -537,6 +782,26 @@ pub trait VectorStore: Send + Sync + AsAny {
         Ok(Vec::new())
     }
 
+    /// Reconcile `CONTAINS` edges into one child row so only the declared
+    /// parent set remains, with both endpoints scoped to `namespace`.
+    ///
+    /// A task move rewrites the child's `contained_by`; any existing
+    /// `extractor = 'upsert'` `CONTAINS` edge from a parent not in `keep` is
+    /// deleted, and the child's stale `edge_sources` citations for those
+    /// removed parents (`CONTAINS`, `upsert`, `target_to_self`) are retired.
+    /// Scoping both endpoints keeps each parent's other edges -- including
+    /// ones declared by rows in another namespace -- untouched, and never
+    /// touches cross-namespace edges. Returns the number of edges deleted;
+    /// stores without a graph projection keep the no-op default.
+    async fn reconcile_contains_parents(
+        &self,
+        _namespace: &str,
+        _child: &str,
+        _keep: &[String],
+    ) -> Result<usize> {
+        Ok(0)
+    }
+
     /// Reconcile the edges materialised from a previous declaration of
     /// `rel_type` against the caller's current declared target set.
     ///
@@ -590,7 +855,10 @@ pub trait VectorStore: Send + Sync + AsAny {
 
     /// Atomically make `generation` the active generation for `namespace` and
     /// `source_key`. The previous active generation's nodes remain as history,
-    /// unreachable through edge resolution.
+    /// unreachable through edge resolution. Ingest publication goes through
+    /// `publish_generation_cas` now; this unconditional form remains part of
+    /// the store API for fixtures and direct callers.
+    #[allow(dead_code)]
     async fn publish_generation(
         &self,
         _namespace: &str,
@@ -601,6 +869,92 @@ pub trait VectorStore: Send + Sync + AsAny {
             "VectorStore::publish_generation default no-op called for '{_namespace}:{_source_key}' gen {_generation}"
         );
         Ok(())
+    }
+
+    /// Whether this store implements [`VectorStore::publish_generation_cas`]
+    /// as one database-atomic conditional write. Stores that answer `false`
+    /// ingest through the unconditional generation methods instead; that
+    /// fallback is safe for a single writer but offers no protection against a
+    /// concurrent publisher. A custom backend serving concurrent writers must
+    /// override both this predicate and the CAS method.
+    async fn supports_atomic_publication(&self) -> bool {
+        false
+    }
+
+    /// Atomically flip the active pointer to `target` only while it still
+    /// names `expected`. Return the generation actually displaced on success
+    /// (`None` when a newer publication landed first, so the caller must not
+    /// touch the newer pointer). The check and the flip must occupy one write
+    /// turn: a check-then-publish default can overwrite a concurrent publish
+    /// and is deliberately absent. `pending` selects the relink marker on the
+    /// resulting pointer — set for `target` on a fresh publication or a
+    /// rollback that must be retried, cleared on a normal rollback. Backends
+    /// that cannot provide this operation leave [`Self::supports_atomic_publication`]
+    /// at its default and are routed around this method by ingest.
+    async fn publish_generation_cas(
+        &self,
+        namespace: &str,
+        source_key: &str,
+        _expected: u64,
+        _target: u64,
+        _pending: bool,
+    ) -> Result<Option<u64>> {
+        anyhow::bail!(
+            "VectorStore must implement atomic conditional publication for '{namespace}:{source_key}'"
+        )
+    }
+
+    /// Compare-and-swap on both the active generation and its publication
+    /// version. `expected_version` of `0` means "no version constraint" for
+    /// callers that only know the generation. Returns the displaced generation
+    /// and the stamp of this publication, so a rollback can bind to this exact
+    /// transition.
+    ///
+    /// The default routes stores without a versioned CAS through the
+    /// generation-only method only when there is no version constraint. A
+    /// non-zero `expected_version` fails closed instead of being silently
+    /// dropped: accepting it would claim ABA protection the store cannot
+    /// provide. A store that wants versioned callers must override this.
+    async fn publish_generation_cas_versioned(
+        &self,
+        namespace: &str,
+        source_key: &str,
+        expected: u64,
+        expected_version: u64,
+        target: u64,
+        pending: bool,
+    ) -> Result<Option<(u64, u64)>> {
+        if expected_version != 0 {
+            anyhow::bail!(
+                "VectorStore cannot honor publication version {expected_version} for \
+                 '{namespace}:{source_key}': this store has no versioned publication CAS"
+            );
+        }
+        let displaced = self
+            .publish_generation_cas(namespace, source_key, expected, target, pending)
+            .await?;
+        Ok(displaced.map(|generation| (generation, 0)))
+    }
+
+    /// Whether a relink for `generation` committed: the pointer's pending
+    /// marker is clear and its recorded lease belongs to that generation.
+    /// A relink that timed out may still commit in its blocking worker, so
+    /// callers use this after a timeout rather than assuming the rollback
+    /// left the restored generation relinked. Stores without a lease marker
+    /// answer `false`.
+    async fn relink_committed_for(
+        &self,
+        _namespace: &str,
+        _source_key: &str,
+        _generation: u64,
+    ) -> Result<bool> {
+        Ok(false)
+    }
+
+    /// Finish a relink left pending by a process crash between publication and
+    /// relinking. Stores without a pending marker return `0`.
+    async fn recover_pending_relink(&self, _namespace: &str, _source_key: &str) -> Result<usize> {
+        Ok(0)
     }
 
     /// Discard a staged generation's nodes, leaving the previous active
@@ -624,10 +978,52 @@ pub trait VectorStore: Send + Sync + AsAny {
         Ok(0)
     }
 
+    /// Every generation currently active in `namespace`, across all sources.
+    ///
+    /// Target classification (AC4 pre-check, doctor) pins to this set: a row
+    /// of any other generation is history and must not count as a live target,
+    /// and a declaration whose generation is still active must never be
+    /// rebound onto a newer row of another source. Stores without staged
+    /// ingestion answer empty and write no generation-scoped ids, so there is
+    /// nothing to pin.
+    #[allow(dead_code)] // called from target-classification tests only
+    async fn active_generations(&self, _namespace: &str) -> Result<std::collections::HashSet<u64>> {
+        Ok(std::collections::HashSet::new())
+    }
+
+    /// Row-pinned active-generation snapshot for ABA-safe bracketing.
+    ///
+    /// Returns one sorted entry per published source
+    /// `(source_key, active_generation, publication_version)`. Unlike
+    /// [`active_generations`], the publication version distinguishes an
+    /// A→B→A pointer flip that restores the same active generation number.
+    ///
+    /// Required, so every `VectorStore` implementor is a census entry the
+    /// compiler checks: a store cannot silently inherit a bracket-disabling
+    /// default. A store that cannot report a row-pinned snapshot must fail
+    /// closed with an error, never synthesize version-0 rows. A store with no
+    /// staged ingestion that genuinely has no generations returns an empty
+    /// snapshot explicitly -- that is an applicable answer ("checked, none"),
+    /// distinct from a store that cannot answer at all.
+    async fn active_generation_snapshot(&self, namespace: &str) -> Result<Vec<(String, u64, u64)>>;
+
     /// The ids of every node in `generation`. A storage-level primitive for
     /// generation-scoped filtering and tests; the default returns nothing.
     async fn generation_nodes(&self, _namespace: &str, _generation: u64) -> Result<Vec<String>> {
         Ok(Vec::new())
+    }
+
+    /// Atomically commit a staged kinetic action batch (rows + edge deltas +
+    /// expected-head CAS) in one write turn. Default refuses so unsupported
+    /// stores fail closed.
+    async fn commit_action_batch(
+        &self,
+        _namespace: &str,
+        _batch: crate::rdf::action::ActionWriteSet,
+    ) -> std::result::Result<(), crate::rdf::action::ActionError> {
+        Err(crate::rdf::action::ActionError::Storage(
+            "action batch commit not supported by this store".to_string(),
+        ))
     }
 
     /// List all memories, optionally filtered by user_id and/or memory_type.
@@ -675,8 +1071,132 @@ pub trait VectorStore: Send + Sync + AsAny {
         self.list(namespace, None, None).await
     }
 
+    /// Rows whose stored metadata text contains `needle`: a superset of the
+    /// rows that name `needle` in some metadata field, for callers that check
+    /// the field themselves. Stores that can narrow in the engine override
+    /// this; the default lists the whole namespace.
+    async fn list_metadata_containing(
+        &self,
+        namespace: &str,
+        _needle: &str,
+    ) -> Result<Vec<SearchResult>> {
+        self.list(namespace, None, None).await
+    }
+
+    /// Bounded, deterministic candidate lookup for relocated/marked registry rows.
+    /// Production stores MUST override with a scoped bounded query; default errors
+    /// (no silent full-namespace fallback, no silent empty mask).
+    async fn list_marked_registry_rows(
+        &self,
+        _namespace: &str,
+        _limit: usize,
+    ) -> Result<Vec<SearchResult>> {
+        Err(anyhow::anyhow!(
+            "list_marked_registry_rows is not supported by this store"
+        ))
+    }
+
+    /// Bounded task-row candidates for `related_rulings` (F0342): at most
+    /// `limit` task rows of `namespace` besides `keep_id`, plus `keep_id`
+    /// itself when it exists (returned first), so the caller can still tell a
+    /// missing task from an empty ruling set.
+    ///
+    /// Production stores MUST override with a scoped bounded query; default
+    /// errors (no silent full-namespace fallback). The rows are candidates
+    /// only: the caller still applies retirement, archive and relevance
+    /// filters, and never sees more than `limit + 1` rows.
+    async fn list_task_row_candidates(
+        &self,
+        _namespace: &str,
+        _keep_id: &str,
+        _limit: usize,
+    ) -> Result<Vec<SearchResult>> {
+        Err(anyhow::anyhow!(
+            "list_task_row_candidates is not supported by this store"
+        ))
+    }
+
+    /// Whether any row in one of `namespaces`, with one of `memory_types`, has
+    /// stored metadata text that contains `needle`.
+    ///
+    /// For a caller that lists those rows only to keep the ones carrying a
+    /// metadata key: when this answers `Some(false)`, that listing would keep
+    /// nothing, so the caller can skip it. The test ignores generations,
+    /// retirement and every other row filter, so `Some(true)` is a superset
+    /// answer, never a promise that a listing returns the row. `None` means
+    /// the store cannot answer without listing, and the caller must list; that
+    /// is the default.
+    #[cfg(test)]
+    async fn any_metadata_contains(
+        &self,
+        _namespaces: &[&str],
+        _memory_types: &[&str],
+        _needle: &str,
+    ) -> Result<Option<bool>> {
+        Ok(None)
+    }
+
+    /// `list` without the rows of the `exclude` memory types, except a row of
+    /// those types whose metadata text mentions one of `unless_metadata_mentions`
+    /// (a superset of the rows carrying that key). For callers that want the
+    /// knowledge rows, not the ingested code graph and event log, which
+    /// outnumber them many times over on an ingested project, plus the few
+    /// ingested rows that carry a key the caller reads. Rows keep the relative
+    /// order `list` gives them. Stores that can narrow in the engine override
+    /// this; the default lists the whole namespace and filters here.
+    async fn list_excluding_types(
+        &self,
+        namespace: &str,
+        exclude: &[&str],
+        unless_metadata_mentions: &[&str],
+    ) -> Result<Vec<SearchResult>> {
+        let rows = self.list(namespace, None, None).await?;
+        Ok(rows
+            .into_iter()
+            .filter(|r| {
+                if !exclude.contains(&r.payload.memory_type.as_str()) {
+                    return true;
+                }
+                let text = r.payload.metadata.to_string();
+                unless_metadata_mentions.iter().any(|n| text.contains(n))
+            })
+            .collect())
+    }
+
+    /// Ingested rows (`user_id` `auto-ingestor`) whose id does not name this
+    /// namespace: ids written before ids were namespace-qualified (see
+    /// `parser::ingest::is_qualified`). A migrated namespace has none, so a
+    /// store that can narrow in the engine answers without reading the
+    /// ingested graph. The default lists the ingested rows and filters here.
+    async fn list_unqualified_ingested(&self, namespace: &str) -> Result<Vec<SearchResult>> {
+        let rows = self.list(namespace, Some("auto-ingestor"), None).await?;
+        Ok(rows
+            .into_iter()
+            .filter(|r| !crate::parser::ingest::is_qualified(namespace, &r.id))
+            .collect())
+    }
+
     /// Get a specific memory by its ID, returning its vector and payload
     async fn get(&self, namespace: &str, id: &str) -> Result<Option<(Vec<f32>, MemoryPayload)>>;
+
+    /// The payloads of the rows in `namespaces` whose id is in `ids`, without
+    /// their vectors; ids with no row are left out. The default reads them one
+    /// by one; a store that can answer in one query should override it.
+    async fn get_many(
+        &self,
+        namespaces: &[&str],
+        ids: &[String],
+    ) -> Result<Vec<(String, MemoryPayload)>> {
+        let mut out = Vec::new();
+        for namespace in namespaces {
+            for id in ids {
+                if let Some((_, payload)) = self.get(namespace, id).await? {
+                    out.push((id.clone(), payload));
+                }
+            }
+        }
+        Ok(out)
+    }
 
     /// Moves a memory to another namespace by changing that one field, so its
     /// id, vector and edges stay as they were and nothing is ever deleted.
@@ -708,19 +1228,23 @@ pub trait VectorStore: Send + Sync + AsAny {
 
     /// Search with an optional domain key set. The default implementation ignores
     /// the key set and reports `Vector`, so a store that cannot filter stays honest.
+    ///
+    /// The knobs are orthogonal and every caller names them; the concrete store
+    /// funnels them into one request struct. Same rationale as the documented
+    /// allow on `LadybugStore::search_tantivy_lexical_paged`.
+    #[allow(clippy::too_many_arguments)]
     async fn search_with_domain(
         &self,
-        namespace: &str,
-        vector: Vec<f32>,
-        limit: usize,
-        include_tasks: bool,
-        include_archived: bool,
-        _domains: &[String],
-        _query_text: Option<&str>,
-        _exact: bool,
+        request: DomainSearchRequest<'_>,
     ) -> Result<DomainSearchOutcome> {
         let results = self
-            .search(namespace, vector, limit, include_tasks, include_archived)
+            .search(
+                request.namespace,
+                request.vector,
+                request.limit,
+                request.include_tasks,
+                request.include_archived,
+            )
             .await?;
         Ok(DomainSearchOutcome {
             results,
@@ -734,16 +1258,14 @@ pub trait VectorStore: Send + Sync + AsAny {
     /// The default implementation refuses instead of returning an empty list:
     /// a backend that cannot do lexical search must not look like a namespace
     /// with no matching memories.
+    ///
+    /// The knobs are orthogonal and every caller names them; the concrete store
+    /// funnels them into one request struct. Same rationale as the documented
+    /// allow on `LadybugStore::search_tantivy_lexical_paged`.
+    #[allow(clippy::too_many_arguments)]
     async fn search_lexical(
         &self,
-        _namespace: &str,
-        _query: &str,
-        _limit: usize,
-        _include_tasks: bool,
-        _include_archived: bool,
-        _domains: &[String],
-        _principal: &str,
-        _fuzzy_max_distance: usize,
+        _request: LexicalSearchRequest<'_>,
     ) -> Result<LexicalSearchOutcome> {
         anyhow::bail!("lexical-inhouse search is not supported by this store")
     }
@@ -792,6 +1314,35 @@ pub trait VectorStore: Send + Sync + AsAny {
     }
 }
 
+/// The request one file-scoped graph read carries: which node to resolve and
+/// which rows to drop before the limit is applied.
+#[derive(Debug)]
+pub struct MemoriesForFileRequest<'a> {
+    pub namespace: &'a str,
+    pub source: Option<&'a str>,
+    pub path: &'a str,
+    pub symbol: Option<&'a str>,
+    pub include_ancestors: bool,
+    pub memory_types: &'a [String],
+    pub exclude_ids: &'a [String],
+    pub limit: usize,
+}
+
+/// The request one bounded graph traversal carries: seed, relation and type
+/// filters, page controls, and the cross-namespace boundary policy.
+#[derive(Debug)]
+pub struct RelatedRequest<'a> {
+    pub namespace: &'a str,
+    pub seed: &'a str,
+    pub relations: &'a [String],
+    pub direction: RelatedDirection,
+    pub max_hops: usize,
+    pub memory_types: &'a [String],
+    pub limit: usize,
+    pub cursor: Option<&'a RelatedCursor>,
+    pub cross_namespace: &'a crate::graph_read::traversal::CrossNamespacePolicy,
+}
+
 /// Graph-read capability, exposed beside `VectorStore` rather than folded into
 /// it (spec §4.6): file nodes carry a zero vector, so any backend that only
 /// knows vector search cannot answer these and must say so. A backend that
@@ -800,7 +1351,9 @@ pub trait VectorStore: Send + Sync + AsAny {
 #[async_trait]
 pub trait GraphRead: Send + Sync {
     /// Deterministic, zero-embedding lookup of the active `rule`/`fact`/
-    /// `procedure` memories governing a file, symbol, or its ancestors.
+    /// `procedure` memories governing a file, symbol, or its ancestors; below
+    /// them, the memories that cite the file (`refs`, `locations` or their
+    /// `location`) without a link to it (`GraphMatchKind::CitesFile`).
     ///
     /// `source` (a source key) selects the active generation to resolve node
     /// ids against; `None` uses the most recently published generation.
@@ -808,16 +1361,14 @@ pub trait GraphRead: Send + Sync {
     /// `MAX_LIMIT` by the implementation. `exclude_ids` names memory ids to
     /// drop, and is applied *before* `limit` so an excluded hit never crowds
     /// out a live one.
+    ///
+    /// The knobs are orthogonal and every caller names them; the concrete store
+    /// funnels them into one request struct. Same rationale as the documented
+    /// allow on `LadybugStore::search_tantivy_lexical_paged`.
+    #[allow(clippy::too_many_arguments)]
     async fn memories_for_file(
         &self,
-        namespace: &str,
-        source: Option<&str>,
-        path: &str,
-        symbol: Option<&str>,
-        include_ancestors: bool,
-        memory_types: &[String],
-        exclude_ids: &[String],
-        limit: usize,
+        request: MemoriesForFileRequest<'_>,
     ) -> Result<Vec<MemoryHit>>;
 
     /// Bounded 1–2 hop traversal from a seed node (spec §4.2). `relations`
@@ -829,18 +1380,7 @@ pub trait GraphRead: Send + Sync {
     /// the boundary policy: same-namespace hops are always allowed, and a
     /// cross-namespace hop requires an explicit opt-in (plus an optional
     /// target allowlist).
-    async fn related(
-        &self,
-        namespace: &str,
-        seed: &str,
-        relations: &[String],
-        direction: RelatedDirection,
-        max_hops: usize,
-        memory_types: &[String],
-        limit: usize,
-        cursor: Option<&RelatedCursor>,
-        cross_namespace: &crate::graph_read::traversal::CrossNamespacePolicy,
-    ) -> Result<RelatedResult>;
+    async fn related(&self, request: RelatedRequest<'_>) -> Result<RelatedResult>;
 }
 
 /// Trait for durable task intake ledger operations (PQTH).
@@ -877,6 +1417,226 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    /// The snapshot method is required, so every implementor states its answer:
+    /// a store that cannot report the row-pinned snapshot must fail the bracket
+    /// closed explicitly. Synthesizing version-0 rows would silently disable
+    /// the A→B→A detection.
+    #[tokio::test]
+    async fn an_unsupported_store_fails_the_generation_bracket_closed() {
+        struct SnapshotlessStore;
+        impl AsAny for SnapshotlessStore {
+            fn as_any(&self) -> &dyn std::any::Any {
+                self
+            }
+        }
+        #[async_trait::async_trait]
+        impl VectorStore for SnapshotlessStore {
+            async fn active_generation_snapshot(
+                &self,
+                _namespace: &str,
+            ) -> Result<Vec<(String, u64, u64)>> {
+                Err(anyhow::anyhow!(
+                    "active_generation_snapshot is not supported by this store: a \
+                     generation-bracketed read fails closed instead of synthesizing version-0 rows"
+                ))
+            }
+            async fn delete(&self, _namespace: &str, _id: &str) -> Result<()> {
+                unreachable!("the snapshot must not touch the store")
+            }
+            async fn clear_ingested(&self, _namespace: &str) -> Result<()> {
+                unreachable!("the snapshot must not touch the store")
+            }
+            async fn relink_edges(&self, _namespace: &str, _source_key: &str) -> Result<usize> {
+                unreachable!("the snapshot must not touch the store")
+            }
+            async fn get(
+                &self,
+                _namespace: &str,
+                _id: &str,
+            ) -> Result<Option<(Vec<f32>, MemoryPayload)>> {
+                unreachable!("the snapshot must not touch the store")
+            }
+            async fn relocate(&self, _id: &str, _from: &str, _to: &str) -> Result<RelocateOutcome> {
+                unreachable!("the snapshot must not touch the store")
+            }
+            async fn list_namespaces(&self) -> Result<Vec<String>> {
+                unreachable!("the snapshot must not touch the store")
+            }
+            async fn increment_access_count(&self, _namespace: &str, _id: &str) -> Result<()> {
+                unreachable!("the snapshot must not touch the store")
+            }
+            async fn export_database(&self, _dir: &str) -> Result<()> {
+                unreachable!("the snapshot must not touch the store")
+            }
+            async fn checkpoint(&self) -> Result<()> {
+                unreachable!("the snapshot must not touch the store")
+            }
+            async fn init(&self, _namespace: &str) -> Result<()> {
+                unreachable!("the snapshot must not touch the store")
+            }
+            async fn upsert(
+                &self,
+                _namespace: &str,
+                _id: &str,
+                _vector: Vec<f32>,
+                _payload: MemoryPayload,
+            ) -> Result<UpsertReport> {
+                unreachable!("the snapshot must not touch the store")
+            }
+            async fn search(
+                &self,
+                _namespace: &str,
+                _vector: Vec<f32>,
+                _limit: usize,
+                _include_tasks: bool,
+                _include_archived: bool,
+            ) -> Result<Vec<SearchResult>> {
+                unreachable!("the snapshot must not touch the store")
+            }
+            async fn list(
+                &self,
+                _namespace: &str,
+                _user_id: Option<&str>,
+                _memory_type: Option<&str>,
+            ) -> Result<Vec<SearchResult>> {
+                unreachable!("the snapshot must not touch the store")
+            }
+            async fn export_graph(
+                &self,
+                _include_retired: bool,
+                _include_archived: bool,
+                _project_contexts: &HashMap<String, PathBuf>,
+                _anchor_override: Option<&crate::source_context::ScopedAnchorOverride>,
+            ) -> Result<serde_json::Value> {
+                unreachable!("the snapshot must not touch the store")
+            }
+        }
+
+        let error = SnapshotlessStore
+            .active_generation_snapshot("ns")
+            .await
+            .expect_err("a store without a row-pinned snapshot must fail the bracket");
+        assert!(
+            error
+                .to_string()
+                .contains("active_generation_snapshot is not supported"),
+            "unexpected error: {error}"
+        );
+    }
+
+    /// A store that inherits the versioned-CAS default must not silently
+    /// ignore a version constraint: that would claim ABA protection it does
+    /// not have. It fails closed before touching the store.
+    #[tokio::test]
+    async fn the_versioned_cas_default_refuses_a_version_constraint() {
+        struct UnversionedStore;
+        impl AsAny for UnversionedStore {
+            fn as_any(&self) -> &dyn std::any::Any {
+                self
+            }
+        }
+        #[async_trait::async_trait]
+        impl VectorStore for UnversionedStore {
+            async fn active_generation_snapshot(
+                &self,
+                _namespace: &str,
+            ) -> Result<Vec<(String, u64, u64)>> {
+                Ok(Vec::new())
+            }
+            async fn publish_generation_cas(
+                &self,
+                _namespace: &str,
+                _source_key: &str,
+                _expected: u64,
+                _target: u64,
+                _pending: bool,
+            ) -> Result<Option<u64>> {
+                unreachable!("a version constraint must fail before the generation-only CAS")
+            }
+            async fn delete(&self, _namespace: &str, _id: &str) -> Result<()> {
+                unreachable!("the CAS must not touch the store")
+            }
+            async fn clear_ingested(&self, _namespace: &str) -> Result<()> {
+                unreachable!("the CAS must not touch the store")
+            }
+            async fn relink_edges(&self, _namespace: &str, _source_key: &str) -> Result<usize> {
+                unreachable!("the CAS must not touch the store")
+            }
+            async fn get(
+                &self,
+                _namespace: &str,
+                _id: &str,
+            ) -> Result<Option<(Vec<f32>, MemoryPayload)>> {
+                unreachable!("the CAS must not touch the store")
+            }
+            async fn relocate(&self, _id: &str, _from: &str, _to: &str) -> Result<RelocateOutcome> {
+                unreachable!("the CAS must not touch the store")
+            }
+            async fn list_namespaces(&self) -> Result<Vec<String>> {
+                unreachable!("the CAS must not touch the store")
+            }
+            async fn increment_access_count(&self, _namespace: &str, _id: &str) -> Result<()> {
+                unreachable!("the CAS must not touch the store")
+            }
+            async fn export_database(&self, _dir: &str) -> Result<()> {
+                unreachable!("the CAS must not touch the store")
+            }
+            async fn checkpoint(&self) -> Result<()> {
+                unreachable!("the CAS must not touch the store")
+            }
+            async fn init(&self, _namespace: &str) -> Result<()> {
+                unreachable!("the CAS must not touch the store")
+            }
+            async fn upsert(
+                &self,
+                _namespace: &str,
+                _id: &str,
+                _vector: Vec<f32>,
+                _payload: MemoryPayload,
+            ) -> Result<UpsertReport> {
+                unreachable!("the CAS must not touch the store")
+            }
+            async fn search(
+                &self,
+                _namespace: &str,
+                _vector: Vec<f32>,
+                _limit: usize,
+                _include_tasks: bool,
+                _include_archived: bool,
+            ) -> Result<Vec<SearchResult>> {
+                unreachable!("the CAS must not touch the store")
+            }
+            async fn list(
+                &self,
+                _namespace: &str,
+                _user_id: Option<&str>,
+                _memory_type: Option<&str>,
+            ) -> Result<Vec<SearchResult>> {
+                unreachable!("the CAS must not touch the store")
+            }
+            async fn export_graph(
+                &self,
+                _include_retired: bool,
+                _include_archived: bool,
+                _project_contexts: &HashMap<String, PathBuf>,
+                _anchor_override: Option<&crate::source_context::ScopedAnchorOverride>,
+            ) -> Result<serde_json::Value> {
+                unreachable!("the CAS must not touch the store")
+            }
+        }
+
+        let error = UnversionedStore
+            .publish_generation_cas_versioned("ns", "src", 0, 7, 1, false)
+            .await
+            .expect_err("a versioned CAS on an unversioned store must fail closed");
+        assert!(
+            error
+                .to_string()
+                .contains("cannot honor publication version 7"),
+            "unexpected error: {error}"
+        );
+    }
+
     /// The relation-count assertion moved here from the v1 test: v2 declares
     /// exactly four relations, the fourth being the extraction edge. v3 keeps
     /// them and adds the rule-honesty fields (A6); v4 adds `procedure` and
@@ -885,7 +1645,7 @@ mod tests {
     #[test]
     fn memory_vocabulary_v7_parses_and_has_exact_relations() {
         let v = memory_vocabulary();
-        assert_eq!(v["vocabulary_version"], 11);
+        assert_eq!(v["vocabulary_version"], 12);
         let rels = v["relations"].as_object().unwrap();
         assert!(rels.contains_key("GOVERNS"));
         assert!(rels.contains_key("CONTAINS"));
@@ -1145,5 +1905,27 @@ mod tests {
         ] {
             assert!(has_source(&real), "real source is provenance: {}", real);
         }
+    }
+
+    /// The reserved prefix is matched after trimming surrounding whitespace and
+    /// folding ASCII case, so padding or an upper-cased spelling cannot smuggle
+    /// an operator ingest into the staging machinery (issue #417).
+    #[test]
+    fn reserved_ingest_destination_normalizes_whitespace_and_case() {
+        assert!(is_reserved_ingest_destination(INTERNAL_INGEST_STAGE_PREFIX));
+        assert!(is_reserved_ingest_destination(
+            "__neurostrata_ingest_stage__probe"
+        ));
+        assert!(is_reserved_ingest_destination(
+            " __neurostrata_ingest_stage__x"
+        ));
+        assert!(is_reserved_ingest_destination(
+            "__NEUROSTRATA_INGEST_STAGE__x"
+        ));
+        assert!(is_reserved_ingest_destination(
+            "\t__NeuroStrata_Ingest_Stage__x\n"
+        ));
+        assert!(!is_reserved_ingest_destination("__neurostrata_ingest_stag"));
+        assert!(!is_reserved_ingest_destination("project__neurostrata"));
     }
 }

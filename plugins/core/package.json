@@ -1,6 +1,6 @@
 {
   "name": "@neurostrata/plugin-core",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "NeuroStrata core plugin — shared implementation for all harness adapters",
   "type": "module",
   "main": "./dist/index.js",
@@ -9,13 +9,19 @@
     "build": "tsc",
     "test": "node --test test.mjs"
   },
-  "keywords": ["neurostrata", "plugin", "core", "task-tracking", "guard"],
+  "keywords": [
+    "neurostrata",
+    "plugin",
+    "core",
+    "task-tracking",
+    "guard"
+  ],
   "license": "MIT",
   "devDependencies": {
     "@types/node": "^26.6.6",
     "typescript": "~6.0.3"
   },
   "engines": {
-    "node": ">=18.0.0"
+    "node": ">=22.13.0"
   }
 }

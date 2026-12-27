@@ -14,8 +14,8 @@ use spareval::QueryEvaluator;
 use spargebra::SparqlParser;
 
 use crate::parser::ingest::split_scoped_id;
-use crate::store::ladybug::active_generations_by_source_of;
-use std::collections::{HashMap, HashSet};
+use crate::store::ladybug::{checked_generations_by_source_of, is_retired_at};
+use std::collections::HashMap;
 
 /// Configuration for SPARQL query execution.
 #[derive(Debug, Clone)]
@@ -79,13 +79,6 @@ fn is_mesh_conflicting(metadata: &serde_json::Value) -> bool {
     crate::synaptic_mesh::conflict::is_conflicting_metadata(metadata)
 }
 
-fn is_retired_at(metadata: &serde_json::Value, now: i64) -> bool {
-    match metadata.get("valid_to") {
-        Some(valid_to) if !valid_to.is_null() => valid_to.as_i64().unwrap_or(0) <= now,
-        _ => false,
-    }
-}
-
 /// Compute memory salience score per spec §5.3 / custom function definition.
 pub fn compute_memory_salience(metadata: &serde_json::Value, now: i64) -> f64 {
     if is_archived(metadata) || is_retired_at(metadata, now) || is_mesh_conflicting(metadata) {
@@ -131,12 +124,9 @@ pub async fn project_sparql_dataset_with_meta_async(
     // `with_conn` requires a 'static closure, so the namespace is copied in.
     let ns_owned = namespace.to_string();
     let (by_source, active_set, _max_code_gen) = store
-        .with_conn(move |conn| Ok(active_generations_by_source_of(conn, &ns_owned)))
+        .with_conn(move |conn| checked_generations_by_source_of(conn, &ns_owned))
         .await
-        .unwrap_or_else(|_err| {
-            tracing::warn!("active_generations_by_source_of query failed for '{namespace}'");
-            (HashMap::new(), HashSet::new(), None)
-        });
+        .map_err(|e| format!("Failed to read active generations for '{namespace}': {e}"))?;
 
     let memories = store
         .list_memories(namespace, None, None)
@@ -295,12 +285,14 @@ pub async fn project_sparql_dataset_with_meta_async(
             let extra = crate::rdf::projection::twin_schema_and_reducer_quads_for_row(
                 &m.id,
                 &payload,
-                namespace,
-                crate::rdf::types::Tier::Domain,
-                0,
-                &twin_schemas,
-                &kept_rows,
-                &edges,
+                &crate::rdf::projection::TwinProjectionContext {
+                    namespace,
+                    tier: crate::rdf::types::Tier::Domain,
+                    generation: 0,
+                    schemas: &twin_schemas,
+                    rows: &kept_rows,
+                    edges: &edges,
+                },
             );
             for eq in extra {
                 if !qs.contains(&eq) {
@@ -395,12 +387,14 @@ pub async fn project_scenario_sparql_dataset_async(
             let extra = crate::rdf::projection::twin_schema_and_reducer_quads_for_row(
                 id,
                 payload,
-                namespace,
-                crate::rdf::types::Tier::Domain,
-                0,
-                &twin_schemas,
-                &merged_rows,
-                &prov_edges,
+                &crate::rdf::projection::TwinProjectionContext {
+                    namespace,
+                    tier: crate::rdf::types::Tier::Domain,
+                    generation: 0,
+                    schemas: &twin_schemas,
+                    rows: &merged_rows,
+                    edges: &prov_edges,
+                },
             );
             for eq in extra {
                 if !qs.contains(&eq) {
@@ -489,7 +483,7 @@ fn custom_functions_on(
     .with_custom_function(NamedNode::new("urn:neurostrata:ns#validAt").unwrap(), {
         let meta_map = meta_map.clone();
         move |args: &[Term]| -> Option<Term> {
-            let mem_term = args.get(0)?;
+            let mem_term = args.first()?;
             let ts_term = args.get(1)?;
             let key_str = match mem_term {
                 Term::NamedNode(n) => n.as_str().to_string(),
@@ -1240,6 +1234,54 @@ mod tests {
         assert!(!truncated);
         assert!(!timed_out);
         assert!(serialized.contains("urn:neurostrata:memory:mem-1"));
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn sparql_leaves_out_a_superseded_memory_without_valid_to() {
+        use crate::traits::{MemoryPayload, VectorStore};
+        let tmp = std::env::temp_dir().join(format!("ns-sparql-sup-{}", uuid::Uuid::new_v4()));
+        let store = crate::store::ladybug::LadybugStore::for_testing(&tmp, 4).expect("store");
+        store.init("sup").await.unwrap();
+        for (id, metadata) in [
+            (
+                "sup-old",
+                serde_json::json!({ "superseded_by": "sup-newer" }),
+            ),
+            (
+                "sup-newer",
+                serde_json::json!({ "superseded_by": "sup-newest" }),
+            ),
+            ("sup-newest", serde_json::json!({})),
+        ] {
+            let payload = MemoryPayload {
+                content: "a fact".to_string(),
+                user_id: "u1".to_string(),
+                memory_type: "fact".to_string(),
+                agent_name: None,
+                location: String::new(),
+                location_lines: String::new(),
+                metadata,
+            };
+            store
+                .upsert("sup", id, vec![0.1, 0.2, 0.3, 0.4], payload)
+                .await
+                .unwrap();
+        }
+        let query = "SELECT DISTINCT ?s WHERE { ?s ?p ?o }";
+        let (live, _, _, _) =
+            execute_sparql_query(query, "sup", QueryResultsFormat::Json, false, false, &store)
+                .await
+                .expect("sparql query succeeds");
+        assert!(live.contains("urn:neurostrata:memory:sup-newest"), "{live}");
+        assert!(!live.contains("sup-old"), "{live}");
+        assert!(!live.contains("sup-newer"), "{live}");
+        let (all, _, _, _) =
+            execute_sparql_query(query, "sup", QueryResultsFormat::Json, true, false, &store)
+                .await
+                .expect("sparql query succeeds");
+        assert!(all.contains("urn:neurostrata:memory:sup-old"), "{all}");
+        drop(store);
         let _ = std::fs::remove_dir_all(&tmp);
     }
 

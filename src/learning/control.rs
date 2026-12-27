@@ -30,17 +30,7 @@ pub struct LearningControlResult {
 }
 
 /// The local learning root: env override first, then the per-user data dir.
-pub fn default_learning_dir() -> std::path::PathBuf {
-    if let Ok(dir) = std::env::var("NEUROSTRATA_LEARNING_DIR") {
-        if !dir.trim().is_empty() {
-            return Path::new(&dir).to_path_buf();
-        }
-    }
-    dirs::data_local_dir()
-        .unwrap_or_else(std::env::temp_dir)
-        .join("neurostrata")
-        .join("learning")
-}
+pub use crate::laya::default_learning_dir;
 
 const STATUS_FILE: &str = "status.json";
 const MANIFEST_FILE: &str = "active_manifest.json";
@@ -81,7 +71,7 @@ pub fn load_status(root: &Path) -> LearnStatus {
 
 /// Read the active manifest from `root/active_manifest.json` if present,
 /// logging (but not failing on) a manifest that exists yet cannot be parsed.
-fn load_manifest(root: &Path) -> ActiveManifest {
+pub(crate) fn load_manifest(root: &Path) -> ActiveManifest {
     let manifest_path = root.join(MANIFEST_FILE);
     if !manifest_path.exists() {
         return ActiveManifest::default();
@@ -90,7 +80,12 @@ fn load_manifest(root: &Path) -> ActiveManifest {
         .map_err(anyhow::Error::from)
         .and_then(|raw| serde_json::from_str::<ActiveManifest>(&raw).map_err(anyhow::Error::from))
     {
-        Ok(manifest) => manifest,
+        Ok(mut manifest) => {
+            // Older runs persisted untrimmed active versions; normalize them
+            // so a previously promoted model still gates after upgrade.
+            crate::learning::trainer::normalize_manifest_versions(&mut manifest);
+            manifest
+        }
         Err(e) => {
             tracing::warn!(
                 "failed to load {} ({}); defaulting to a fresh ActiveManifest",
@@ -112,6 +107,10 @@ pub fn apply_control_at(
         return Err("purge_observations is rejected while running".to_string());
     }
     std::fs::create_dir_all(root).map_err(|e| format!("learning dir {}: {}", root.display(), e))?;
+    // Promotion and rollback both read-modify-write active_manifest.json;
+    // serialize them through the shared per-root lock.
+    let manifest_lock = crate::learning::trainer::active_manifest_lock(root);
+    let _manifest_guard = manifest_lock.lock().unwrap_or_else(|e| e.into_inner());
     let mut status = load_status(root);
     let mut manifest = load_manifest(root);
 
@@ -178,13 +177,6 @@ pub fn apply_control(request: &LearningControlRequest) -> Result<LearningControl
     apply_control_at(&default_learning_dir(), request)
 }
 
-/// Promoted (active) model version from the default learning root's
-/// `active_manifest.json`. Production consumers (the Laya ONNX provider's
-/// gating decision) use it to check whether their verdicts may block a write.
-pub fn read_active_version() -> Option<String> {
-    load_manifest(&default_learning_dir()).active_version
-}
-
 /// Read the last recorded control request from `root/control.json`.
 /// Returns `Ok(None)` when no control action has been applied yet.
 pub fn read_control(root: &Path) -> Result<Option<LearningControlRequest>, String> {
@@ -214,6 +206,26 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn legacy_active_version_is_normalized_on_load() {
+        let root = temp_root();
+        std::fs::write(
+            root.join("active_manifest.json"),
+            serde_json::json!({
+                "active_version": "  v-legacy  ",
+                "previous_good_version": " v-old ",
+                "candidate_version": null,
+                "shadow_version": null,
+                "provider_mode": "none"
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let manifest = load_manifest(&root);
+        assert_eq!(manifest.active_version.as_deref(), Some("v-legacy"));
+        assert_eq!(manifest.previous_good_version.as_deref(), Some("v-old"));
     }
 
     #[test]

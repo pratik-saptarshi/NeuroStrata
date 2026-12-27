@@ -7,13 +7,14 @@
 
 use crate::domain::domain_key;
 use crate::traits::{
-    DedupCandidateScope, DomainMatchMode, DomainSearchOutcome, Embedder, ExactContentCandidate,
-    MemoryPayload, RawDistanceCandidate, RawDistanceQuery, RelocateOutcome, SearchResult,
-    UpsertReport, VectorStore,
+    DedupCandidateScope, DomainMatchMode, DomainSearchOutcome, DomainSearchRequest, Embedder,
+    ExactContentCandidate, MemoryPayload, RawDistanceCandidate, RawDistanceQuery, RelocateOutcome,
+    SearchResult, UpsertReport, VectorStore,
 };
 use anyhow::Result;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Mutex;
 
 /// One stored row: the namespace it belongs to, its id, its vector, its payload.
@@ -23,6 +24,15 @@ struct Row {
     id: String,
     vector: Vec<f32>,
     payload: MemoryPayload,
+}
+
+/// How [`MockStore::fail_list`] makes a listing fail.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ListFailure {
+    /// The store's busy error, with nothing dispatched.
+    Busy,
+    /// Any other store error.
+    Other,
 }
 
 /// An in-memory `VectorStore` for the guard's tests.
@@ -36,8 +46,60 @@ pub struct MockStore {
     search_fails: Mutex<bool>,
     /// Toggle to make `get` return an error.
     get_fails: Mutex<bool>,
+    /// `get_many` fails when asked for exactly these namespaces, in order.
+    get_many_fails_for: Mutex<Option<Vec<String>>>,
+    /// The listing that fails, how, and how many more times.
+    list_failure: Mutex<Option<(String, String, ListFailure, usize)>>,
     /// Track which (namespace, id) pairs have had increment_access_count called.
     incremented_ids: Mutex<Vec<(String, String)>>,
+    /// How many times `list_namespaces` was called. Handlers that must reject
+    /// caller input before touching the store assert this stays zero.
+    list_namespaces_calls: AtomicUsize,
+    /// How many times `upsert` was called. Rejection tests assert a refused
+    /// call could not have mutated anything.
+    upsert_calls: AtomicUsize,
+    /// How many times `get` was called. Rejection tests assert a refused
+    /// address never reached a store read.
+    get_calls: AtomicUsize,
+    /// How many times `list` was called. Read routes that must reject caller
+    /// input before scanning a namespace assert this stays zero.
+    list_calls: AtomicUsize,
+    /// How many times `delete` was called. Address-validation tests assert a
+    /// refused id never reached the destructive write.
+    delete_calls: AtomicUsize,
+    /// The namespaced graph body `export_graph` returns. Handler tests seed a
+    /// global/other fixture and assert the route's own namespace filter.
+    export_graph: Mutex<serde_json::Value>,
+    /// The pinned generation set `active_generations` reports by default.
+    /// Also the publication lock: a setter and the snapshot fallback hold it
+    /// while they change or read the `(generation set, publication version)`
+    /// pair, so a concurrent writer cannot tear the pair.
+    active_generations: Mutex<HashSet<u64>>,
+    /// The pinned source rows `active_generation_snapshot` reports by default.
+    /// `None` derives rows from `active_generations` with an empty source key;
+    /// `Some` models real sources, so a source swap is a swap of source keys.
+    active_sources: Mutex<Option<Vec<(String, u64)>>>,
+    /// Optional scripted answers consumed one per `active_generations` call,
+    /// so tests can model an ingest publication racing a pinned read.
+    active_generations_sequence: Mutex<std::collections::VecDeque<HashSet<u64>>>,
+    /// Optional scripted row-pinned snapshots consumed one per
+    /// `active_generation_snapshot` call (ABA-safe bracket tests).
+    active_generation_snapshot_sequence: Mutex<std::collections::VecDeque<Vec<(String, u64, u64)>>>,
+    /// Counts publication-modeling writes (generation setter calls). The
+    /// unscripted snapshot fallback uses this monotonic stamp as its
+    /// publication version, so an A→B→A flip or a same-set source swap is
+    /// detected even though the endpoint tuple looks unchanged.
+    publication_writes: AtomicU64,
+    /// Toggle to make `active_generation_snapshot` fail as an unsupported or
+    /// corrupt store does.
+    snapshot_fails: Mutex<bool>,
+    /// How many upcoming snapshot reads fail transiently, so a retry policy
+    /// can be tested against a fault that clears.
+    snapshot_failures_remaining: AtomicUsize,
+    /// Optional override for `any_metadata_contains`. `Some(v)` returns `v`
+    /// without consulting rows; `None` computes from rows (the default). Used
+    /// to model a stale or unanswerable existence probe deterministically.
+    any_metadata_contains_result: Mutex<Option<Option<bool>>>,
 }
 
 impl MockStore {
@@ -46,8 +108,133 @@ impl MockStore {
             rows: Mutex::new(Vec::new()),
             search_fails: Mutex::new(false),
             get_fails: Mutex::new(false),
+            get_many_fails_for: Mutex::new(None),
+            list_failure: Mutex::new(None),
             incremented_ids: Mutex::new(Vec::new()),
+            list_namespaces_calls: AtomicUsize::new(0),
+            upsert_calls: AtomicUsize::new(0),
+            get_calls: AtomicUsize::new(0),
+            list_calls: AtomicUsize::new(0),
+            delete_calls: AtomicUsize::new(0),
+            export_graph: Mutex::new(serde_json::json!({"nodes": [], "links": []})),
+            active_generations: Mutex::new(HashSet::new()),
+            active_sources: Mutex::new(None),
+            active_generations_sequence: Mutex::new(std::collections::VecDeque::new()),
+            active_generation_snapshot_sequence: Mutex::new(std::collections::VecDeque::new()),
+            publication_writes: AtomicU64::new(0),
+            snapshot_fails: Mutex::new(false),
+            snapshot_failures_remaining: AtomicUsize::new(0),
+            any_metadata_contains_result: Mutex::new(None),
         }
+    }
+
+    /// Pin the generation set `active_generations` reports. This models a
+    /// publication write, so it advances the snapshot fallback's version even
+    /// when the set ends up unchanged (a source swap or an A→B→A restore).
+    pub fn set_active_generations(&self, active: HashSet<u64>) {
+        // The set and the version are one publication: hold the publication
+        // lock across both so the fallback never reads a torn pair.
+        let mut generations = self.active_generations.lock().expect("mock store lock");
+        *generations = active;
+        self.publication_writes.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// Pin the source rows `active_generation_snapshot` reports. This models a
+    /// publication write on real sources: swapping `src/a.rs` for `src/b.rs`
+    /// at the same generation is still a new publication, so it advances the
+    /// fallback's version under the same publication lock.
+    pub fn set_active_sources(&self, sources: Vec<(String, u64)>) {
+        let _publication = self.active_generations.lock().expect("mock store lock");
+        *self.active_sources.lock().expect("mock store lock") = Some(sources);
+        self.publication_writes.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// Script successive `active_generations` answers; the pinned set answers
+    /// once the script is exhausted.
+    pub fn set_active_generations_sequence(&self, sequence: Vec<HashSet<u64>>) {
+        *self
+            .active_generations_sequence
+            .lock()
+            .expect("mock store lock") = sequence.into();
+    }
+
+    /// Compatibility alias for the #700 precheck tests: consume `seq` in order
+    /// and pin its last value, so an exhausted script repeats it as the old
+    /// FIFO helper did. An empty script pins the empty set instead of leaving a
+    /// previous pin in place.
+    pub fn set_active_generations_seq(&self, seq: Vec<HashSet<u64>>) {
+        let last = seq.last().cloned().unwrap_or_default();
+        self.set_active_generations(last);
+        self.set_active_generations_sequence(seq);
+    }
+
+    /// Script successive `active_generation_snapshot` answers (row-pinned).
+    pub fn set_active_generation_snapshot_seq(&self, seq: Vec<Vec<(String, u64, u64)>>) {
+        *self
+            .active_generation_snapshot_sequence
+            .lock()
+            .expect("mock store lock") = seq.into();
+    }
+
+    /// Make `active_generation_snapshot` fail, as a store that cannot report
+    /// the row-pinned snapshot (or one with a corrupt stamp) does.
+    pub fn set_active_generation_snapshot_fails(&self, fails: bool) {
+        *self.snapshot_fails.lock().expect("mock store lock") = fails;
+    }
+
+    /// Make the next `times` snapshot reads fail, then succeed: a transient
+    /// fault a retry can recover from, unlike the persistent toggle above.
+    pub fn fail_active_generation_snapshot_times(&self, times: usize) {
+        self.snapshot_failures_remaining
+            .store(times, Ordering::SeqCst);
+    }
+
+    /// Override `any_metadata_contains` with a fixed answer. `Some(v)` returns
+    /// `v` without consulting rows; `None` restores the default row scan.
+    pub fn set_any_metadata_contains_result(&self, value: Option<Option<bool>>) {
+        *self
+            .any_metadata_contains_result
+            .lock()
+            .expect("mock store lock") = value;
+    }
+
+    /// Remaining scripted snapshot answers (0 means the full scripted ABA
+    /// sequence was consumed).
+    pub fn active_generation_snapshot_seq_remaining(&self) -> usize {
+        self.active_generation_snapshot_sequence
+            .lock()
+            .expect("mock store lock")
+            .len()
+    }
+
+    /// The number of `list_namespaces` calls this store has served.
+    pub fn list_namespaces_calls(&self) -> usize {
+        self.list_namespaces_calls.load(Ordering::SeqCst)
+    }
+
+    /// The number of `get` calls this store has served.
+    pub fn get_calls(&self) -> usize {
+        self.get_calls.load(Ordering::SeqCst)
+    }
+
+    /// The number of `list` calls this store has served.
+    pub fn list_calls(&self) -> usize {
+        self.list_calls.load(Ordering::SeqCst)
+    }
+
+    /// The number of `upsert` calls this store has served.
+    pub fn upsert_calls(&self) -> usize {
+        self.upsert_calls.load(Ordering::SeqCst)
+    }
+
+    /// The number of `delete` calls this store has served.
+    pub fn delete_calls(&self) -> usize {
+        self.delete_calls.load(Ordering::SeqCst)
+    }
+
+    /// Seed the namespaced graph body `export_graph` returns.
+    pub fn set_export_graph(&self, value: serde_json::Value) {
+        *self.export_graph.lock().expect("mock store lock") = value;
     }
 
     /// The `hit_count` the store holds for a row, exactly as it is persisted.
@@ -75,6 +262,22 @@ impl MockStore {
             .clone()
     }
 
+    /// Make the next `times` listings of `memory_type` in `namespace` fail.
+    pub(crate) fn fail_list(
+        &self,
+        namespace: &str,
+        memory_type: &str,
+        failure: ListFailure,
+        times: usize,
+    ) {
+        *self.list_failure.lock().expect("mock store lock") = Some((
+            namespace.to_string(),
+            memory_type.to_string(),
+            failure,
+            times,
+        ));
+    }
+
     /// Configure whether `search` and `search_with_domain` should fail.
     /// Used by tests to exercise error paths.
     pub(crate) fn set_search_fails(&self, fails: bool) {
@@ -84,6 +287,13 @@ impl MockStore {
     /// Configure whether `get` should fail, as a store read error would.
     pub(crate) fn set_get_fails(&self, fails: bool) {
         *self.get_fails.lock().expect("mock store lock") = fails;
+    }
+
+    /// Make `get_many` fail when it is asked for exactly `namespaces`, so a
+    /// test can fail one keyed read and let another through.
+    pub(crate) fn set_get_many_fails_for(&self, namespaces: Option<&[&str]>) {
+        *self.get_many_fails_for.lock().expect("mock store lock") =
+            namespaces.map(|ns| ns.iter().map(|n| n.to_string()).collect());
     }
 }
 
@@ -106,6 +316,7 @@ impl VectorStore for MockStore {
         vector: Vec<f32>,
         payload: MemoryPayload,
     ) -> Result<UpsertReport> {
+        self.upsert_calls.fetch_add(1, Ordering::SeqCst);
         let mut rows = self.rows.lock().expect("mock store lock");
         let row = Row {
             namespace: namespace.to_string(),
@@ -158,15 +369,14 @@ impl VectorStore for MockStore {
 
     async fn search_with_domain(
         &self,
-        namespace: &str,
-        _vector: Vec<f32>,
-        limit: usize,
-        _include_tasks: bool,
-        _include_archived: bool,
-        domains: &[String],
-        _query_text: Option<&str>,
-        _exact: bool,
+        request: DomainSearchRequest<'_>,
     ) -> Result<DomainSearchOutcome> {
+        let DomainSearchRequest {
+            namespace,
+            domains,
+            limit,
+            ..
+        } = request;
         if *self.search_fails.lock().expect("mock store lock") {
             return Err(anyhow::anyhow!(
                 "MockStore search_with_domain configured to fail"
@@ -251,6 +461,31 @@ impl VectorStore for MockStore {
         })
     }
 
+    async fn list_marked_registry_rows(
+        &self,
+        namespace: &str,
+        limit: usize,
+    ) -> Result<Vec<SearchResult>> {
+        let rows = self.rows.lock().expect("mock store lock");
+        let mut out: Vec<SearchResult> = rows
+            .iter()
+            .filter(|r| r.namespace == namespace)
+            .filter(|r| r.payload.metadata.get("domain_registry").is_some())
+            .map(|r| SearchResult {
+                id: r.id.clone(),
+                score: 0.0,
+                payload: r.payload.clone(),
+                evidence: None,
+            })
+            .collect();
+        out.sort_by(|a, b| a.id.cmp(&b.id));
+        // Same headroom as the Ladybug query: the canonical row is part of the
+        // marked set, so `limit` alone can hide a second marked row and turn an
+        // ambiguity into a silent pick.
+        out.truncate(limit.saturating_add(1).max(2));
+        Ok(out)
+    }
+
     async fn nearest_by_raw_distance(
         &self,
         namespace: &str,
@@ -290,6 +525,7 @@ impl VectorStore for MockStore {
     }
 
     async fn delete(&self, namespace: &str, id: &str) -> Result<()> {
+        self.delete_calls.fetch_add(1, Ordering::SeqCst);
         let mut rows = self.rows.lock().expect("mock store lock");
         rows.retain(|r| !(r.namespace == namespace && r.id == id));
         Ok(())
@@ -303,12 +539,52 @@ impl VectorStore for MockStore {
         Ok(0)
     }
 
+    /// Answers like the real store: a substring test on the metadata's JSON
+    /// text, over every row of those namespaces and types. A configured
+    /// override wins, so tests can model a stale/unanswerable probe.
+    async fn any_metadata_contains(
+        &self,
+        namespaces: &[&str],
+        memory_types: &[&str],
+        needle: &str,
+    ) -> Result<Option<bool>> {
+        if let Some(forced) = *self
+            .any_metadata_contains_result
+            .lock()
+            .expect("mock store lock")
+        {
+            return Ok(forced);
+        }
+        let rows = self.rows.lock().expect("mock store lock");
+        Ok(Some(rows.iter().any(|r| {
+            namespaces.contains(&r.namespace.as_str())
+                && memory_types.contains(&r.payload.memory_type.as_str())
+                && serde_json::to_string(&r.payload.metadata)
+                    .map(|text| text.contains(needle))
+                    .unwrap_or(true)
+        })))
+    }
+
     async fn list(
         &self,
         namespace: &str,
         user_id: Option<&str>,
         memory_type: Option<&str>,
     ) -> Result<Vec<SearchResult>> {
+        self.list_calls.fetch_add(1, Ordering::SeqCst);
+        if let Some((ns, listed_type, failure, left)) =
+            self.list_failure.lock().expect("mock store lock").as_mut()
+        {
+            if ns == namespace && Some(listed_type.as_str()) == memory_type && *left > 0 {
+                *left -= 1;
+                return Err(match failure {
+                    ListFailure::Busy => {
+                        crate::store::ladybug::StoreBusy::for_tests("listing rows", false)
+                    }
+                    ListFailure::Other => anyhow::anyhow!("mock list failure"),
+                });
+            }
+        }
         let rows = self.rows.lock().expect("mock store lock");
         Ok(rows
             .iter()
@@ -328,7 +604,38 @@ impl VectorStore for MockStore {
             .collect())
     }
 
+    async fn get_many(
+        &self,
+        namespaces: &[&str],
+        ids: &[String],
+    ) -> Result<Vec<(String, MemoryPayload)>> {
+        if let Some(failing) = self
+            .get_many_fails_for
+            .lock()
+            .expect("mock store lock")
+            .as_ref()
+        {
+            if failing
+                .iter()
+                .map(String::as_str)
+                .eq(namespaces.iter().copied())
+            {
+                return Err(anyhow::anyhow!("MockStore get_many configured to fail"));
+            }
+        }
+        let mut out = Vec::new();
+        for namespace in namespaces {
+            for id in ids {
+                if let Some((_, payload)) = self.get(namespace, id).await? {
+                    out.push((id.clone(), payload));
+                }
+            }
+        }
+        Ok(out)
+    }
+
     async fn get(&self, namespace: &str, id: &str) -> Result<Option<(Vec<f32>, MemoryPayload)>> {
+        self.get_calls.fetch_add(1, Ordering::SeqCst);
         if *self.get_fails.lock().expect("mock store lock") {
             return Err(anyhow::anyhow!("MockStore get configured to fail"));
         }
@@ -343,7 +650,80 @@ impl VectorStore for MockStore {
         Ok(RelocateOutcome::SameNamespace)
     }
 
+    async fn active_generations(&self, _namespace: &str) -> Result<HashSet<u64>> {
+        if let Some(scripted) = self
+            .active_generations_sequence
+            .lock()
+            .expect("mock store lock")
+            .pop_front()
+        {
+            return Ok(scripted);
+        }
+        Ok(self
+            .active_generations
+            .lock()
+            .expect("mock store lock")
+            .clone())
+    }
+
+    async fn active_generation_snapshot(
+        &self,
+        _namespace: &str,
+    ) -> Result<Vec<(String, u64, u64)>> {
+        if *self.snapshot_fails.lock().expect("mock store lock")
+            || self
+                .snapshot_failures_remaining
+                .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+                .is_ok()
+        {
+            return Err(anyhow::anyhow!(
+                "MockStore active_generation_snapshot configured to fail"
+            ));
+        }
+        if let Some(scripted) = self
+            .active_generation_snapshot_sequence
+            .lock()
+            .expect("mock store lock")
+            .pop_front()
+        {
+            return Ok(scripted);
+        }
+        // Fallback for tests that only script the generation set: the
+        // publication version is the monotonic publication-write counter, not
+        // the generation value or the observed set. A constant set with no
+        // writes stays stable (the bracket passes); an A→B→A flip, a same-set
+        // rewrite, or a source swap advances the counter and is caught.
+        // `set_active_generations` and `set_active_sources` are the only
+        // stamped doors; a publish that bypasses them must script exact
+        // snapshot rows.
+        let scripted = self
+            .active_generations_sequence
+            .lock()
+            .expect("mock store lock")
+            .pop_front();
+        // Hold the publication lock while reading the set, the sources, and
+        // the version, matching the setters: the three are one publication.
+        let publication = self.active_generations.lock().expect("mock store lock");
+        let gens = scripted.unwrap_or_else(|| publication.clone());
+        let sources = self.active_sources.lock().expect("mock store lock").clone();
+        let version = self.publication_writes.load(Ordering::SeqCst) + 1;
+        drop(publication);
+        let mut out: Vec<(String, u64, u64)> = match sources {
+            Some(sources) => sources
+                .into_iter()
+                .map(|(source_key, generation)| (source_key, generation, version))
+                .collect(),
+            None => gens
+                .into_iter()
+                .map(|generation| (String::new(), generation, version))
+                .collect(),
+        };
+        out.sort();
+        Ok(out)
+    }
+
     async fn list_namespaces(&self) -> Result<Vec<String>> {
+        self.list_namespaces_calls.fetch_add(1, Ordering::SeqCst);
         let rows = self.rows.lock().expect("mock store lock");
         let mut names: Vec<String> = Vec::new();
         for r in rows.iter() {
@@ -361,7 +741,7 @@ impl VectorStore for MockStore {
         _project_contexts: &HashMap<String, PathBuf>,
         _anchor_override: Option<&crate::source_context::ScopedAnchorOverride>,
     ) -> Result<serde_json::Value> {
-        Ok(serde_json::json!({"nodes": [], "links": []}))
+        Ok(self.export_graph.lock().expect("mock store lock").clone())
     }
 
     async fn increment_access_count(&self, namespace: &str, id: &str) -> Result<()> {
@@ -412,5 +792,20 @@ impl Embedder for StubEmbedder {
 
     fn dimensions(&self) -> usize {
         4
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// An empty script is a real pin of the empty set, not "keep whatever was
+    /// pinned before".
+    #[tokio::test]
+    async fn an_empty_generation_script_clears_the_previous_pin() {
+        let mock = MockStore::new();
+        mock.set_active_generations(HashSet::from([7]));
+        mock.set_active_generations_seq(Vec::new());
+        assert_eq!(mock.active_generations("ns").await.unwrap(), HashSet::new());
     }
 }
