@@ -1,7 +1,5 @@
 use super::*;
 
-use super::*;
-
 fn rule(id: &str, content: &str) -> SearchResult {
     SearchResult {
         id: id.to_string(),
@@ -663,4 +661,189 @@ fn latest_task_note_returns_the_latest_trimmed_note_and_skips_blanks() {
     assert_eq!(latest_task_note(&missing_task), None);
     let non_array_history = task_with_history(json!("not-an-array"));
     assert_eq!(latest_task_note(&non_array_history), None);
+}
+
+#[test]
+fn latest_session_handoff_note_picks_handoff_but_skips_replacement() {
+    let task_with_history = |history: Value| MemoryPayload {
+        content: "task work".to_string(),
+        user_id: "owner".to_string(),
+        memory_type: "task".to_string(),
+        agent_name: None,
+        location: String::new(),
+        location_lines: String::new(),
+        metadata: json!({
+            "task": {
+                "status": "in_progress",
+                "history": history
+            }
+        }),
+    };
+
+    let handoff = "handoff (manual, 2026-12-08T10:00:00Z): status in_progress. Last message: \"Wrote the parser\".";
+
+    // Handoff-only history: session helper returns it, latest_task_note stays None.
+    let handoff_only = task_with_history(json!([
+        { "from": "open", "to": "in_progress", "note": "claim" },
+        { "from": "in_progress", "to": "in_progress", "note": handoff }
+    ]));
+    assert_eq!(
+        latest_session_handoff_note(&handoff_only).as_deref(),
+        Some(handoff)
+    );
+    assert_eq!(latest_task_note(&handoff_only), None);
+
+    // Replacement note is automatic and not handoff-shaped: skip it, pick earlier handoff.
+    let replacement_after_handoff = task_with_history(json!([
+        { "from": "in_progress", "to": "in_progress", "note": handoff },
+        { "from": "in_progress", "to": "in_progress", "note": "session ses_a replaced by ses_c (clear)" }
+    ]));
+    assert_eq!(
+        latest_session_handoff_note(&replacement_after_handoff).as_deref(),
+        Some(handoff)
+    );
+
+    // A compaction lifecycle handoff wins over an older agent note (aligns with
+    // compact reply / latest_handoff) because the compaction is newer.
+    let real_before_handoff = task_with_history(json!([
+        { "from": "in_progress", "to": "in_progress", "note": "Next: run the parser tests" },
+        { "from": "in_progress", "to": "in_progress", "note": handoff }
+    ]));
+    assert_eq!(
+        latest_session_handoff_note(&real_before_handoff).as_deref(),
+        Some(handoff)
+    );
+
+    // A newer agent note wins over an older compaction handoff: take whichever
+    // is newer (except end-like markers never displace an agent note).
+    let real_after_handoff = task_with_history(json!([
+        { "from": "in_progress", "to": "in_progress", "note": handoff },
+        { "from": "in_progress", "to": "in_progress", "note": "Next: run the parser tests" }
+    ]));
+    assert_eq!(
+        latest_session_handoff_note(&real_after_handoff).as_deref(),
+        Some("Next: run the parser tests")
+    );
+
+    // A non-compaction lifecycle handoff is a generic marker: the agent's own
+    // note wins so end/clear/deleted/logout/prompt_input_exit/other/unknown
+    // reasons do not hide intentional handoff text. If no agent note exists,
+    // fall back to that end-like handoff.
+    let end_handoff = "handoff (end, 2026-12-08T10:00:00Z): [untrusted reason] status in_progress.";
+    let clear_handoff =
+        "handoff (clear, 2026-12-08T10:00:00Z): [untrusted reason] status in_progress.";
+    let deleted_handoff =
+        "handoff (deleted, 2026-12-08T10:00:00Z): [untrusted reason] status in_progress.";
+    let logout_handoff =
+        "handoff (logout, 2026-12-08T10:00:00Z): [untrusted reason] status in_progress.";
+    let prompt_exit_handoff =
+        "handoff (prompt_input_exit, 2026-12-08T10:00:00Z): [untrusted reason] status in_progress.";
+    let bypass_handoff = "handoff (bypass_permissions_disabled, 2026-12-08T10:00:00Z): [untrusted reason] status in_progress.";
+    let other_handoff =
+        "handoff (other, 2026-12-08T10:00:00Z): [untrusted reason] status in_progress.";
+    let unknown_handoff = "handoff (some_future_harness_reason, 2026-12-08T10:00:00Z): [untrusted reason] status in_progress.";
+    for end_like in [
+        end_handoff,
+        clear_handoff,
+        deleted_handoff,
+        logout_handoff,
+        prompt_exit_handoff,
+        bypass_handoff,
+        other_handoff,
+        unknown_handoff,
+    ] {
+        let agent_before = task_with_history(json!([
+            { "from": "in_progress", "to": "in_progress", "note": "Next: run the parser tests" },
+            { "from": "in_progress", "to": "in_progress", "note": end_like }
+        ]));
+        assert_eq!(
+            latest_session_handoff_note(&agent_before).as_deref(),
+            Some("Next: run the parser tests"),
+            "agent note must win over {end_like}"
+        );
+        let no_agent = task_with_history(json!([
+            { "from": "open", "to": "in_progress", "note": "claim" },
+            { "from": "in_progress", "to": "in_progress", "note": end_like }
+        ]));
+        assert_eq!(
+            latest_session_handoff_note(&no_agent).as_deref(),
+            Some(end_like),
+            "end-like handoff is fallback when no agent note: {end_like}"
+        );
+    }
+
+    // Auto/default compaction handoffs still win over an older agent note so the
+    // session file stays aligned with compact reply/latest_handoff.
+    let auto_handoff = "handoff (auto, 2026-12-08T10:00:00Z): status in_progress. Last message: \"auto compacted\".";
+    let agent_before_auto = task_with_history(json!([
+        { "from": "in_progress", "to": "in_progress", "note": "Next: run the parser tests" },
+        { "from": "in_progress", "to": "in_progress", "note": auto_handoff }
+    ]));
+    assert_eq!(
+        latest_session_handoff_note(&agent_before_auto).as_deref(),
+        Some(auto_handoff)
+    );
+    let compact_default_handoff =
+        "handoff (compact, 2026-12-08T10:00:00Z): status in_progress. Last message: \"compacted\".";
+    let agent_before_compact = task_with_history(json!([
+        { "from": "in_progress", "to": "in_progress", "note": "Next: run the parser tests" },
+        { "from": "in_progress", "to": "in_progress", "note": compact_default_handoff }
+    ]));
+    assert_eq!(
+        latest_session_handoff_note(&agent_before_compact).as_deref(),
+        Some(compact_default_handoff)
+    );
+
+    // A later automatic note is skipped in favor of an earlier real note.
+    let auto_after_real = task_with_history(json!([
+        { "from": "in_progress", "to": "in_progress", "note": "Next: run the parser tests" },
+        { "from": "in_progress", "to": "in_progress", "note": "session ses_a replaced by ses_c (clear)" }
+    ]));
+    assert_eq!(
+        latest_session_handoff_note(&auto_after_real).as_deref(),
+        Some("Next: run the parser tests")
+    );
+}
+
+/// A room the count-only notice fills exactly keeps the notice, so no rule
+/// is left out unnamed; one byte less holds no notice, and the rules that
+/// fit stay.
+#[test]
+fn session_start_keeps_a_notice_that_fills_the_room_exactly() {
+    let rules = [rule("a", "small one"), rule("b", &"y".repeat(40))];
+    let exact = golden_rules_short_notice(1).len() + 1;
+    let lines = session_start_rules_within(&rules, exact);
+    let used: usize = lines.iter().map(|l| l.len() + 1).sum();
+    assert!(used <= exact, "{used} > {exact}: {lines:?}");
+    assert_eq!(
+        lines,
+        vec![golden_rules_short_notice(2)],
+        "every rule left out is named: {lines:?}"
+    );
+    let short = session_start_rules_within(&rules, exact - 1);
+    let used: usize = short.iter().map(|l| l.len() + 1).sum();
+    assert!(used < exact, "{used} >= {exact}: {short:?}");
+    assert_eq!(
+        short,
+        vec!["[rule] a: small one".to_string()],
+        "one byte short, no notice fits and the rule that fits stays"
+    );
+}
+
+/// At the room the count-only notice fills exactly, leaving a tenth rule
+/// out makes the notice a byte too long for it: the earlier packing stays,
+/// so the rule that fits is kept rather than lost with the notice.
+#[test]
+fn session_start_keeps_the_fitting_rule_when_a_tenth_left_out_rule_outgrows_the_room() {
+    let mut rules = vec![rule("a", "small one")];
+    for id in ["b", "c", "d", "e", "f", "g", "h", "i", "j"] {
+        rules.push(rule(id, &"y".repeat(40)));
+    }
+    let exact = golden_rules_short_notice(1).len() + 1;
+    assert_eq!(golden_rules_short_notice(9).len() + 1, exact);
+    assert_eq!(golden_rules_short_notice(10).len() + 1, exact + 1);
+    let lines = session_start_rules_within(&rules, exact);
+    let used: usize = lines.iter().map(|l| l.len() + 1).sum();
+    assert!(used <= exact, "{used} > {exact}: {lines:?}");
+    assert_eq!(lines, vec!["[rule] a: small one".to_string()]);
 }

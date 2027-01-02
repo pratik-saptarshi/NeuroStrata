@@ -42,6 +42,7 @@ async fn hybrid_rrf_surfaces_lexical_only_code_ast_and_respects_include_code_ast
 
     let hybrid_with_ast = store
         .search_hybrid_with_domain(HybridDomainSearchRequest {
+            principal: "admin",
             namespace: "hyb",
             vector: vec![1.0, 0.0, 0.0, 0.0],
             limit: 5,
@@ -52,19 +53,22 @@ async fn hybrid_rrf_surfaces_lexical_only_code_ast_and_respects_include_code_ast
             query_text: Some("parseCypherQuery"),
             exact: false,
             search_mode: crate::traits::SearchMode::Hybrid,
+            shown: None,
+            keeps: None,
         })
         .await
         .unwrap()
         .results;
 
     assert!(
-            hybrid_with_ast.iter().any(|r| r.id == "ast-target"),
-            "Hybrid RRF + CodeTokenizer must surface camelCase/snake_case code_ast match in top-5: {:?}",
-            result_ids(&hybrid_with_ast)
-        );
+        hybrid_with_ast.iter().any(|r| r.id == "ast-target"),
+        "Hybrid RRF + CodeTokenizer must surface camelCase/snake_case code_ast match in top-5: {:?}",
+        result_ids(&hybrid_with_ast)
+    );
 
     let hybrid_without_ast = store
         .search_hybrid_with_domain(HybridDomainSearchRequest {
+            principal: "admin",
             namespace: "hyb",
             vector: vec![1.0, 0.0, 0.0, 0.0],
             limit: 5,
@@ -75,6 +79,8 @@ async fn hybrid_rrf_surfaces_lexical_only_code_ast_and_respects_include_code_ast
             query_text: Some("parseCypherQuery"),
             exact: false,
             search_mode: crate::traits::SearchMode::Hybrid,
+            shown: None,
+            keeps: None,
         })
         .await
         .unwrap()
@@ -142,6 +148,7 @@ async fn hybrid_rrf_boosts_dual_track_and_reserves_governs_expansion_slot() {
 
     let outcome = store
         .search_hybrid_with_domain(HybridDomainSearchRequest {
+            principal: "admin",
             namespace: "hyb",
             vector: vec![1.0, 0.0, 0.0, 0.0],
             limit: 25,
@@ -152,6 +159,8 @@ async fn hybrid_rrf_boosts_dual_track_and_reserves_governs_expansion_slot() {
             query_text: Some("hybrid_rrf_fusion_engine"),
             exact: false,
             search_mode: crate::traits::SearchMode::Hybrid,
+            shown: None,
+            keeps: None,
         })
         .await
         .unwrap();
@@ -176,8 +185,8 @@ async fn hybrid_rrf_boosts_dual_track_and_reserves_governs_expansion_slot() {
     let top10 = super::reserve_normative_and_expansion_slots(outcome.results, 10);
     assert_eq!(top10.len(), 10);
     assert!(
-            top10.iter().any(|r| r.id == "governing-rule"),
-            "slot reservation must preserve the 1-hop GOVERNS rule in top-10 despite 10 structural code_ast hits: {:?}",
-            result_ids(&top10)
-        );
+        top10.iter().any(|r| r.id == "governing-rule"),
+        "slot reservation must preserve the 1-hop GOVERNS rule in top-10 despite 10 structural code_ast hits: {:?}",
+        result_ids(&top10)
+    );
 }

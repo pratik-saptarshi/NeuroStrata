@@ -315,10 +315,10 @@ impl HolderMark {
 }
 
 fn warn_if_long_turn(released: Option<TurnHolder>) {
-    if let Some(holder) = released {
-        if holder.since.elapsed() > LONG_TURN_WARN {
-            tracing::warn!("long store turn: {}", holder.describe_full());
-        }
+    if let Some(holder) = released
+        && holder.since.elapsed() > LONG_TURN_WARN
+    {
+        tracing::warn!("long store turn: {}", holder.describe_full());
     }
 }
 
@@ -587,7 +587,8 @@ pub const BUSY_RETRY_WINDOW: std::time::Duration = std::time::Duration::from_sec
 /// become a refusal.
 ///
 /// Each read is retried on its own, so a busy read never repeats the reads
-/// that finished before it. The window runs from [`BusyRetry::start`], and
+/// that finished before it. A read that covers several listings in one store
+/// turn (the guard's) is repeated whole. The window runs from [`BusyRetry::start`], and
 /// the time reads spend running counts against it. After it, each read still
 /// gets its first try, and a busy one fails. So `n` reads wait at most the
 /// window plus `n - 1` read waits: the last retry belongs to the second read
@@ -665,6 +666,18 @@ pub(super) async fn bounded<T>(
     }
 }
 
+use super::CheckpointLatch;
+use super::Dirty;
+use super::ENGINE_CALLS_FINISHED;
+use super::ENGINE_CALLS_STARTED;
+use super::LadybugStore;
+use super::MarkDirtyOnDrop;
+use super::READ_TURNS_BUSY;
+#[cfg(test)]
+use super::TURN_WAIT;
+use super::WRITE_COLLISION_RETRIES;
+use super::WRITE_COLLISIONS;
+use super::WRITES_ABANDONED;
 use super::acquire_cap_lock_exclusive;
 use super::cap_lock_path_for;
 use super::compute_cap_lock_deadline;
@@ -673,7 +686,7 @@ use super::explain_engine_error;
 use super::is_write_collision;
 use super::measure_store_bytes_at;
 use super::migration_write_budget;
-use super::stop_checkpoints_after_pool_failure;
+use super::stop_checkpoints_after_failure;
 #[cfg(test)]
 use super::store_fault_key;
 use super::store_full_error;
@@ -681,18 +694,6 @@ use super::stored_registry_row_in_conn;
 use super::would_exceed_cap;
 use super::write_queue_wait_budget;
 use super::write_turn_budget;
-use super::CheckpointLatch;
-use super::Dirty;
-use super::LadybugStore;
-use super::MarkDirtyOnDrop;
-use super::ENGINE_CALLS_FINISHED;
-use super::ENGINE_CALLS_STARTED;
-use super::READ_TURNS_BUSY;
-#[cfg(test)]
-use super::TURN_WAIT;
-use super::WRITES_ABANDONED;
-use super::WRITE_COLLISIONS;
-use super::WRITE_COLLISION_RETRIES;
 #[cfg(test)]
 use crate::store::ladybug::fault_injection;
 use crate::traits::MemoryPayload;
@@ -1044,11 +1045,11 @@ impl LadybugStore {
             if let Some(message) = outcome.as_ref().err().and_then(store_busy_message) {
                 tracing::debug!("write turn ended busy: {message}");
             }
-            eprintln!(
+            crate::util::stderr_line(format_args!(
                 "DIAGNOSTIC: gave up waiting on {} -- engine: {}",
                 what,
                 engine_stats()
-            );
+            ));
         }
 
         // Dirty marking moved into the blocking task: a caller that gave up
@@ -1104,7 +1105,7 @@ impl LadybugStore {
                 let _dirty = dirty.map(|dirty| MarkDirtyOnDrop { dirty });
                 let result = f(&conn);
                 if let Err(e) = &result {
-                    stop_checkpoints_after_pool_failure(&conn, &latch, e, false);
+                    stop_checkpoints_after_failure(&conn, &latch, e, false);
                 }
                 result
             })()
@@ -1144,7 +1145,9 @@ impl LadybugStore {
 
     /// Logs a turn while it is still held too long, so a stuck one shows up
     /// even when no other call waits for it. Runs until it is dropped.
-    pub(crate) fn watch_held_turn(&self) -> impl std::future::Future<Output = ()> + Send + 'static {
+    pub(crate) fn watch_held_turn(
+        &self,
+    ) -> impl std::future::Future<Output = ()> + Send + 'static + use<> {
         let slot = Arc::clone(&self.turn_holder);
         async move {
             let mut logged = None;
@@ -1224,7 +1227,7 @@ impl LadybugStore {
                 let conn = Connection::new(&db)?;
                 let result = f(&conn);
                 if let Err(e) = &result {
-                    stop_checkpoints_after_pool_failure(&conn, &latch, e, false);
+                    stop_checkpoints_after_failure(&conn, &latch, e, false);
                 }
                 result
             })()
@@ -1281,6 +1284,14 @@ impl LadybugStore {
     #[cfg(test)]
     pub(crate) async fn hold_turn_for_tests(&self) -> tokio::sync::OwnedMutexGuard<()> {
         Arc::clone(&self.write_lock).lock_owned().await
+    }
+
+    /// Tests only: how many read turns this store has been asked for, busy
+    /// or not, so a test can pin how many times a call waits for the store.
+    #[cfg(test)]
+    pub(crate) fn read_attempts_for_tests(&self) -> usize {
+        self.read_attempts
+            .load(std::sync::atomic::Ordering::Relaxed)
     }
 }
 

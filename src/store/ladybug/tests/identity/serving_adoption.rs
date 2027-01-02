@@ -1,9 +1,8 @@
 use super::*;
 use crate::store::ladybug::tests::common::{
-    allow_unverified_wal_recovery, plant_corrupted_uncheckpointed_wal, read_sidecar,
+    WAL_ENV_LOCK, allow_unverified_wal_recovery, plant_corrupted_uncheckpointed_wal, read_sidecar,
     restore_model_env, restore_wal_env, serving_descriptor_dims, serving_descriptor_for,
     store_state_fixture, store_state_payload, without_model_env, write_embedders_config,
-    WAL_ENV_LOCK,
 };
 use crate::store::ladybug::tests::identity::support::{
     data_bearing_store_fixture, physical_embedding_width,
@@ -575,6 +574,7 @@ async fn set_serving_descriptor_binds_post_construction() {
     assert!(embedding_identity_refusal_message(&err).is_some(), "{err}");
     let err = store
         .search_with_domain(crate::traits::DomainSearchRequest {
+            principal: "admin",
             namespace: "probe",
             vector: vec![0.1, 0.2, 0.3, 0.4],
             limit: 5,

@@ -128,17 +128,19 @@ pub struct StorageStatus {
     #[serde(default)]
     pub wal_age_secs: Option<u64>,
     /// Whether this process stopped checkpointing because one ran out of
-    /// buffer pool (#211). While set, the engine's `auto_checkpoint` and
-    /// `force_checkpoint_on_close` are off on the shared database config, so
-    /// writes stay in the write-ahead log until a later checkpoint succeeds or
-    /// the process is restarted with a larger pool. Defaults to `false` so
-    /// older clients deserialize the status unchanged.
+    /// buffer pool (#211) or failed with a storage or IO error. While set, the
+    /// engine's `auto_checkpoint` and `force_checkpoint_on_close` are turned
+    /// off on the shared database config (if a `CALL` to do so fails, stderr
+    /// says the engine may keep retrying), so writes stay in the write-ahead
+    /// log until a later checkpoint succeeds or the process restarts. Defaults
+    /// to `false` so older clients deserialize the status unchanged.
     #[serde(default)]
     pub checkpoints_stopped: bool,
     /// Checkpoints skipped because `checkpoints_stopped` was set (#211). A
     /// skip is not an attempt: it is counted here and never in
-    /// `checkpoint_failures`, which only moves when a CHECKPOINT ran and
-    /// failed. Monotonic for the life of the process.
+    /// `checkpoint_failures`, which moves when a periodic or explicit
+    /// checkpoint failed, including one that timed out waiting for the store.
+    /// Monotonic for the life of the process.
     #[serde(default)]
     pub checkpoint_skips: u64,
 }
@@ -264,7 +266,9 @@ pub fn list_wal_recovery_artifacts(
 }
 
 /// Prune WAL recovery artifacts beside `store_path` beyond `keep` (clamped to
-/// at least 1), returning the removed paths (#195).
+/// at least 1), returning the removed paths (#195). Only tests call it; the
+/// store prunes through [`prune_wal_recovery_artifacts_except`].
+#[cfg(test)]
 pub fn prune_wal_recovery_artifacts(store_path: &Path, keep: usize) -> Vec<PathBuf> {
     prune_wal_recovery_artifacts_except(store_path, keep, &[])
 }
@@ -273,7 +277,7 @@ pub fn prune_wal_recovery_artifacts(store_path: &Path, keep: usize) -> Vec<PathB
 /// `keep_paths`**, returning the removed paths (#207).
 ///
 /// The retained set is the newest `keep` artifacts (as
-/// [`prune_wal_recovery_artifacts`] does) **plus** every protected path, so a
+/// `prune_wal_recovery_artifacts` does) **plus** every protected path, so a
 /// caller that has just recorded copies of the current WAL pair cannot have one
 /// of them deleted by a retention budget of 1. Protected paths that already fall
 /// inside the newest `keep` are not double-counted; ones outside it simply
@@ -361,6 +365,12 @@ fn recorded_checkpoint_latch(store_path: &Path) -> CheckpointLatchStatus {
     let guard = map.lock().unwrap_or_else(|e| e.into_inner());
     guard.get(store_path).copied().unwrap_or_default()
 }
+
+/// Held by every test that fails a checkpoint or reads the process-global
+/// failure count, so they don't run beside each other.
+#[cfg(test)]
+pub(crate) static CHECKPOINT_COUNTER_LOCK: tokio::sync::Mutex<()> =
+    tokio::sync::Mutex::const_new(());
 
 /// Record a finished checkpoint. Called from the store's checkpoint path so
 /// `compute_storage_status` reports real hygiene data instead of constants.
@@ -668,7 +678,7 @@ pub fn sha256_file(path: &Path) -> Result<String, SnapshotError> {
             })
             .filter(|e| e.path().is_file() || e.file_type().map(|ft| ft.is_file()).unwrap_or(false))
             .collect();
-        entries.sort_by(|a, b| a.file_name().cmp(&b.file_name()));
+        entries.sort_by_key(|e| e.file_name());
         for entry in entries {
             let p = entry.path();
             let mut file = File::open(&p)?;
@@ -821,8 +831,7 @@ pub fn verify_snapshot(dir: &Path) -> Result<SnapshotVerifyReport, SnapshotError
             None => {
                 return Err(SnapshotError::InvalidManifest(format!(
                     "manifest field \"coordinated\" must be a boolean in a version {} snapshot, got {}",
-                    version,
-                    value
+                    version, value
                 )));
             }
         },
@@ -853,7 +862,12 @@ pub fn verify_snapshot(dir: &Path) -> Result<SnapshotVerifyReport, SnapshotError
     if !legacy && recorded_wal_kind.is_none() {
         return Err(SnapshotError::InvalidManifest(format!(
             "version {} snapshot records no wal_kind; version {} manifests must record {}, {}, {} or {}",
-            version, SNAPSHOT_VERSION, WAL_KIND_ACTIVE, WAL_KIND_FROZEN, WAL_KIND_BOTH, WAL_KIND_NONE
+            version,
+            SNAPSHOT_VERSION,
+            WAL_KIND_ACTIVE,
+            WAL_KIND_FROZEN,
+            WAL_KIND_BOTH,
+            WAL_KIND_NONE
         )));
     }
     let wal_kind = match recorded_wal_kind {
@@ -864,7 +878,7 @@ pub fn verify_snapshot(dir: &Path) -> Result<SnapshotVerifyReport, SnapshotError
             return Err(SnapshotError::InvalidManifest(format!(
                 "unrecognized wal_kind {:?}: expected {}, {}, {} or {}",
                 other, WAL_KIND_ACTIVE, WAL_KIND_FROZEN, WAL_KIND_BOTH, WAL_KIND_NONE
-            )))
+            )));
         }
         None => None,
     };
@@ -1177,6 +1191,7 @@ mod tests {
     /// existed still deserializes (they carry serde defaults).
     #[test]
     fn storage_status_reports_the_checkpoint_latch() {
+        let _guard = CHECKPOINT_COUNTER_LOCK.blocking_lock();
         let dir = temp_dir("checkpoint-latch-status");
         let store = dir.join("s.lbug");
         fs::write(&store, b"db").unwrap();
@@ -1186,9 +1201,9 @@ mod tests {
         assert!(!clean.checkpoints_stopped);
         assert_eq!(clean.checkpoint_skips, 0);
 
-        record_checkpoint_skip(&store);
-        record_checkpoint_skip(&store);
         let failures_before = CHECKPOINT_FAILURES.load(std::sync::atomic::Ordering::Relaxed);
+        record_checkpoint_skip(&store);
+        record_checkpoint_skip(&store);
         record_checkpoints_stopped(&store, true);
         let latched = compute_storage_status(&store, &cfg);
         assert!(
@@ -1253,7 +1268,7 @@ mod tests {
         set(&oldest, 3600);
 
         // keep=1 would drop `middle` and `oldest`; the protected oldest survives.
-        let removed = prune_wal_recovery_artifacts_except(&store, 1, &[oldest.clone()]);
+        let removed = prune_wal_recovery_artifacts_except(&store, 1, std::slice::from_ref(&oldest));
         assert_eq!(
             removed,
             vec![middle.clone()],
@@ -2175,11 +2190,13 @@ mod tests {
 
         let expired = select_expired_snapshots(&root, 2).unwrap();
         assert_eq!(expired.len(), 1);
-        assert!(expired[0]
-            .file_name()
-            .unwrap()
-            .to_string_lossy()
-            .contains("old1"));
+        assert!(
+            expired[0]
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .contains("old1")
+        );
     }
 
     #[test]

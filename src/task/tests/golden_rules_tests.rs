@@ -51,12 +51,14 @@ async fn task_block_drops_entries_whose_row_is_restricted() {
     let current = task_payload_without_retired_entries(&store, "probe", &task).await;
     assert_eq!(
         current.metadata["task"]["subagent_prompt_injection"],
-        json!([
-            TASK_BLOCK_ENTRIES_HEADER,
-            "  - [fact] `fact-public` (memory): Anyone may read this.",
-            "- Mandatory Graph-First Lookup Rule: ...",
-        ]
-        .join("\n"))
+        json!(
+            [
+                TASK_BLOCK_ENTRIES_HEADER,
+                "  - [fact] `fact-public` (memory): Anyone may read this.",
+                "- Mandatory Graph-First Lookup Rule: ...",
+            ]
+            .join("\n")
+        )
     );
 }
 
@@ -139,16 +141,18 @@ async fn task_block_drops_a_cached_preview_of_a_row_that_became_a_rule() {
     let current = task_payload_without_retired_entries(&store, "probe", &task).await;
     assert_eq!(
         current.metadata["task"]["subagent_prompt_injection"],
-        json!([
-            "- Namespace: `probe` | Task ID: `probe-t1` | Goal: Fix the deploy",
-            TASK_BLOCK_ENTRIES_HEADER,
-            "  - [fact] `fact-plain` (memory): The script lives in tools.",
-            "  - [fact] `fact-rule-prefixed-here` (memory): RULE: local note.",
-            TASK_BLOCK_BRIDGES_HEADER,
-            "  - fact-plain -> src/a.rs -> fact-rule-prefixed-here",
-            "- Mandatory Graph-First Lookup Rule: ...",
-        ]
-        .join("\n")),
+        json!(
+            [
+                "- Namespace: `probe` | Task ID: `probe-t1` | Goal: Fix the deploy",
+                TASK_BLOCK_ENTRIES_HEADER,
+                "  - [fact] `fact-plain` (memory): The script lives in tools.",
+                "  - [fact] `fact-rule-prefixed-here` (memory): RULE: local note.",
+                TASK_BLOCK_BRIDGES_HEADER,
+                "  - fact-plain -> src/a.rs -> fact-rule-prefixed-here",
+                "- Mandatory Graph-First Lookup Rule: ...",
+            ]
+            .join("\n")
+        ),
         "a row that became a rule leaves the entries and the bridges"
     );
 
@@ -158,14 +162,16 @@ async fn task_block_drops_a_cached_preview_of_a_row_that_became_a_rule() {
     let current = task_payload_without_retired_entries(&store, "probe", &task).await;
     assert_eq!(
         current.metadata["task"]["subagent_prompt_injection"],
-        json!([
-            "- Namespace: `probe` | Task ID: `probe-t1` | Goal: Fix the deploy",
-            TASK_BLOCK_ENTRIES_HEADER,
-            TASK_BLOCK_UNCHECKED_LINE,
-            "  - [fact] `fact-plain` (memory): The script lives in tools.",
-            "- Mandatory Graph-First Lookup Rule: ...",
-        ]
-        .join("\n")),
+        json!(
+            [
+                "- Namespace: `probe` | Task ID: `probe-t1` | Goal: Fix the deploy",
+                TASK_BLOCK_ENTRIES_HEADER,
+                TASK_BLOCK_UNCHECKED_LINE,
+                "  - [fact] `fact-plain` (memory): The script lives in tools.",
+                "- Mandatory Graph-First Lookup Rule: ...",
+            ]
+            .join("\n")
+        ),
         "a failed global check keeps no preview it could not clear, and says so"
     );
 
@@ -174,70 +180,16 @@ async fn task_block_drops_a_cached_preview_of_a_row_that_became_a_rule() {
     let current = task_payload_without_retired_entries(&store, "probe", &task).await;
     assert_eq!(
         current.metadata["task"]["subagent_prompt_injection"],
-        json!([
-            "- Namespace: `probe` | Task ID: `probe-t1` | Goal: Fix the deploy",
-            TASK_BLOCK_ENTRIES_HEADER,
-            TASK_BLOCK_UNCHECKED_LINE,
-            "- Mandatory Graph-First Lookup Rule: ...",
-        ]
-        .join("\n")),
+        json!(
+            [
+                "- Namespace: `probe` | Task ID: `probe-t1` | Goal: Fix the deploy",
+                TASK_BLOCK_ENTRIES_HEADER,
+                TASK_BLOCK_UNCHECKED_LINE,
+                "- Mandatory Graph-First Lookup Rule: ...",
+            ]
+            .join("\n")
+        ),
         "a failed first read keeps no cached preview"
-    );
-}
-
-/// A rule, or a pinned row (a Golden Rule), is never cut in the nudge: an
-/// exception past the preview length still reaches the agent (rule
-/// daae1465).
-#[tokio::test]
-async fn ruling_nudge_quotes_a_rule_and_a_pinned_fact_whole() {
-    let head = format!(
-        "Wait for fork CI to pass before sending a PR upstream {}",
-        "a".repeat(120)
-    );
-    let note = "Owner: no need to wait for fork CI; builds are slow";
-
-    // An unpinned rule: whole because it is a rule.
-    let store = store_with_namespace("MyProj").await;
-    let rule = format!("{head}, except for docs-only changes.");
-    let rule_id = seed_ruling_row(&store, "MyProj", "rule", &rule, json!({})).await;
-    let rows = ruling_candidates(
-        &emb(),
-        &store,
-        "MyProj",
-        Some(note),
-        None,
-        ruling_deadline(),
-    )
-    .await
-    .expect("a ruling note");
-    let nudge = ruling_nudge("t-1", Some(note), Some(&rows));
-    let nudge = nudge.as_str().expect("a nudge");
-    assert!(nudge.contains(&rule_id), "{nudge}");
-    assert!(
-        nudge.contains("except for docs-only changes."),
-        "an unpinned rule is quoted whole: {nudge}"
-    );
-
-    // A pinned fact: whole because it counts as a Golden Rule.
-    let store = store_with_namespace("MyProj").await;
-    let fact = format!("{head}, except on release branches.");
-    let fact_id = seed_ruling_row(&store, "MyProj", "fact", &fact, json!({ "pinned": true })).await;
-    let rows = ruling_candidates(
-        &emb(),
-        &store,
-        "MyProj",
-        Some(note),
-        None,
-        ruling_deadline(),
-    )
-    .await
-    .expect("a ruling note");
-    let nudge = ruling_nudge("t-1", Some(note), Some(&rows));
-    let nudge = nudge.as_str().expect("a nudge");
-    assert!(nudge.contains(&fact_id), "{nudge}");
-    assert!(
-        nudge.contains("except on release branches."),
-        "a pinned fact counts as a Golden Rule and is quoted whole: {nudge}"
     );
 }
 
@@ -462,8 +414,8 @@ async fn conceptual_bridges_leave_out_rows_the_caller_may_not_read() {
             ("RELATES_TO", "mem-via", "mem-rule-m2"),
         ] {
             let q = format!(
-                    "MERGE (a:Memory {{id: '{a}'}}), (b:Memory {{id: '{b}'}}) MERGE (a)-[r:{rel} {{source: 'test', valid_from: 0, valid_to: 0, generation: 0, extractor: 'test', evidence_id: 'e', origin: 'local'}}]->(b)"
-                );
+                "MERGE (a:Memory {{id: '{a}'}}), (b:Memory {{id: '{b}'}}) MERGE (a)-[r:{rel} {{source: 'test', valid_from: 0, valid_to: 0, generation: 0, extractor: 'test', evidence_id: 'e', origin: 'local'}}]->(b)"
+            );
             ladybug
                 .with_conn(move |conn| {
                     conn.query(&q)?;
@@ -811,8 +763,8 @@ async fn restricted_bridge_target_does_not_leak_to_non_readers() {
 
     let edge = |rel: &str, a: &str, b: &str| {
         format!(
-                "MERGE (a:Memory {{id: '{a}'}}), (b:Memory {{id: '{b}'}}) MERGE (a)-[r:{rel} {{source: 'test', valid_from: 0, valid_to: 0, generation: 0, extractor: 'test', evidence_id: 'e', origin: 'local'}}]->(b)"
-            )
+            "MERGE (a:Memory {{id: '{a}'}}), (b:Memory {{id: '{b}'}}) MERGE (a)-[r:{rel} {{source: 'test', valid_from: 0, valid_to: 0, generation: 0, extractor: 'test', evidence_id: 'e', origin: 'local'}}]->(b)"
+        )
     };
     let ladybug = VectorStore::as_any(&*store)
         .downcast_ref::<LadybugStore>()
@@ -1341,4 +1293,67 @@ async fn task_payload_keeps_entry_when_global_same_id_fact_is_not_golden() {
             .metadata["task"]["subagent_prompt_injection"],
         json!(block)
     );
+}
+
+/// task_list rebuilds every in-progress block it returns. A stored block
+/// that names the goal but lacks the standard header (an imported or old
+/// task) is not passed on as is: its rules may be stale (g81j).
+#[tokio::test]
+async fn task_list_rebuilds_a_cached_block_without_the_header() {
+    let store = store_with_namespace("MyProj").await;
+    store
+        .upsert(
+            "MyProj",
+            "rule-current",
+            StubEmbedder
+                .embed("ALWAYS: the current public rule")
+                .await
+                .unwrap(),
+            MemoryPayload {
+                content: "ALWAYS: the current public rule".to_string(),
+                user_id: "owner".to_string(),
+                memory_type: "rule".to_string(),
+                agent_name: None,
+                location: String::new(),
+                location_lines: String::new(),
+                metadata: json!({ "pinned": true }),
+            },
+        )
+        .await
+        .expect("seed rule");
+    let id = create_task(&store, "MyProj", "fix the gate", 2).await;
+    let (assignee, session) = ("agent", "s1");
+    handle_task_claim(
+        json!({ "namespace": "MyProj", "id": id, "assignee": assignee, "session_id": session }),
+        store.clone(),
+    )
+    .await;
+    let (vector, mut payload) = store.get("MyProj", &id).await.unwrap().unwrap();
+    let stale = [
+        format!("- Namespace: `MyProj` | Task ID: `{id}` | Goal: fix the gate"),
+        "  - [GOLDEN rule] `rule-stale`: ALWAYS: the stale old rule".to_string(),
+        "- Old instructions: do something else".to_string(),
+    ]
+    .join("\n");
+    payload.metadata["task"]["subagent_prompt_injection"] = json!(stale);
+    store.upsert("MyProj", &id, vector, payload).await.unwrap();
+
+    let listed: Value = serde_json::from_str(
+        &handle_task_list(
+            json!({ "namespace": "MyProj", "status": "in_progress", "include_prompt_injection": true }),
+            store.clone(),
+        )
+        .await,
+    )
+    .unwrap();
+    let block = listed["tasks"][0]["subagent_prompt_injection"]
+        .as_str()
+        .expect("a block");
+    assert!(
+        block.starts_with("### NeuroStrata Task & Graph Context"),
+        "{block}"
+    );
+    assert!(block.contains("ALWAYS: the current public rule"), "{block}");
+    assert!(!block.contains("the stale old rule"), "{block}");
+    assert!(!block.contains("Old instructions"), "{block}");
 }

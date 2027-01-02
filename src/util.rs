@@ -42,6 +42,13 @@ pub(crate) fn home_dir() -> Option<std::path::PathBuf> {
     dirs::home_dir()
 }
 
+/// Write one line to stderr without panicking. `eprintln!` panics when the
+/// write fails, and stderr is often a log file on the same volume as the store:
+/// a warning about a full disk must not take the process down with it.
+pub(crate) fn stderr_line(args: std::fmt::Arguments<'_>) {
+    use std::io::Write;
+    let _ = writeln!(std::io::stderr().lock(), "{args}");
+}
 /// Cut an open file to `len` bytes, also when it was opened only for appending.
 #[cfg(not(windows))]
 pub(crate) fn truncate_open_file(file: &std::fs::File, len: u64) -> std::io::Result<()> {
@@ -75,7 +82,7 @@ pub(crate) fn truncate_open_file(file: &std::fs::File, len: u64) -> std::io::Res
 
 #[cfg(windows)]
 #[link(name = "kernel32")]
-extern "system" {
+unsafe extern "system" {
     fn ReOpenFile(
         original: *mut std::ffi::c_void,
         desired_access: u32,

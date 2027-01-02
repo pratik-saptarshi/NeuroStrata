@@ -908,6 +908,18 @@ pub(crate) enum TaskCommands {
         /// bypasses the daemon and the lock; `namespace` is ignored.
         #[arg(long)]
         self_test: bool,
+
+        /// Gate this commit instead of the checkout: the doc gate takes the
+        /// changed paths and added lines only from the committed range ending
+        /// at it, and runs its file checks on that commit's own docs/ folder.
+        /// The pre-push hook passes each pushed ref's commit (#1076).
+        #[arg(long)]
+        rev: Option<String>,
+
+        /// The local ref being pushed (`refs/heads/<branch>`): its branch
+        /// scopes the in-progress claim check and names the upstream.
+        #[arg(long = "ref", requires = "rev")]
+        git_ref: Option<String>,
     },
 
     /// The gate as an advisory report: violations, staleness, counts. Always exits 0
@@ -1695,7 +1707,7 @@ enum TaxonomyCommands {
         /// Comma-separated contrasting concept slugs
         #[arg(long, value_delimiter = ',')]
         contrasts_with: Vec<String>,
-        /// Realization status (unimplemented|partial|production|superseded)
+        /// Realization status (unknown|unimplemented|partial|implemented|external_only)
         #[arg(long)]
         realization_status: Option<String>,
         /// Optional requested principal
@@ -2322,10 +2334,10 @@ fn surface_pending_model_choice() {
 /// no database path to follow, so the breadcrumbs go to the config
 /// directory itself.
 fn crash_dir() -> std::path::PathBuf {
-    if let Ok(config) = Config::from_default_path() {
-        if let Some(parent) = config.db_path.parent() {
-            return parent.join("crash");
-        }
+    if let Ok(config) = Config::from_default_path()
+        && let Some(parent) = config.db_path.parent()
+    {
+        return parent.join("crash");
     }
     crate::util::home_dir()
         .unwrap_or_else(|| std::path::PathBuf::from("."))
@@ -2682,9 +2694,9 @@ fn take_daemon_lock(db_path: &std::path::Path) -> anyhow::Result<std::fs::File> 
             }
             None => {
                 return Err(anyhow::anyhow!(
-                "Another NeuroStrata daemon, or a CLI command working on the store, holds {:?}.",
-                db_path
-            ))
+                    "Another NeuroStrata daemon, or a CLI command working on the store, holds {:?}.",
+                    db_path
+                ));
             }
         }
     }
@@ -2742,6 +2754,47 @@ async fn prepare_fallback_write_store(
 /// presence says nothing about whether one is running.
 fn proxy_should_wait_for_daemon(db_path: Option<&str>) -> bool {
     db_path.is_some_and(|p| daemon_holds_lock(std::path::Path::new(p)))
+}
+
+/// What the lock-held background monitor should do on one poll.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LockHeldRecoveryAction {
+    /// Daemon answered health, or lock released; nothing to do.
+    Stop,
+    /// Lock still held and daemon not healthy yet; keep waiting.
+    Wait,
+}
+
+/// Pure decision for the lock-held proxy monitor. Never spawns a replacement:
+/// after intentional shutdown the lock is released while health is down, and
+/// spawning would fight shutdown/upgrade. The next proxy start sees no lock and
+/// spawns safely.
+fn lock_held_recovery_action(lock_held: bool, health_ok: bool) -> LockHeldRecoveryAction {
+    if health_ok || !lock_held {
+        LockHeldRecoveryAction::Stop
+    } else {
+        LockHeldRecoveryAction::Wait
+    }
+}
+
+fn spawn_detached_daemon(resolved_addr: &crate::daemon_addr::DaemonAddr) -> anyhow::Result<()> {
+    let exe =
+        std::env::current_exe().unwrap_or_else(|_| std::path::PathBuf::from("neurostrata-mcp"));
+    let mut daemon = std::process::Command::new(exe);
+    daemon
+        .arg("daemon")
+        .arg("--addr")
+        .arg(resolved_addr.addr())
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    // The daemon is shared by every session: it must never inherit the
+    // starting session's identity from the environment, or every other
+    // session's claim is refused (or any id passes). Identity travels
+    // per call instead (#433 point 1, #517).
+    crate::task::strip_host_session_env(&mut daemon);
+    daemon.spawn()?;
+    Ok(())
 }
 
 /// Whether a store is already present at `db_path`.
@@ -2808,7 +2861,7 @@ fn fallback_read_only_command(cmd: &Commands) -> bool {
 /// `--no-open` gate (#209), "cannot show it is free" is not "free", and every
 /// caller is safer waiting or refusing than starting a second daemon or
 /// opening the store under a live one.
-fn daemon_holds_lock(db_path: &std::path::Path) -> bool {
+pub(crate) fn daemon_holds_lock(db_path: &std::path::Path) -> bool {
     // Read-only status probes must not create the lock file: open_daemon_lock
     // opens with .create(true), so an absent-but-unheld lock would be
     // materialized just by asking about it.
@@ -2872,7 +2925,7 @@ fn root_show_bindings_from(
 ) -> Result<std::collections::HashMap<String, std::path::PathBuf>, String> {
     match std::fs::symlink_metadata(path) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(std::collections::HashMap::new())
+            return Ok(std::collections::HashMap::new());
         }
         Err(e) => return Err(format!("{}: {e}", path.display())),
         Ok(_) => {}
@@ -3128,17 +3181,17 @@ async fn open_cli_root_registry(
         Ok(file) => match file.try_lock() {
             Ok(()) => Some(file),
             Err(std::fs::TryLockError::WouldBlock) => {
-                return Err("no daemon answered and the store is locked".to_string())
+                return Err("no daemon answered and the store is locked".to_string());
             }
             Err(std::fs::TryLockError::Error(e)) => {
-                return Err(format!("the store lock could not be taken: {e}"))
+                return Err(format!("the store lock could not be taken: {e}"));
             }
         },
         Err(e) => {
             return Err(format!(
                 "the store lock could not be opened ({}): {e}",
                 daemon_lock_path(&config.db_path).display()
-            ))
+            ));
         }
     };
     if probe == DaemonProbe::Silent {
@@ -3261,18 +3314,17 @@ where
     // namespace already applies here, and that refusal installs nothing (no
     // hooks, no plugins). Decide that before installing hooks so moving the
     // hook install earlier does not leave hooks behind on that refusal.
-    if let Ok(ns) = &namespace {
-        if let Ok(Some(found)) = crate::root_marker::find_root_marker(root) {
-            if !found.config.namespace.eq_ignore_ascii_case(ns) {
-                report.err.push(
-                    SetupMarker::OtherNamespace(found.config.namespace.clone())
-                        .message(ns, root)
-                        .unwrap_or_default(),
-                );
-                report.code = 1;
-                return report;
-            }
-        }
+    if let Ok(ns) = &namespace
+        && let Ok(Some(found)) = crate::root_marker::find_root_marker(root)
+        && !found.config.namespace.eq_ignore_ascii_case(ns)
+    {
+        report.err.push(
+            SetupMarker::OtherNamespace(found.config.namespace.clone())
+                .message(ns, root)
+                .unwrap_or_default(),
+        );
+        report.code = 1;
+        return report;
     }
     // Install the hooks BEFORE publishing a marker. A linked worktree whose
     // hooks cannot be installed must not be left with a marker and a cache
@@ -3426,7 +3478,9 @@ async fn run_root_audit(
         }
     };
     let root = match &found {
-        Some(found) if found.config.namespace.eq_ignore_ascii_case(&namespace) => found.root.clone(),
+        Some(found) if found.config.namespace.eq_ignore_ascii_case(&namespace) => {
+            found.root.clone()
+        }
         _ => match cached.filter(|r| crate::paths::is_usable_root(r)) {
             Some(root) => std::path::PathBuf::from(root),
             None => anyhow::bail!(
@@ -3515,6 +3569,39 @@ fn skip_gate_value_skips(value: Option<&str>) -> bool {
     value == Some("1")
 }
 
+/// The full commit id `rev` names in `root`'s repository, or None when it
+/// names no commit.
+fn resolve_commit(root: &std::path::Path, rev: &str) -> Option<String> {
+    // An option-like value is never a commit name; refused before git sees it.
+    if rev.starts_with('-') {
+        return None;
+    }
+    let spec = format!("{rev}^{{commit}}");
+    std::process::Command::new("git")
+        .current_dir(root)
+        .args(["rev-parse", "--verify", "--quiet", &spec])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .and_then(|o| String::from_utf8(o.stdout).ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+/// Where `task gate --strict` looks for docs/manifest.json. With `--rev` the
+/// repository root: the hook may run from a nested folder, which has no
+/// manifest. Without it the folder the gate runs from, as before #1076.
+fn doc_gate_root(
+    rev_given: bool,
+    cwd: &std::path::Path,
+    toplevel: Option<std::path::PathBuf>,
+) -> std::path::PathBuf {
+    match toplevel {
+        Some(top) if rev_given => top,
+        _ => cwd.to_path_buf(),
+    }
+}
+
 /// The enclosing git work tree, or None outside one.
 fn git_toplevel() -> Option<std::path::PathBuf> {
     let out = std::process::Command::new("git")
@@ -3588,14 +3675,12 @@ async fn direct_report(
 /// itself stays absolute, so its root node is named the way the GUI names it.
 fn cli_ingest_root(dir: &str) -> String {
     let path = std::path::Path::new(dir);
-    if path.is_absolute() {
-        if let Ok(cwd) = std::env::current_dir() {
-            if let Ok(rest) = path.strip_prefix(&cwd) {
-                if !rest.as_os_str().is_empty() {
-                    return rest.to_string_lossy().to_string();
-                }
-            }
-        }
+    if path.is_absolute()
+        && let Ok(cwd) = std::env::current_dir()
+        && let Ok(rest) = path.strip_prefix(&cwd)
+        && !rest.as_os_str().is_empty()
+    {
+        return rest.to_string_lossy().to_string();
     }
     dir.to_string()
 }
@@ -4116,9 +4201,49 @@ fn train_lock_for(version: &str) -> std::sync::Arc<tokio::sync::Mutex<()>> {
         .clone()
 }
 
+fn ensure_learn_train_not_paused(root: &std::path::Path) -> anyhow::Result<()> {
+    let status = crate::learning::control::load_status(root);
+    if status.pending_reason.as_deref() == Some("paused") {
+        return Err(anyhow::anyhow!(
+            "learn train paused: training refused while learning control is paused at {}; resume to continue",
+            root.display()
+        ));
+    }
+    Ok(())
+}
+
+fn mirror_candidate_bundle_to_serving(
+    candidate_dir: &std::path::Path,
+    serve_dir: &std::path::Path,
+) -> anyhow::Result<()> {
+    std::fs::create_dir_all(serve_dir)?;
+    for fname in [
+        "model.onnx",
+        "manifest.json",
+        "calibration.json",
+        "tokenizer.json",
+    ] {
+        let src = candidate_dir.join(fname);
+        let dst = serve_dir.join(fname);
+        std::fs::copy(&src, &dst).map_err(|e| {
+            anyhow::anyhow!(
+                "failed to copy {} from {} to serving location {}: {}",
+                fname,
+                src.display(),
+                dst.display(),
+                e
+            )
+        })?;
+    }
+    Ok(())
+}
+
 /// Build the dedup dataset, train a candidate, evaluate it fail-closed, and
 /// promote it when the real eval report carries numeric metrics.
 async fn run_learn_train(version: &str) -> anyhow::Result<()> {
+    let root = crate::learning::control::default_learning_dir();
+    ensure_learn_train_not_paused(&root)?;
+
     // Normalize once at the boundary: the serving provider trims the manifest
     // identity and promotion persists this exact string for the gating
     // exact-match, so all three must see the same normalized version.
@@ -4130,12 +4255,10 @@ async fn run_learn_train(version: &str) -> anyhow::Result<()> {
     }
     let version_lock = train_lock_for(&version);
     let _version_guard = version_lock.lock().await;
-    let root = crate::learning::control::default_learning_dir();
     let paths = crate::judgment::laya_onnx::LearningPaths::new(root.clone());
     let mgr = crate::judgment::laya_onnx::LearningRuntimeManager::new(paths.clone());
     let rt_state = mgr.ensure_ready().await;
     let runtime = std::sync::Arc::new(mgr.runtime()?);
-    let model_cache = runtime.model_cache.clone();
     let trainer = crate::learning::trainer::Trainer::new(runtime);
 
     let mut job_state = trainer.transition(
@@ -4158,8 +4281,8 @@ async fn run_learn_train(version: &str) -> anyhow::Result<()> {
         crate::learning::trainer::TrainingJobState::ProxyShadow,
     )?;
 
-    // The builtin train path writes under runtime model_cache, not LearningPaths.
-    let candidate_dir = model_cache.join("candidates").join(&version);
+    // The builtin train path writes under `<root>/.cache/laya/candidates/<version>`.
+    let candidate_dir = paths.candidate_dir(&version)?;
     let eval_path = candidate_dir.join("eval_report.json");
     let eval_raw = std::fs::read_to_string(&eval_path).map_err(|_| {
         anyhow::anyhow!(
@@ -4183,6 +4306,29 @@ async fn run_learn_train(version: &str) -> anyhow::Result<()> {
     // A report score alone cannot qualify promotion: both the evaluated
     // candidate and the bundle that will be served must be the requested one.
     crate::learning::trainer::assert_candidate_identity(&version, &eval_report, &bundle.version)?;
+
+    // Refuse zero-data synthetic promotion: require real training rows,
+    // DatasetCalibrated tier, and a held-out evaluation partition.
+    let train_rows = dataset_report.train_rows;
+    let manifest_text =
+        std::fs::read_to_string(candidate_dir.join("manifest.json")).map_err(|e| {
+            anyhow::anyhow!("Cannot read bundle manifest for calibration_tier check: {e}")
+        })?;
+    let manifest_val: serde_json::Value = serde_json::from_str(&manifest_text)
+        .map_err(|e| anyhow::anyhow!("Bad bundle manifest JSON: {e}"))?;
+    let calibration_tier = manifest_val
+        .get("calibration_tier")
+        .and_then(|v| v.as_str())
+        .unwrap_or("ProxyInternal");
+    let held_out_eval_exists = eval_report.suites.iter().any(|s| s.name == "dataset_eval");
+    if train_rows == 0 || calibration_tier != "DatasetCalibrated" || !held_out_eval_exists {
+        return Err(anyhow::anyhow!(
+            "promotion refused: zero-data synthetic candidate (train_rows={}, calibration_tier={}, held_out_eval={})",
+            train_rows,
+            calibration_tier,
+            held_out_eval_exists
+        ));
+    }
 
     // Serialize the manifest read-modify-write with `learn control rollback`.
     let manifest_lock = crate::learning::trainer::active_manifest_lock(&paths.root_dir());
@@ -4221,27 +4367,9 @@ async fn run_learn_train(version: &str) -> anyhow::Result<()> {
     )?;
 
     // Mirror promoted bundle to serving location so `learn train` (and serving) loads the correct bundle.
-    let _ = std::fs::create_dir_all(paths.root_dir().join("artifacts").join("laya-bundle"));
-    if manifest.active_version.is_some() {
-        // Copy active bundle files to serving location for live access.
-        let cand_bundle = paths.root_dir().join("candidates").join(&version);
-        let root_model = paths
-            .root_dir()
-            .join("artifacts")
-            .join("laya-bundle")
-            .join("model.onnx");
-        let root_manifest = paths
-            .root_dir()
-            .join("artifacts")
-            .join("laya-bundle")
-            .join("manifest.json");
-        if let Err(e) = std::fs::copy(cand_bundle.join("model.onnx"), &root_model) {
-            tracing::warn!(?e, "failed to copy promoted model to serving location");
-        }
-        if let Err(e) = std::fs::copy(cand_bundle.join("manifest.json"), &root_manifest) {
-            tracing::warn!(?e, "failed to copy promoted manifest to serving location");
-        }
-    }
+    // Copy all 4 bundle files (model.onnx, manifest.json, calibration.json, tokenizer.json) with error propagation.
+    let serve_dir = paths.root_dir().join("artifacts").join("laya-bundle");
+    mirror_candidate_bundle_to_serving(&candidate_dir, &serve_dir)?;
 
     println!(
         "{}",
@@ -4524,7 +4652,7 @@ async fn run_doctor(read: &ReadSource, scope: Option<&str>) -> anyhow::Result<()
             skipped += 1;
             continue;
         };
-        let targets = crate::diagnostic::classify::classify_namespace_targets(
+        let targets = crate::diagnostic::classify::classify_normalizable_namespace_targets(
             ns,
             &memories,
             &active_generations,
@@ -4640,6 +4768,88 @@ async fn run_list(read: &ReadSource, namespace: &str) -> anyhow::Result<()> {
 #[allow(clippy::await_holding_lock)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn learn_train_pause_guard_refuses_paused_and_allows_resumed() {
+        use crate::learning::control::{
+            LearningControlAction, LearningControlRequest, apply_control_at,
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        assert!(ensure_learn_train_not_paused(root).is_ok());
+
+        let pause = LearningControlRequest {
+            action: LearningControlAction::Pause,
+            purge_observations: false,
+        };
+        apply_control_at(root, &pause).expect("pause control");
+        let err = ensure_learn_train_not_paused(root)
+            .expect_err("paused learning control must refuse train");
+        assert!(err.to_string().contains("paused"), "{err}");
+
+        let resume = LearningControlRequest {
+            action: LearningControlAction::Resume,
+            purge_observations: false,
+        };
+        apply_control_at(root, &resume).expect("resume control");
+        ensure_learn_train_not_paused(root).expect("resumed learning control must allow train");
+    }
+
+    #[test]
+    fn mirror_candidate_bundle_copies_all_four_files_and_errors_when_missing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let paths = crate::judgment::laya_onnx::LearningPaths::new(root.to_path_buf());
+        let version = "v9.0.0".to_string();
+        let candidate_dir = paths.candidate_dir(&version).expect("candidate dir");
+        assert_eq!(
+            candidate_dir,
+            root.join(".cache")
+                .join("laya")
+                .join("candidates")
+                .join(&version)
+        );
+        std::fs::create_dir_all(&candidate_dir).unwrap();
+        let names = [
+            "model.onnx",
+            "manifest.json",
+            "calibration.json",
+            "tokenizer.json",
+        ];
+        for name in names {
+            std::fs::write(candidate_dir.join(name), format!("bytes-of-{name}")).unwrap();
+        }
+        let serve_dir = root.join("artifacts").join("laya-bundle");
+        mirror_candidate_bundle_to_serving(&candidate_dir, &serve_dir).unwrap();
+        for name in names {
+            assert_eq!(
+                std::fs::read_to_string(serve_dir.join(name)).unwrap(),
+                format!("bytes-of-{name}")
+            );
+        }
+
+        std::fs::remove_file(candidate_dir.join("tokenizer.json")).unwrap();
+        let err = mirror_candidate_bundle_to_serving(&candidate_dir, &serve_dir)
+            .expect_err("missing bundle file must propagate an error");
+        assert!(err.to_string().contains("tokenizer.json"), "{err}");
+    }
+
+    #[test]
+    fn task_gate_looks_for_the_manifest_at_the_repo_root_only_with_rev() {
+        let cwd = std::path::Path::new("/repo/src");
+        let top = Some(std::path::PathBuf::from("/repo"));
+        assert_eq!(
+            doc_gate_root(true, cwd, top.clone()),
+            std::path::PathBuf::from("/repo"),
+            "with --rev a nested folder still finds the repository's manifest"
+        );
+        assert_eq!(
+            doc_gate_root(false, cwd, top),
+            cwd.to_path_buf(),
+            "without --rev the gate looks where it runs, as before"
+        );
+        assert_eq!(doc_gate_root(true, cwd, None), cwd.to_path_buf());
+    }
 
     #[test]
     fn whitespace_equivalent_versions_share_one_train_lock() {
@@ -6897,9 +7107,11 @@ mod tests {
             &config_path,
         )
         .unwrap_err();
-        assert!(error
-            .to_string()
-            .contains("Unknown project context source ID"));
+        assert!(
+            error
+                .to_string()
+                .contains("Unknown project context source ID")
+        );
         assert_eq!(std::fs::read(&config_path).unwrap(), original);
 
         assert_eq!(
@@ -6912,10 +7124,12 @@ mod tests {
             .unwrap(),
             "Unbound source-a"
         );
-        assert!(Config::load_from(&config_path)
-            .unwrap()
-            .project_contexts
-            .is_empty());
+        assert!(
+            Config::load_from(&config_path)
+                .unwrap()
+                .project_contexts
+                .is_empty()
+        );
         assert!(!db_path.exists());
     }
 
@@ -7017,8 +7231,143 @@ mod tests {
 
         drop(held);
         assert!(
-            !daemon_holds_lock(&db),
+            becomes_false_soon(|| daemon_holds_lock(&db)),
             "the lock is free once its holder is gone"
+        );
+    }
+
+    /// A child process that another test forks shares this process's open
+    /// files until it runs `exec`, and a `flock` lives on the open file, so a
+    /// dropped lock can look held for that moment (#1037). `take_daemon_lock`
+    /// and the shutdown wait loop retry; one-shot probes such as `status` do
+    /// not. A test that checks "free" right after a drop waits up to 5 s.
+    fn becomes_false_soon(mut still_held: impl FnMut() -> bool) -> bool {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while still_held() {
+            if std::time::Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        true
+    }
+
+    #[test]
+    fn becomes_false_soon_retries_until_the_lock_reads_free() {
+        let mut calls = 0;
+        assert!(becomes_false_soon(|| {
+            calls += 1;
+            calls <= 2
+        }));
+        assert_eq!(calls, 3, "held twice, then free on the third read");
+    }
+
+    /// A smoke test under load: probes a just-dropped lock while other
+    /// threads fork children, as parallel tests do. Forks are not frequent
+    /// enough to hit the release window on every run, so it shows the probe
+    /// copes with that load, not that each retry is needed.
+    #[test]
+    fn a_dropped_lock_reads_free_while_other_tests_spawn_children() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        /// Stops the spawners even if the test panics part way.
+        struct StopOnDrop(std::sync::Arc<AtomicBool>);
+        impl Drop for StopOnDrop {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Relaxed);
+            }
+        }
+        let stop = std::sync::Arc::new(AtomicBool::new(false));
+        let spawned = std::sync::Arc::new(AtomicUsize::new(0));
+        // Children that could not be killed or reaped in time.
+        let unreaped = std::sync::Arc::new(AtomicUsize::new(0));
+        let stop_guard = StopOnDrop(stop.clone());
+        let spawners: Vec<_> = (0..4)
+            .map(|_| {
+                let stop = stop.clone();
+                let spawned = spawned.clone();
+                let unreaped = unreaped.clone();
+                std::thread::spawn(move || {
+                    while !stop.load(Ordering::Relaxed) {
+                        let Ok(mut child) =
+                            std::process::Command::new(std::env::current_exe().unwrap())
+                                .arg("--list")
+                                .stdout(std::process::Stdio::null())
+                                .stderr(std::process::Stdio::null())
+                                .spawn()
+                        else {
+                            std::thread::sleep(std::time::Duration::from_millis(5));
+                            continue;
+                        };
+                        spawned.fetch_add(1, Ordering::Relaxed);
+                        // A child that hangs is killed after 10 s, so the
+                        // test never waits on it for ever.
+                        let deadline =
+                            std::time::Instant::now() + std::time::Duration::from_secs(10);
+                        while matches!(child.try_wait(), Ok(None))
+                            && std::time::Instant::now() < deadline
+                        {
+                            std::thread::sleep(std::time::Duration::from_millis(5));
+                        }
+                        if matches!(child.try_wait(), Ok(None)) {
+                            let _ = child.kill();
+                            // Reap the killed child, but never wait on it
+                            // for more than another 5 s.
+                            let reap_by =
+                                std::time::Instant::now() + std::time::Duration::from_secs(5);
+                            while matches!(child.try_wait(), Ok(None))
+                                && std::time::Instant::now() < reap_by
+                            {
+                                std::thread::sleep(std::time::Duration::from_millis(5));
+                            }
+                        }
+                        if !matches!(child.try_wait(), Ok(Some(_))) {
+                            unreaped.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                })
+            })
+            .collect();
+        // Probe only once children are being spawned.
+        let warmup = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while spawned.load(Ordering::Relaxed) == 0 && std::time::Instant::now() < warmup {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(spawned.load(Ordering::Relaxed) > 0, "no child was spawned");
+        // Probe at least 200 times, then until 8 more children have started
+        // or 30 s have passed; at least one must start while the probes run.
+        // The first lock that stays held ends the probes.
+        let spawned_before_probes = spawned.load(Ordering::Relaxed);
+        let probe_until = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        let mut probes = 0;
+        let mut stuck = false;
+        while probes < 200
+            || (spawned.load(Ordering::Relaxed) - spawned_before_probes < 8
+                && std::time::Instant::now() < probe_until)
+        {
+            probes += 1;
+            let root = std::env::temp_dir().join(format!("ns-spawn-lock-{}", uuid::Uuid::new_v4()));
+            let db = root.join("ladybug.db");
+            drop(take_daemon_lock(&db).expect("take the lock"));
+            stuck = !becomes_false_soon(|| daemon_holds_lock(&db));
+            let _ = std::fs::remove_dir_all(&root);
+            if stuck {
+                break;
+            }
+        }
+        let spawned_during_probes = spawned.load(Ordering::Relaxed) - spawned_before_probes;
+        drop(stop_guard);
+        for spawner in spawners {
+            spawner.join().unwrap();
+        }
+        assert!(!stuck, "a dropped lock stayed held");
+        assert!(
+            spawned_during_probes > 0,
+            "no child was spawned while the probes ran"
+        );
+        assert_eq!(
+            unreaped.load(Ordering::Relaxed),
+            0,
+            "a child was not killed and reaped"
         );
     }
 
@@ -7168,10 +7517,32 @@ mod tests {
         assert!(take_daemon_lock(&db).is_err(), "a daemon is refused");
         drop(command);
         assert!(
-            !proxy_should_wait_for_daemon(Some(&db_str)),
+            becomes_false_soon(|| proxy_should_wait_for_daemon(Some(&db_str))),
             "free again once the command ends"
         );
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn lock_held_recovery_decision_preserves_no_duplicate_spawn() {
+        assert_eq!(
+            super::lock_held_recovery_action(true, false),
+            super::LockHeldRecoveryAction::Wait
+        );
+        // Lock released while unhealthy: stop (no spawn) so we don't fight an
+        // intentional shutdown/upgrade; next proxy start spawns if needed.
+        assert_eq!(
+            super::lock_held_recovery_action(false, false),
+            super::LockHeldRecoveryAction::Stop
+        );
+        assert_eq!(
+            super::lock_held_recovery_action(true, true),
+            super::LockHeldRecoveryAction::Stop
+        );
+        assert_eq!(
+            super::lock_held_recovery_action(false, true),
+            super::LockHeldRecoveryAction::Stop
+        );
     }
 
     #[test]
@@ -7207,7 +7578,7 @@ mod tests {
             "the file outlives its holder"
         );
         assert!(
-            !proxy_should_wait_for_daemon(Some(db_str)),
+            becomes_false_soon(|| proxy_should_wait_for_daemon(Some(db_str))),
             "a stale file must not be mistaken for a live daemon"
         );
 
@@ -7416,16 +7787,36 @@ mod tests {
         cmd.output().expect("git push runs")
     }
 
-    /// The CLI binary `cargo test` builds beside the test profile dir:
-    /// unit tests run from `<profile>/deps/<test-binary>`, the CLI itself
-    /// is at `<profile>/neurostrata-mcp`.
+    /// The CLI binary beside the test profile dir: check nextest/cargo binary
+    /// env vars first, then resolve `<profile>/neurostrata-mcp` from either
+    /// `<profile>/deps/<bin>` or Cargo's `<profile>/build/<pkg>/<hash>/out/<bin>`
+    /// layout (including extracted nextest archives).
     #[cfg(unix)]
     fn t4_cli_binary() -> std::path::PathBuf {
+        for key in [
+            "NEXTEST_BIN_EXE_neurostrata-mcp",
+            "CARGO_BIN_EXE_neurostrata-mcp",
+        ] {
+            if let Some(path) = std::env::var_os(key).map(std::path::PathBuf::from)
+                && path.is_file()
+            {
+                return path;
+            }
+        }
         let exe = std::env::current_exe().expect("the test binary has a path");
-        exe.parent()
-            .and_then(|deps| deps.parent())
-            .map(|profile| profile.join("neurostrata-mcp"))
-            .expect("the CLI binary path derives from the test binary path")
+        let profile = exe
+            .ancestors()
+            .skip(1)
+            .find(|p| {
+                matches!(
+                    p.file_name().and_then(|n| n.to_str()),
+                    Some("deps" | "build")
+                )
+            })
+            .and_then(|p| p.parent())
+            .or_else(|| exe.parent().and_then(|deps| deps.parent()))
+            .expect("the CLI binary path derives from the test binary path");
+        profile.join("neurostrata-mcp")
     }
 
     /// A plain `cargo test` builds the test harness, not the CLI bin; CI builds
@@ -7769,7 +8160,8 @@ mod tests {
             "(neurostrata-mcp is too old for this hook; upgrade it)",
             "GATE_NAMESPACES=(\"$FOLDER_NAMESPACE\")",
             "done <<< \"$PUSHED_NAMESPACES\"",
-            "neurostrata-mcp task gate \"$GATE_NAMESPACE\" --strict",
+            "neurostrata-mcp task gate \"$@\" --strict",
+            "run_gate \"$GATE_NAMESPACE\"",
             "code=$?",
             "if [ $code -eq 1 ]; then",
             "echo \"Push blocked: resolve the tasks above\" >&2",
@@ -7816,6 +8208,7 @@ mod tests {
                         namespace,
                         strict,
                         self_test,
+                        ..
                     },
             }) => {
                 assert_eq!(namespace, "NeuroStrata");
@@ -7840,6 +8233,7 @@ mod tests {
                         namespace,
                         strict,
                         self_test,
+                        ..
                     },
             }) => {
                 assert_eq!(namespace, "NeuroStrata");
@@ -8847,7 +9241,7 @@ mod tests {
     async fn fallback_add_on_pristine_store_adopts_configured_model_and_writes() {
         let _model_env = crate::model_choice::model_env_test_lock().await;
         let previous = std::env::var("NEUROSTRATA_MODEL").ok();
-        std::env::remove_var("NEUROSTRATA_MODEL");
+        unsafe { std::env::remove_var("NEUROSTRATA_MODEL") };
         let root =
             std::env::temp_dir().join(format!("ns-fallback-add-adopt-{}", uuid::Uuid::new_v4()));
         let config_dir = root.join("config");
@@ -8933,8 +9327,8 @@ mod tests {
         drop(vector_store);
         let _ = std::fs::remove_dir_all(&root);
         match previous {
-            Some(value) => std::env::set_var("NEUROSTRATA_MODEL", value),
-            None => std::env::remove_var("NEUROSTRATA_MODEL"),
+            Some(value) => unsafe { std::env::set_var("NEUROSTRATA_MODEL", value) },
+            None => unsafe { std::env::remove_var("NEUROSTRATA_MODEL") },
         }
     }
 
@@ -8951,7 +9345,7 @@ mod tests {
     async fn fallback_edit_on_pristine_labelled_store_adopts_and_edits() {
         let _model_env = crate::model_choice::model_env_test_lock().await;
         let previous = std::env::var("NEUROSTRATA_MODEL").ok();
-        std::env::remove_var("NEUROSTRATA_MODEL");
+        unsafe { std::env::remove_var("NEUROSTRATA_MODEL") };
         let root =
             std::env::temp_dir().join(format!("ns-fallback-edit-adopt-{}", uuid::Uuid::new_v4()));
         let config_dir = root.join("config");
@@ -9059,8 +9453,8 @@ mod tests {
         drop(matching);
         let _ = std::fs::remove_dir_all(&root);
         match previous {
-            Some(value) => std::env::set_var("NEUROSTRATA_MODEL", value),
-            None => std::env::remove_var("NEUROSTRATA_MODEL"),
+            Some(value) => unsafe { std::env::set_var("NEUROSTRATA_MODEL", value) },
+            None => unsafe { std::env::remove_var("NEUROSTRATA_MODEL") },
         }
     }
 
@@ -9079,7 +9473,7 @@ mod tests {
     async fn fallback_ingest_on_pristine_store_adopts_configured_model_and_writes() {
         let _model_env = crate::model_choice::model_env_test_lock().await;
         let previous = std::env::var("NEUROSTRATA_MODEL").ok();
-        std::env::remove_var("NEUROSTRATA_MODEL");
+        unsafe { std::env::remove_var("NEUROSTRATA_MODEL") };
         let root =
             std::env::temp_dir().join(format!("ns-fallback-ingest-adopt-{}", uuid::Uuid::new_v4()));
         let config_dir = root.join("config");
@@ -9160,8 +9554,8 @@ mod tests {
         drop(vector_store);
         let _ = std::fs::remove_dir_all(&root);
         match previous {
-            Some(value) => std::env::set_var("NEUROSTRATA_MODEL", value),
-            None => std::env::remove_var("NEUROSTRATA_MODEL"),
+            Some(value) => unsafe { std::env::set_var("NEUROSTRATA_MODEL", value) },
+            None => unsafe { std::env::remove_var("NEUROSTRATA_MODEL") },
         }
     }
 
@@ -9183,7 +9577,7 @@ mod tests {
     async fn fallback_write_arms_prepare_store_before_mutating() {
         let _model_env = crate::model_choice::model_env_test_lock().await;
         let previous = std::env::var("NEUROSTRATA_MODEL").ok();
-        std::env::remove_var("NEUROSTRATA_MODEL");
+        unsafe { std::env::remove_var("NEUROSTRATA_MODEL") };
         let root =
             std::env::temp_dir().join(format!("ns-fallback-write-arms-{}", uuid::Uuid::new_v4()));
         let config_dir = root.join("config");
@@ -9268,8 +9662,8 @@ mod tests {
         drop(vector_store);
         let _ = std::fs::remove_dir_all(&root);
         match previous {
-            Some(value) => std::env::set_var("NEUROSTRATA_MODEL", value),
-            None => std::env::remove_var("NEUROSTRATA_MODEL"),
+            Some(value) => unsafe { std::env::set_var("NEUROSTRATA_MODEL", value) },
+            None => unsafe { std::env::remove_var("NEUROSTRATA_MODEL") },
         }
     }
 
@@ -10126,7 +10520,7 @@ mod tests {
     #[tokio::test]
     async fn hooks_install_ask_namespace_still_installs_hooks() {
         let _env = crate::daemon::project_root_env_test_lock();
-        std::env::remove_var("NEUROSTRATA_NAMESPACE");
+        unsafe { std::env::remove_var("NEUROSTRATA_NAMESPACE") };
         let tmp = tempfile::tempdir().unwrap();
         let root = hooks_repo(&tmp, "example-project");
         let opened = std::sync::atomic::AtomicBool::new(false);
@@ -10159,7 +10553,7 @@ mod tests {
     #[tokio::test]
     async fn hooks_install_after_hook_hygiene_on_a_fresh_clone_still_asks() {
         let _env = crate::daemon::project_root_env_test_lock();
-        std::env::remove_var("NEUROSTRATA_NAMESPACE");
+        unsafe { std::env::remove_var("NEUROSTRATA_NAMESPACE") };
         let tmp = tempfile::tempdir().unwrap();
         let root = hooks_repo(&tmp, "example-project");
         std::fs::create_dir_all(root.join(".claude")).unwrap();
@@ -10245,7 +10639,7 @@ mod tests {
     #[tokio::test]
     async fn hooks_install_twice_without_a_namespace_still_asks() {
         let _env = crate::daemon::project_root_env_test_lock();
-        std::env::remove_var("NEUROSTRATA_NAMESPACE");
+        unsafe { std::env::remove_var("NEUROSTRATA_NAMESPACE") };
         let tmp = tempfile::tempdir().unwrap();
         let root = hooks_repo(&tmp, "example-project");
         std::fs::create_dir_all(root.join(".claude")).unwrap();
@@ -10268,11 +10662,12 @@ mod tests {
                 "run {run}"
             );
         }
-        assert!(root
-            .join(".NeuroStrata")
-            .join("plugins")
-            .join("claude")
-            .exists());
+        assert!(
+            root.join(".NeuroStrata")
+                .join("plugins")
+                .join("claude")
+                .exists()
+        );
     }
 
     /// `--namespace` is the plugins' namespace too, even when the marker
@@ -10280,7 +10675,7 @@ mod tests {
     #[tokio::test]
     async fn hooks_install_namespace_flag_reaches_the_harness_configs() {
         let _env = crate::daemon::project_root_env_test_lock();
-        std::env::remove_var("NEUROSTRATA_NAMESPACE");
+        unsafe { std::env::remove_var("NEUROSTRATA_NAMESPACE") };
         let tmp = tempfile::tempdir().unwrap();
         let root = hooks_repo(&tmp, "example-project");
         std::fs::create_dir_all(root.join(".claude")).unwrap();
@@ -10327,7 +10722,7 @@ mod tests {
     #[tokio::test]
     async fn hooks_install_inside_another_namespace_split_refuses() {
         let _env = crate::daemon::project_root_env_test_lock();
-        std::env::remove_var("NEUROSTRATA_NAMESPACE");
+        unsafe { std::env::remove_var("NEUROSTRATA_NAMESPACE") };
         let tmp = tempfile::tempdir().unwrap();
         let root = hooks_repo(&tmp, "example-project");
         let api = root.join("api");
@@ -10437,8 +10832,8 @@ mod tests {
             let lock = crate::daemon::project_root_env_test_lock_blocking();
             let prior = std::env::var_os("RUST_LOG");
             match value {
-                Some(v) => std::env::set_var("RUST_LOG", v),
-                None => std::env::remove_var("RUST_LOG"),
+                Some(v) => unsafe { std::env::set_var("RUST_LOG", v) },
+                None => unsafe { std::env::remove_var("RUST_LOG") },
             }
             Self { prior, _lock: lock }
         }
@@ -10447,8 +10842,8 @@ mod tests {
     impl Drop for RustLogRestore {
         fn drop(&mut self) {
             match &self.prior {
-                Some(v) => std::env::set_var("RUST_LOG", v),
-                None => std::env::remove_var("RUST_LOG"),
+                Some(v) => unsafe { std::env::set_var("RUST_LOG", v) },
+                None => unsafe { std::env::remove_var("RUST_LOG") },
             }
         }
     }
@@ -10692,9 +11087,9 @@ mod tests {
             "the fixture's database bytes are not an openable store"
         );
         assert!(
-            try_take_store_lock(&target)
+            becomes_false_soon(|| try_take_store_lock(&target)
                 .expect("the lock file can be probed")
-                .is_some(),
+                .is_none()),
             "the target lock is released once the restore finishes, even on failure"
         );
 
@@ -10713,20 +11108,19 @@ fn resolved_daemon_addr() -> crate::daemon_addr::DaemonAddr {
 /// -- for the destructive-class commands -- the operator token (DR-5).
 fn daemon_auth_headers(with_operator: bool) -> reqwest::header::HeaderMap {
     let mut headers = reqwest::header::HeaderMap::new();
-    if let Some(token) = daemon::read_token_file("daemon.token") {
-        if let Ok(val) = reqwest::header::HeaderValue::from_str(&format!("Bearer {}", token)) {
-            headers.insert(reqwest::header::AUTHORIZATION, val);
-        }
+    if let Some(token) = daemon::read_token_file("daemon.token")
+        && let Ok(val) = reqwest::header::HeaderValue::from_str(&format!("Bearer {}", token))
+    {
+        headers.insert(reqwest::header::AUTHORIZATION, val);
     }
-    if with_operator {
-        if let Some(operator) = daemon::read_token_file("operator.token") {
-            if let Ok(val) = reqwest::header::HeaderValue::from_str(&operator) {
-                headers.insert(
-                    reqwest::header::HeaderName::from_static("x-neurostrata-operator"),
-                    val,
-                );
-            }
-        }
+    if with_operator
+        && let Some(operator) = daemon::read_token_file("operator.token")
+        && let Ok(val) = reqwest::header::HeaderValue::from_str(&operator)
+    {
+        headers.insert(
+            reqwest::header::HeaderName::from_static("x-neurostrata-operator"),
+            val,
+        );
     }
     headers
 }
@@ -10878,7 +11272,10 @@ async fn run_bus_metrics(
             body
         )?;
         if status == reqwest::StatusCode::NOT_FOUND {
-            writeln!(err, "That daemon predates the route. `neurostrata-mcp status` reports a stale daemon by comparing build fingerprints.")?;
+            writeln!(
+                err,
+                "That daemon predates the route. `neurostrata-mcp status` reports a stale daemon by comparing build fingerprints."
+            )?;
         }
         return Ok(BUS_METRICS_FAILURE_EXIT);
     }
@@ -11251,10 +11648,10 @@ impl RestoreJournal {
                     }
                 }
                 ["i", index] => {
-                    if let Ok(index) = index.parse() {
-                        if let Some(member) = journal.member(index) {
-                            member.installed = true;
-                        }
+                    if let Ok(index) = index.parse()
+                        && let Some(member) = journal.member(index)
+                    {
+                        member.installed = true;
                     }
                 }
                 ["set", count] => journal.expected = count.parse().ok(),
@@ -12265,7 +12662,7 @@ fn rename_noreplace(src: &std::path::Path, dest: &std::path::Path) -> std::io::R
     {
         use std::os::windows::ffi::OsStrExt;
         #[link(name = "kernel32")]
-        extern "system" {
+        unsafe extern "system" {
             fn MoveFileExW(
                 lp_existing_file_name: *const u16,
                 lp_new_file_name: *const u16,
@@ -12779,13 +13176,13 @@ fn copy_snapshot_into_place_verified(
         }
         // The rename landed and was verified: record it, so replay completes
         // rather than re-checks this member (P2-6).
-        if identity.is_some() {
-            if let Err(e) = append_restore_journal(&stage_dir, &format!("i {index}")) {
-                rollback(index + 1);
-                return Err(anyhow::anyhow!(
-                    "could not record the installed restore member: {e}; rolling the restore back"
-                ));
-            }
+        if identity.is_some()
+            && let Err(e) = append_restore_journal(&stage_dir, &format!("i {index}"))
+        {
+            rollback(index + 1);
+            return Err(anyhow::anyhow!(
+                "could not record the installed restore member: {e}; rolling the restore back"
+            ));
         }
         #[cfg(test)]
         restore_commit_hook::hit(stage_parent, "installed", index, &member.dest);
@@ -13359,14 +13756,18 @@ async fn run() -> anyhow::Result<()> {
     if cli.command.is_none() {
         if daemon_running {
             eprintln!("Daemon is already running. Starting MCP proxy...");
-            server::start_mcp_proxy(server::DaemonOrigin::AlreadyRunning).await?;
+            server::start_mcp_proxy(
+                server::DaemonOrigin::AlreadyRunning,
+                config_db_path().map(std::path::PathBuf::from),
+            )
+            .await?;
             return Ok(());
         } else {
             // The probe can return Silent (timeout) for a daemon that is alive
             // but briefly not answering -- a restart window, model load, etc.
-            // If the lock is held, a daemon exists: wait for it instead of
-            // spawning a second one that will fail the lock check and leave
-            // the proxy hung for 30s reporting "could not reach".
+            // If the lock is held, a daemon exists: do not spawn a second one.
+            // Start the proxy immediately so MCP handshake is local; forwarded
+            // tool calls will retry until the existing daemon answers.
             // Held means the OS lock, not the file: the daemon leaves the file
             // behind on exit, and treating it as a live daemon meant the proxy
             // waited two minutes and never spawned one.
@@ -13375,90 +13776,62 @@ async fn run() -> anyhow::Result<()> {
 
             if lock_held {
                 eprintln!(
-                    "NeuroStrata daemon is starting (lock held); waiting for it to answer..."
+                    "NeuroStrata daemon is starting (lock held); starting MCP proxy (handshake local, tool calls will wait for daemon)..."
                 );
-                let client = daemon_http_client();
-                let health_url = resolved_daemon_addr().health_url();
-                let mut released = false;
-                for _ in 0..1200 {
-                    // up to 2 minutes
-                    if client
-                        .get(&health_url)
-                        .timeout(std::time::Duration::from_millis(500))
-                        .send()
-                        .await
-                        .is_ok()
-                    {
-                        eprintln!("Daemon is already running. Starting MCP proxy...");
-                        server::start_mcp_proxy(server::DaemonOrigin::AlreadyRunning).await?;
-                        return Ok(());
-                    }
-                    // A stopping daemon holds the lock through its final
-                    // checkpoint and never answers again: once it lets go,
-                    // start a new one instead of waiting out the two minutes.
-                    if !proxy_should_wait_for_daemon(db_path.as_deref()) {
-                        released = true;
-                        break;
-                    }
-                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-                }
-                if !released {
-                    eprintln!("A daemon holds the lock but did not answer within 2 minutes. Refusing to spawn a second instance.");
-                    std::process::exit(1);
-                }
+                let monitor_db_path = db_path.clone();
+                let monitor_addr = resolved_daemon_addr();
+                tokio::spawn(crate::store::ladybug::in_background(
+                    "daemon-lock-monitor",
+                    async move {
+                        let client = daemon_http_client();
+                        let health_url = monitor_addr.health_url();
+                        for _ in 0..1200 {
+                            // up to 2 minutes
+                            let health_ok = client
+                                .get(&health_url)
+                                .timeout(std::time::Duration::from_millis(500))
+                                .send()
+                                .await
+                                .is_ok();
+                            let lock_held_now =
+                                proxy_should_wait_for_daemon(monitor_db_path.as_deref());
+                            match lock_held_recovery_action(lock_held_now, health_ok) {
+                                LockHeldRecoveryAction::Stop => return,
+                                LockHeldRecoveryAction::Wait => {}
+                            }
+                            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                        }
+                        eprintln!(
+                            "A daemon holds the lock but did not answer within 2 minutes; not spawning a second instance."
+                        );
+                    },
+                ));
+                server::start_mcp_proxy(
+                    server::DaemonOrigin::StartingElsewhere,
+                    db_path.as_deref().map(std::path::PathBuf::from),
+                )
+                .await?;
+                return Ok(());
             }
 
             eprintln!("NeuroStrata MCP Server initializing...");
 
             // Spawn the daemon as a detached process
-            let exe = std::env::current_exe()
-                .unwrap_or_else(|_| std::path::PathBuf::from("neurostrata-mcp"));
             let resolved_addr = resolved_daemon_addr();
-            let mut daemon = std::process::Command::new(exe);
-            daemon
-                .arg("daemon")
-                .arg("--addr")
-                .arg(resolved_addr.addr())
-                .stdin(std::process::Stdio::null())
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null());
-            // The daemon is shared by every session: it must never inherit the
-            // starting session's identity from the environment, or every other
-            // session's claim is refused (or any id passes). Identity travels
-            // per call instead (#433 point 1, #517).
-            crate::task::strip_host_session_env(&mut daemon);
-            daemon.spawn()?;
+            spawn_detached_daemon(&resolved_addr)?;
 
             eprintln!(
-                "Waiting for daemon to become ready (this may take a moment while models load)..."
+                "Daemon spawned; starting MCP proxy (handshake local, tool calls will wait for daemon readiness)..."
             );
 
-            // Wait for daemon to become ready. Bounded per attempt as well as
-            // overall: an unbound port on this machine hangs rather than
-            // refusing -- the behaviour DaemonProbe exists to describe -- so an
-            // untimed send here could spend the whole "20 seconds max" inside
-            // one call.
-            let client = daemon_http_client();
-            let health_url = resolved_addr.health_url();
-            for _ in 0..200 {
-                // 20 seconds max
-                if client
-                    .get(&health_url)
-                    .timeout(std::time::Duration::from_millis(500))
-                    .send()
-                    .await
-                    .is_ok()
-                {
-                    break;
-                }
-                tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
-            }
-
-            // Deliberately not conditional on that loop having succeeded. A
-            // first run downloads the embedding model and takes far longer than
-            // 20s, and the proxy is told where the daemon came from so it waits
-            // rather than reporting a daemon it started itself as absent.
-            server::start_mcp_proxy(server::DaemonOrigin::SpawnedByUs).await?;
+            // Do not block the MCP handshake on daemon health/model load. The
+            // proxy answers initialize/ping/tools/list locally and retries
+            // forwarded tool calls within the existing startup budget.
+            server::start_mcp_proxy(
+                server::DaemonOrigin::SpawnedByUs,
+                config_db_path().map(std::path::PathBuf::from),
+            )
+            .await?;
             return Ok(());
         }
     }
@@ -13617,6 +13990,97 @@ async fn run() -> anyhow::Result<()> {
                 }
             }
             Commands::SynapticMesh { action } => {
+                // Real-time transport commands go through the daemon so
+                // separate CLI invocations share its long-lived node.
+                let forwarded = match &action {
+                    crate::synaptic_mesh::SynapticMeshCommands::Up {
+                        foreground: false,
+                        name,
+                        bind,
+                        nats_url,
+                    } => Some(serde_json::json!({
+                        "action": "up",
+                        "name": name,
+                        "bind": bind,
+                        "nats_url": nats_url,
+                        "base_root": crate::synaptic_mesh::conventional_base_root().display().to_string(),
+                        "node_id": crate::synaptic_mesh::resolve_node_id(),
+                    })),
+                    crate::synaptic_mesh::SynapticMeshCommands::JoinToken { token } => {
+                        Some(serde_json::json!({
+                            "action": "join_token",
+                            "token": token,
+                            "base_root": crate::synaptic_mesh::conventional_base_root().display().to_string(),
+                        }))
+                    }
+                    crate::synaptic_mesh::SynapticMeshCommands::Peers => Some(serde_json::json!({
+                        "action": "peers",
+                        "base_root": crate::synaptic_mesh::conventional_base_root().display().to_string(),
+                        "node_id": crate::synaptic_mesh::resolve_node_id(),
+                    })),
+                    _ => None,
+                };
+                if let Some(req) = forwarded {
+                    let addr = resolved_daemon_addr();
+                    let url = addr.url("/mesh/realtime");
+                    let res = daemon_http_client()
+                        .post(&url)
+                        .headers(daemon_auth_headers(false))
+                        .json(&req)
+                        .timeout(BUS_METRICS_TIMEOUT)
+                        .send()
+                        .await;
+                    match res {
+                        Ok(resp) if resp.status().is_success() => {
+                            let body = resp.text().await.unwrap_or_default();
+                            let parsed: serde_json::Value =
+                                serde_json::from_str(&body).unwrap_or(serde_json::Value::Null);
+                            if parsed.get("token").and_then(|v| v.as_str()).is_some() {
+                                println!(
+                                    "neuromesh up: {} | bind: {} | token: {}",
+                                    parsed["mesh_id"].as_str().unwrap_or(""),
+                                    parsed["bind"].as_str().unwrap_or(""),
+                                    parsed["token"].as_str().unwrap_or("")
+                                );
+                            } else if let Some(line) =
+                                parsed.get("status_line").and_then(|v| v.as_str())
+                            {
+                                println!("{line}");
+                            } else if parsed.get("mesh_id").is_some() {
+                                println!(
+                                    "joined neuromesh: {} (bind: {})",
+                                    parsed["mesh_id"].as_str().unwrap_or(""),
+                                    parsed["bind"].as_str().unwrap_or("")
+                                );
+                            } else {
+                                println!("{body}");
+                            }
+                            if matches!(action, crate::synaptic_mesh::SynapticMeshCommands::Peers) {
+                                return Ok(());
+                            }
+                        }
+                        Ok(resp) => {
+                            let status = resp.status();
+                            let body = resp.text().await.unwrap_or_default();
+                            anyhow::bail!(
+                                "POST /mesh/realtime answered {} at {}: {} (is the daemon running and current?)",
+                                status.as_u16(),
+                                addr.addr(),
+                                body
+                            );
+                        }
+                        Err(e) => {
+                            anyhow::bail!(
+                                "could not reach the NeuroStrata daemon at {} for /mesh/realtime: {} — start it with `neurostrata-mcp daemon` (or use --foreground to run a local node)",
+                                addr.addr(),
+                                e
+                            );
+                        }
+                    }
+                    if !matches!(action, crate::synaptic_mesh::SynapticMeshCommands::Peers) {
+                        return Ok(());
+                    }
+                }
                 // Also never touches the database: the mesh is a standalone
                 // git repo the daemon owns. Call-site ambient resolution is
                 // legal HERE (cwd is what a CLI means by "this project"),
@@ -13696,7 +14160,9 @@ async fn run() -> anyhow::Result<()> {
                         return Ok(());
                     }
                     DaemonProbe::Absent => {
-                        eprintln!("A daemon has stopped listening but still holds the database, so it is finishing its final checkpoint. Waiting for it to exit.");
+                        eprintln!(
+                            "A daemon has stopped listening but still holds the database, so it is finishing its final checkpoint. Waiting for it to exit."
+                        );
                     }
                     DaemonProbe::Silent => {
                         eprintln!(
@@ -13735,7 +14201,10 @@ async fn run() -> anyhow::Result<()> {
                                 );
                                 return Ok(());
                             }
-                            eprintln!("The stop request has not been acknowledged yet: {}. Waiting for the daemon to go anyway.", e);
+                            eprintln!(
+                                "The stop request has not been acknowledged yet: {}. Waiting for the daemon to go anyway.",
+                                e
+                            );
                         }
                     }
                 }
@@ -13772,7 +14241,9 @@ async fn run() -> anyhow::Result<()> {
                             return Ok(());
                         }
                         if report.is_empty() {
-                            eprintln!("The daemon exited without reporting its final checkpoint, so writes since the last one may not be on disk.");
+                            eprintln!(
+                                "The daemon exited without reporting its final checkpoint, so writes since the last one may not be on disk."
+                            );
                         } else {
                             eprintln!(
                                 "The daemon exited, but its final checkpoint did not complete: {}",
@@ -13790,7 +14261,9 @@ async fn run() -> anyhow::Result<()> {
                         // existed. Only a refused connection counts as it having
                         // gone, and its checkpoint cannot be confirmed.
                         if e.is_connect() {
-                            println!("Daemon stopped. It predates the shutdown lock, so its final checkpoint cannot be confirmed from here.");
+                            println!(
+                                "Daemon stopped. It predates the shutdown lock, so its final checkpoint cannot be confirmed from here."
+                            );
                             return Ok(());
                         }
                     }
@@ -13822,12 +14295,11 @@ async fn run() -> anyhow::Result<()> {
                 };
                 let receipt = crate::bench::run_benchmarks(&cfg).await?;
                 println!("{}", serde_json::to_string_pretty(&receipt)?);
-                if fail_on_regression {
-                    if let Some(cmp) = &receipt.comparison {
-                        if !cmp.passed {
-                            std::process::exit(1);
-                        }
-                    }
+                if fail_on_regression
+                    && let Some(cmp) = &receipt.comparison
+                    && !cmp.passed
+                {
+                    std::process::exit(1);
                 }
             }
             Commands::SemanticEval {
@@ -13904,8 +14376,12 @@ async fn run() -> anyhow::Result<()> {
                             }
                             Skew::Stale(detail) => {
                                 println!("build: STALE -- {}", detail);
-                                println!("skew: every tool and schema you see through the daemon belongs to that older build");
-                                println!("skew: fix: neurostrata-mcp shutdown, then neurostrata-mcp daemon (restart any session holding an old stdio server)");
+                                println!(
+                                    "skew: every tool and schema you see through the daemon belongs to that older build"
+                                );
+                                println!(
+                                    "skew: fix: neurostrata-mcp shutdown, then neurostrata-mcp daemon (restart any session holding an old stdio server)"
+                                );
                                 println!("status: stale -- answering, but not the build on disk");
                                 std::process::exit(3);
                             }
@@ -13916,7 +14392,9 @@ async fn run() -> anyhow::Result<()> {
                             "daemon: NOT answering at {}, but the store lock is held",
                             daemon_addr.status_description()
                         );
-                        println!("status: busy -- a daemon is still finishing. Do NOT start another; wait, or run neurostrata-mcp shutdown");
+                        println!(
+                            "status: busy -- a daemon is still finishing. Do NOT start another; wait, or run neurostrata-mcp shutdown"
+                        );
                         std::process::exit(2);
                     }
                     _ => {
@@ -14044,6 +14522,8 @@ async fn run() -> anyhow::Result<()> {
                     namespace,
                     strict,
                     self_test,
+                    rev,
+                    git_ref,
                 } => {
                     // Q4.3 of docs/design-wiring-panel.md: the gate self-tests
                     // itself against a synthetic in-memory fixture so it can
@@ -14059,9 +14539,7 @@ async fn run() -> anyhow::Result<()> {
                         if report.passed {
                             println!(
                                 "Task gate self-test PASS -- engine produces exactly {:?} ({} violation(s) on {} planted task(s)).",
-                                report.expected_kinds,
-                                report.total_violations,
-                                report.counts.total
+                                report.expected_kinds, report.total_violations, report.counts.total
                             );
                             return Ok(());
                         } else {
@@ -14091,7 +14569,32 @@ async fn run() -> anyhow::Result<()> {
                     }
 
                     let cwd = std::env::current_dir().unwrap_or_default();
-                    let scope = crate::task::gate::GateScope::capture(&cwd);
+                    let mut scope = crate::task::gate::GateScope::capture(&cwd);
+                    let pushed_branch = git_ref
+                        .as_deref()
+                        .and_then(|r| r.strip_prefix("refs/heads/"))
+                        .map(str::to_string);
+                    let gate_rev = match rev.as_deref() {
+                        None => None,
+                        Some(r) => match resolve_commit(&cwd, r) {
+                            Some(sha) => Some(crate::doc_gate::GateRev {
+                                rev: sha,
+                                branch: pushed_branch.clone(),
+                            }),
+                            None => {
+                                eprintln!(
+                                    "error: --rev {} does not name a commit here — the gate could NOT run",
+                                    r
+                                );
+                                std::process::exit(2);
+                            }
+                        },
+                    };
+                    // The pushed branch, not the checkout's, scopes the
+                    // in-progress claim check; the worktree stays the checkout.
+                    if pushed_branch.is_some() {
+                        scope.branch = pushed_branch;
+                    }
                     let outcome: Result<serde_json::Value, String> = if probe
                         == DaemonProbe::Responsive
                     {
@@ -14161,8 +14664,18 @@ async fn run() -> anyhow::Result<()> {
 
                     match outcome {
                         Ok(mut violations) => {
-                            if strict && cwd.join("docs").join("manifest.json").is_file() {
-                                let doc_report = crate::doc_gate::evaluate_doc_gate(&cwd, None);
+                            let doc_root = doc_gate_root(gate_rev.is_some(), &cwd, git_toplevel());
+                            // With --rev the pushed commit's own manifest decides,
+                            // inside the doc gate; a git failure there refuses.
+                            if strict
+                                && (gate_rev.is_some()
+                                    || doc_root.join("docs").join("manifest.json").is_file())
+                            {
+                                let doc_report = crate::doc_gate::evaluate_doc_gate_at(
+                                    &doc_root,
+                                    None,
+                                    gate_rev.as_ref(),
+                                );
                                 if !doc_report.passed {
                                     for v in &doc_report.violations {
                                         violations.push(serde_json::json!({
@@ -14272,7 +14785,10 @@ async fn run() -> anyhow::Result<()> {
                         Some(report) => println!("{}", report),
                         None => match Config::from_default_path() {
                             Err(e) => {
-                                eprintln!("[neurostrata:gate] the report for '{}' could not be fetched: {}", namespace, e);
+                                eprintln!(
+                                    "[neurostrata:gate] the report for '{}' could not be fetched: {}",
+                                    namespace, e
+                                );
                             }
                             Ok(config) => {
                                 // Held until the report is read: no daemon starts meanwhile.
@@ -14363,10 +14879,10 @@ async fn run() -> anyhow::Result<()> {
                                 std::process::exit(1);
                             }
                         };
-                        if vector_store.is_dirty() {
-                            if let Err(e) = vector_store.checkpoint().await {
-                                tracing::warn!("task import checkpoint failed: {e}");
-                            }
+                        if vector_store.is_dirty()
+                            && let Err(e) = vector_store.checkpoint().await
+                        {
+                            tracing::warn!("task import checkpoint failed: {e}");
                         }
                         res
                     };
@@ -14402,7 +14918,9 @@ async fn run() -> anyhow::Result<()> {
                             println!("Setup complete. Daemon healthy.");
                             println!("Backup timer installed: {}", report.backup_installed);
                         } else if report.daemon_installed {
-                            println!("Setup complete. Daemon installed but did not become healthy — see notes above.");
+                            println!(
+                                "Setup complete. Daemon installed but did not become healthy — see notes above."
+                            );
                         } else {
                             println!("Setup complete (manual steps required for this platform).");
                         }
@@ -14423,7 +14941,8 @@ async fn run() -> anyhow::Result<()> {
                 if json {
                     println!(
                         "{}",
-                        serde_json::to_string_pretty(&report).unwrap_or_default()
+                        serde_json::to_string_pretty(&report)
+                            .context("failed to serialize CLI JSON output")?
                     );
                 } else if report.passed {
                     println!(
@@ -14468,7 +14987,8 @@ async fn run() -> anyhow::Result<()> {
                         });
                         println!(
                             "{}",
-                            serde_json::to_string_pretty(&payload).unwrap_or_default()
+                            serde_json::to_string_pretty(&payload)
+                                .context("failed to serialize CLI JSON output")?
                         );
                     }
                     WorkflowCommands::Transitions { json: _ } => {
@@ -14483,7 +15003,8 @@ async fn run() -> anyhow::Result<()> {
                         });
                         println!(
                             "{}",
-                            serde_json::to_string_pretty(&payload).unwrap_or_default()
+                            serde_json::to_string_pretty(&payload)
+                                .context("failed to serialize CLI JSON output")?
                         );
                     }
                     WorkflowCommands::Install { root, json: _ } => {
@@ -14514,7 +15035,9 @@ async fn run() -> anyhow::Result<()> {
                     let root = match git_toplevel().or_else(|| std::env::current_dir().ok()) {
                         Some(r) => r,
                         None => {
-                            eprintln!("ERROR: cannot determine git repository root or current working directory.");
+                            eprintln!(
+                                "ERROR: cannot determine git repository root or current working directory."
+                            );
                             std::process::exit(1);
                         }
                     };
@@ -14550,7 +15073,9 @@ async fn run() -> anyhow::Result<()> {
                     let root = match git_toplevel().or_else(|| std::env::current_dir().ok()) {
                         Some(r) => r,
                         None => {
-                            eprintln!("ERROR: cannot determine git repository root or current working directory.");
+                            eprintln!(
+                                "ERROR: cannot determine git repository root or current working directory."
+                            );
                             std::process::exit(1);
                         }
                     };
@@ -14810,7 +15335,10 @@ async fn run() -> anyhow::Result<()> {
                                 std::process::exit(1);
                             }
                             if status == reqwest::StatusCode::CONFLICT {
-                                eprintln!("{} was written by directory ingestion, so the next ingest would overwrite an edit. Change the file and ingest again instead.", id);
+                                eprintln!(
+                                    "{} was written by directory ingestion, so the next ingest would overwrite an edit. Change the file and ingest again instead.",
+                                    id
+                                );
                                 std::process::exit(1);
                             }
                             eprintln!("Edit failed: {}", body);
@@ -15112,9 +15640,15 @@ async fn run() -> anyhow::Result<()> {
                         }
                         _ => {}
                     }
-                    eprintln!("CRITICAL ERROR: The NeuroStrata daemon is currently running (likely via OpenCode) and holds the database lock.");
-                    eprintln!("You cannot run database-modifying CLI commands while the daemon is active.");
-                    eprintln!("Run `neurostrata-mcp shutdown` to stop it safely -- killing the process discards any writes made since the last checkpoint.");
+                    eprintln!(
+                        "CRITICAL ERROR: The NeuroStrata daemon is currently running (likely via OpenCode) and holds the database lock."
+                    );
+                    eprintln!(
+                        "You cannot run database-modifying CLI commands while the daemon is active."
+                    );
+                    eprintln!(
+                        "Run `neurostrata-mcp shutdown` to stop it safely -- killing the process discards any writes made since the last checkpoint."
+                    );
                     std::process::exit(1);
                 }
 
@@ -15834,12 +16368,11 @@ async fn run() -> anyhow::Result<()> {
                         // operator who has confirmed the export is current
                         // can flip the flag's `dirty` field to false; the
                         // gate trusts the flag, not its own clock.
-                        if clear {
-                            if let Err(e) = crate::events::clear_export_freshness(&*vector_store).await
-                            {
+                        if clear
+    && let Err(e) = crate::events::clear_export_freshness(&*vector_store).await {
+
                                 eprintln!("Warning: failed to clear export freshness: {e}");
                             }
-                        }
                         if let Err(why) =
                             crate::events::check_export_freshness(&*vector_store).await
                         {
@@ -15918,9 +16451,7 @@ async fn run() -> anyhow::Result<()> {
                         let mut updated = 0usize;
                         let mut skipped = 0usize;
                         for mem in &all {
-                            if mem.payload.user_id == "auto-ingestor"
-                                || mem.id.contains(crate::parser::ingest::NAMESPACE_SEPARATOR)
-                            {
+                            if !crate::events::subscribers::post_ingest_normalize::is_normalizable_declaration_row(mem) {
                                 skipped += 1;
                                 continue;
                             }
@@ -16168,10 +16699,10 @@ async fn run() -> anyhow::Result<()> {
                     // this inner catch-all can never see it.
                     | Commands::Learn { .. } => unreachable!(),
                 }
-                if vector_store.is_dirty() {
-                    if let Err(e) = vector_store.checkpoint().await {
-                        tracing::warn!("final CLI checkpoint failed: {e}");
-                    }
+                if vector_store.is_dirty()
+                    && let Err(e) = vector_store.checkpoint().await
+                {
+                    tracing::warn!("final CLI checkpoint failed: {e}");
                 }
             }
         }

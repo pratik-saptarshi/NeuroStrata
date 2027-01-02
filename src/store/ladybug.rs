@@ -12,10 +12,10 @@ use oxrdf::{GraphName, NamedNode};
 
 use crate::parser::ingest::{is_unpinned_own_target, split_scoped_id};
 use crate::store::ontology_catalog::{
-    check_ontology_source_bounds, managed_batch_row_transition, managed_projection_transition,
-    parse_ontology_source, source_bytes, validate_managed_payload, ManagedBatchAccumulator,
-    ManagedOntologyGraphId, NamespaceProjectionScope, OntologyMetadata, OntologySchemaRole,
-    ONTOLOGY_MEMORY_TYPE,
+    ManagedBatchAccumulator, ManagedOntologyGraphId, NamespaceProjectionScope,
+    ONTOLOGY_MEMORY_TYPE, OntologyMetadata, OntologySchemaRole, check_ontology_source_bounds,
+    managed_batch_row_transition, managed_projection_transition, parse_ontology_source,
+    source_bytes, validate_managed_payload,
 };
 use crate::traits::{
     DomainMatchMode, DomainSearchOutcome, DomainSearchRequest, GraphMatchKind, GraphRead,
@@ -24,8 +24,6 @@ use crate::traits::{
 };
 
 mod hygiene;
-#[cfg(test)]
-use self::hygiene::hygiene_meta;
 
 #[cfg(test)]
 tokio::task_local! {
@@ -34,7 +32,7 @@ tokio::task_local! {
     static SEARCH_PAUSE: (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>);
     /// Tests only: how long reads and writes in this scope wait for their turn, so that a
     /// slow machine cannot turn a wait the test made into a refusal.
-    static TURN_WAIT: std::time::Duration;
+    pub(crate) static TURN_WAIT: std::time::Duration;
 }
 
 /// How this process opened the database (`#84`): the open
@@ -85,7 +83,7 @@ pub struct LadybugStore {
     dimensions: usize,
     db: Arc<Database>,
     dirty: Arc<Dirty>,
-    /// Set by `stop_checkpoints_after_pool_failure`; no checkpoint runs after
+    /// Set by `stop_checkpoints_after_failure`; no checkpoint runs after
     /// it except one standalone probe (#198, #211).
     checkpoints: CheckpointLatch,
     /// LadybugDB allows exactly one write transaction and REFUSES a second
@@ -273,20 +271,14 @@ impl Drop for LadybugStore {
             // Nothing retries the checkpoint: a retry is what grew
             // ladybug.db on the way into the latch (#198). Say what the
             // operator is left with, since this is a clean close.
-            eprintln!(
-                "WARNING: closing with checkpoints stopped after a buffer-pool failure. The writes \
-                 stay in the write-ahead log, so the next open replays them and reports an unclean \
-                 shutdown. That report is expected here: restart with a larger pool \
-                 (NEUROSTRATA_BUFFER_POOL_BYTES or store.buffer_pool_bytes; 0 lets the \
-                 engine size it) and the log is checkpointed. See docs/ops/checkpoint-latch.md."
-            );
+            crate::util::stderr_line(format_args!("{}", self.checkpoints.close_warning()));
             return;
         }
-        if dirty {
-            if let Ok(conn) = Connection::new(&self.db) {
-                if let Err(e) = conn.query("CHECKPOINT;") {
-                    tracing::warn!("LadybugStore drop CHECKPOINT failed: {e}");
-                }
+        if dirty && let Ok(conn) = Connection::new(&self.db) {
+            // Through the latch, so a failure that latches also turns off
+            // the engine's own checkpoint on close instead of retrying it.
+            if let CheckpointRun::Attempted(Err(e)) = guarded_checkpoint(&conn, &self.checkpoints) {
+                tracing::warn!("LadybugStore drop CHECKPOINT failed: {e}");
             }
         }
     }
@@ -374,10 +366,31 @@ macro_rules! fault_injected {
 }
 
 mod action_batch;
-mod checkpoint;
+pub(crate) mod checkpoint;
+
+/// When this store's next checkpoint will be skipped, the message that skip
+/// would give: what stopped checkpoints and what the operator does about it.
+/// A caller must then not promise a retry. `None` when a checkpoint can run,
+/// and for a store that is not a `LadybugStore`.
+pub(crate) fn checkpoint_skip_reason(store: &dyn crate::traits::VectorStore) -> Option<String> {
+    crate::traits::VectorStore::as_any(store)
+        .downcast_ref::<LadybugStore>()
+        .filter(|s| s.checkpoints.next_skips())
+        .map(|s| s.checkpoints.skip_message())
+}
+
+/// The note a checkpoint warning must carry while a forced commit of this
+/// store is known to be outside the WAL (a restart may lose it); empty
+/// otherwise, and for a store that is not a `LadybugStore`.
+pub(crate) fn checkpoint_unflushed_note(store: &dyn crate::traits::VectorStore) -> &'static str {
+    crate::traits::VectorStore::as_any(store)
+        .downcast_ref::<LadybugStore>()
+        .map_or("", |s| s.checkpoints.unflushed_note())
+}
 mod edges;
 mod export;
 mod files;
+mod generation_reads;
 mod generations;
 mod graph_read;
 mod identity;
@@ -387,6 +400,7 @@ mod known_ids;
 mod lexical;
 mod lifecycle;
 mod limits;
+mod link_types;
 mod meaning_ranks;
 mod migration;
 mod normative;
@@ -413,72 +427,95 @@ pub fn reserve_normative_and_expansion_slots(
 #[cfg(test)]
 use self::alias_race_hook::pause_if_armed;
 #[cfg(test)]
+pub(crate) use self::turn::StoreCaller;
+#[cfg(test)]
 pub(crate) use self::turn::current_store_caller;
 #[cfg(test)]
 pub(crate) use self::turn::store_busy_error_for_test;
 #[cfg(test)]
 pub use self::turn::store_busy_message;
 #[cfg(test)]
-pub(crate) use self::turn::StoreCaller;
+pub use self::turn::{
+    BUSY_READ_ATTEMPTS, BUSY_RETRY_WINDOW, StoreBusy, is_store_busy_pre_dispatch,
+};
 #[cfg(test)]
 use self::turn::{
-    annotate_store_busy, read_holder, TurnHolder, BUSY_WARN_INTERVAL, LONG_TURN_WARN, MAX_TAG_CHARS,
+    BUSY_WARN_INTERVAL, LONG_TURN_WARN, MAX_TAG_CHARS, TurnHolder, annotate_store_busy, read_holder,
 };
+pub use self::turn::{BusyRetry, is_store_busy};
+#[cfg(test)]
+use self::turn::{HolderMark, StoreTurn, warn_if_still_held};
+use self::turn::{HolderSlot, READ_TURN_BUDGET, bounded};
 pub(crate) use self::turn::{as_current_caller, in_background, with_store_caller};
-use self::turn::{bounded, HolderSlot, READ_TURN_BUDGET};
-pub use self::turn::{is_store_busy, BusyRetry};
-#[cfg(test)]
-pub use self::turn::{
-    is_store_busy_pre_dispatch, StoreBusy, BUSY_READ_ATTEMPTS, BUSY_RETRY_WINDOW,
-};
-#[cfg(test)]
-use self::turn::{wait_for_turn, warn_if_still_held, HolderMark, StoreTurn};
-use self::wal_probe::{try_wal_pair_sizes, wal_pair_sizes, WalSide};
+use self::wal_probe::{WalSide, try_wal_pair_sizes, wal_pair_sizes};
 
 use self::checkpoint::{
-    guarded_checkpoint, stop_checkpoints_after_pool_failure, CheckpointLatch, CheckpointRun,
+    CheckpointLatch, CheckpointRun, LATCHED_CLOSE_OPEN_HINT, guarded_checkpoint,
+    stop_checkpoints_after_failure,
 };
 
 pub(crate) use self::limits::StoreLimits;
 use self::limits::{
-    acquire_cap_lock_exclusive, cap_lock_path_for, compute_cap_lock_deadline,
-    current_store_bytes_at, edge_provenance_entry, estimate_action_write_bytes,
-    estimate_bulk_delete_bytes, estimate_edge_pairs_bytes, estimate_edge_targets_bytes,
-    estimate_field_row_bytes, estimate_maintenance_wal_bytes, estimate_memory_write_bytes,
-    estimate_upsert_write_bytes, explain_engine_error, measure_store_bytes_at,
-    migration_write_budget, resolved_store_limits, store_full_error, verifying_config,
-    verifying_config_for, with_store_limits_at, would_exceed_cap, write_queue_wait_budget,
-    write_timeout, write_turn_budget, Dirty, MarkDirtyOnDrop, ROW_OVERHEAD_BYTES,
+    Dirty, MarkDirtyOnDrop, ROW_OVERHEAD_BYTES, acquire_cap_lock_exclusive, cap_lock_path_for,
+    compute_cap_lock_deadline, current_store_bytes_at, edge_provenance_entry,
+    estimate_action_write_bytes, estimate_bulk_delete_bytes, estimate_edge_pairs_bytes,
+    estimate_edge_targets_bytes, estimate_field_row_bytes, estimate_maintenance_wal_bytes,
+    estimate_memory_write_bytes, estimate_upsert_write_bytes, explain_engine_error,
+    measure_store_bytes_at, migration_write_budget, resolved_store_limits, store_full_error,
+    verifying_config, verifying_config_for, with_store_limits_at, would_exceed_cap,
+    write_queue_wait_budget, write_timeout, write_turn_budget,
 };
 
 #[cfg(test)]
-use self::limits::{
-    engine_config_for, estimate_stub_row_bytes, parse_write_queue_wait_ms, resolve_store_limits,
-    size_cap_backstop, store_limits_from, with_limits_on, EDGE_ROW_OVERHEAD_BYTES,
-    ENGINE_MIN_DB_BYTES, MAX_CAP_LOCK_WAIT, MAX_POWER_OF_TWO_U64, MAX_WRITE_BUDGET_SECS,
+pub(crate) use self::limits::{
+    DEFAULT_BUFFER_POOL_BYTES, MIN_BUFFER_POOL_BYTES, WriteTimeoutEnvGuard,
 };
 #[cfg(test)]
-pub(crate) use self::limits::{
-    WriteTimeoutEnvGuard, DEFAULT_BUFFER_POOL_BYTES, MIN_BUFFER_POOL_BYTES,
+use self::limits::{
+    EDGE_ROW_OVERHEAD_BYTES, ENGINE_MIN_DB_BYTES, MAX_CAP_LOCK_WAIT, MAX_POWER_OF_TWO_U64,
+    MAX_WRITE_BUDGET_SECS, engine_config_for, estimate_stub_row_bytes, parse_write_queue_wait_ms,
+    resolve_store_limits, size_cap_backstop, store_limits_from, with_limits_on,
 };
 
 pub(crate) use self::wal_recovery::copy_regular_file_create_new_0600;
+pub use self::wal_recovery::{ArmRequest, RecoveryArmId};
 #[cfg(test)]
 use self::wal_recovery::{
-    clean_foreign_action, lenient_failure_action, pair_observation, quarantine_is_foreign,
-    quarantine_message, quarantine_wal_side, release_handle, restore_regular_file_no_follow,
-    run_recovery_checkpoint_with, strict_wal_verification_from, unverified_replay_checksums_for,
-    wal_refusal, CleanForeignAction, LenientFailure, PreservedPair, LEAKED_RECOVERY_HANDLES,
-    RECOVERY_HANDLE_FLAG_TEST_LOCK,
+    CleanForeignAction, LEAKED_RECOVERY_HANDLES, LenientFailure, PreservedPair,
+    RECOVERY_HANDLE_FLAG_TEST_LOCK, clean_foreign_action, lenient_failure_action, pair_observation,
+    quarantine_is_foreign, quarantine_message, quarantine_wal_side, release_handle,
+    restore_regular_file_no_follow, run_recovery_checkpoint_with, strict_wal_verification_from,
+    unverified_replay_checksums_for, wal_refusal,
 };
+#[cfg(test)]
+pub use self::wal_recovery::{RECOVERY_ARMS, RecoveryArm, recovery_arm};
 use self::wal_recovery::{
     observe_wal_side, preflight_wal_headers, preserve_wal_pair, recover_from_wal_failure,
     run_recovery_arm,
 };
-#[cfg(test)]
-pub use self::wal_recovery::{recovery_arm, RecoveryArm, RECOVERY_ARMS};
-pub use self::wal_recovery::{ArmRequest, RecoveryArmId};
 
+use self::identity::AuditInFlight;
+use self::identity::CachedStoreState;
+pub use self::identity::EmbeddingIdentityRefusal;
+use self::identity::FirstWriteFlip;
+use self::identity::FirstWriteMarker;
+use self::identity::LockedUnknownMigration;
+use self::identity::LockedUnknownStamp;
+pub use self::identity::ROW_IDENTITY_AUDIT_BUDGET;
+pub use self::identity::ROW_IDENTITY_AUDIT_LOG_SAMPLE;
+pub use self::identity::ROW_IDENTITY_AUDIT_PAGE_SIZE;
+pub use self::identity::RestartToApplyError;
+pub use self::identity::RowIdentityAudit;
+pub use self::identity::RowIdentityMismatch;
+pub use self::identity::RowIdentityMismatchKind;
+use self::identity::STORE_IDENTITY_DDL;
+#[cfg(test)]
+pub use self::identity::STORE_IDENTITY_ID;
+#[cfg(test)]
+pub use self::identity::STORE_IDENTITY_MARKER_VERSION;
+use self::identity::StoreIdentityAdoption;
+pub use self::identity::StoreIdentityMarker;
+use self::identity::VectorIdentityGate;
 use self::identity::audit_row_identity_page;
 use self::identity::classify_row_identity;
 use self::identity::configured_embedding_descriptor_in;
@@ -492,29 +529,11 @@ use self::identity::read_store_state_for_path;
 pub use self::identity::restart_to_apply_message;
 #[cfg(test)]
 use self::identity::write_store_identity_marker;
-use self::identity::AuditInFlight;
-use self::identity::CachedStoreState;
-pub use self::identity::EmbeddingIdentityRefusal;
-use self::identity::FirstWriteFlip;
-use self::identity::FirstWriteMarker;
-use self::identity::LockedUnknownMigration;
-use self::identity::LockedUnknownStamp;
-pub use self::identity::RestartToApplyError;
-pub use self::identity::RowIdentityAudit;
-pub use self::identity::RowIdentityMismatch;
-pub use self::identity::RowIdentityMismatchKind;
-use self::identity::StoreIdentityAdoption;
-pub use self::identity::StoreIdentityMarker;
-use self::identity::VectorIdentityGate;
-pub use self::identity::ROW_IDENTITY_AUDIT_BUDGET;
-pub use self::identity::ROW_IDENTITY_AUDIT_LOG_SAMPLE;
-pub use self::identity::ROW_IDENTITY_AUDIT_PAGE_SIZE;
-use self::identity::STORE_IDENTITY_DDL;
-#[cfg(test)]
-pub use self::identity::STORE_IDENTITY_ID;
-#[cfg(test)]
-pub use self::identity::STORE_IDENTITY_MARKER_VERSION;
 
+#[cfg(test)]
+pub use self::migration::ColumnInfo;
+pub use self::migration::LegacyPrimaryKeyMigrationError;
+pub use self::migration::MigrationReport;
 use self::migration::inspect_memory_columns;
 use self::migration::inspect_memory_embedding_and_count;
 use self::migration::legacy_primary_key_error;
@@ -525,11 +544,19 @@ pub use self::migration::needs_primary_key_rebuild;
 use self::migration::reconcile_empty_locked_unknown_width;
 use self::migration::reconcile_pristine_embedding_width;
 use self::migration::store_has_real_vector;
-#[cfg(test)]
-pub use self::migration::ColumnInfo;
-pub use self::migration::LegacyPrimaryKeyMigrationError;
-pub use self::migration::MigrationReport;
 
+#[cfg(test)]
+use self::migration::NAMESPACE_RECOVERY_CHUNK_MAX_BYTES;
+use self::migration::NAMESPACE_RECOVERY_CHUNK_PREFIX;
+#[cfg(test)]
+use self::migration::NAMESPACE_RECOVERY_OWNER_TOKEN;
+#[cfg(test)]
+use self::migration::NAMESPACE_RECOVERY_SENTINEL_ID;
+#[cfg(test)]
+use self::migration::NAMESPACE_RECOVERY_STATE_TABLE;
+use self::migration::NamespaceRecoveryEvidence;
+use self::migration::NamespaceRecoveryHeader;
+use self::migration::REBUILD_COMMIT_SENTINEL;
 use self::migration::legacy_alias_exists;
 use self::migration::logical_path_in_namespace;
 use self::migration::migrate_null_namespaces;
@@ -545,19 +572,17 @@ use self::migration::row_logical_path;
 use self::migration::set_namespace_recovery_state;
 use self::migration::superseded_metadata;
 use self::migration::validate_rebuild_ledger_row;
-use self::migration::NamespaceRecoveryEvidence;
-use self::migration::NamespaceRecoveryHeader;
-#[cfg(test)]
-use self::migration::NAMESPACE_RECOVERY_CHUNK_MAX_BYTES;
-use self::migration::NAMESPACE_RECOVERY_CHUNK_PREFIX;
-#[cfg(test)]
-use self::migration::NAMESPACE_RECOVERY_OWNER_TOKEN;
-#[cfg(test)]
-use self::migration::NAMESPACE_RECOVERY_SENTINEL_ID;
-#[cfg(test)]
-use self::migration::NAMESPACE_RECOVERY_STATE_TABLE;
-use self::migration::REBUILD_COMMIT_SENTINEL;
 
+#[cfg(test)]
+use self::migration::ALIAS_MIGRATION_OWNER_TOKEN;
+#[cfg(test)]
+use self::migration::ALIAS_MIGRATION_SENTINEL_ID;
+use self::migration::ALIAS_MIGRATION_STATE_TABLE;
+#[cfg(test)]
+use self::migration::LEGACY_NODE_TABLE;
+#[cfg(test)]
+use self::migration::REBUILD_STATE_TABLE;
+use self::migration::StagingMarkerState;
 use self::migration::alias_migration_complete;
 #[cfg(test)]
 use self::migration::derived_legacy_id;
@@ -574,17 +599,9 @@ use self::migration::rebuild_memory_table_with_id_key;
 use self::migration::recover_interrupted_rebuild;
 use self::migration::retire_legacy_alias;
 use self::migration::staging_marker_state;
-use self::migration::StagingMarkerState;
-#[cfg(test)]
-use self::migration::ALIAS_MIGRATION_OWNER_TOKEN;
-#[cfg(test)]
-use self::migration::ALIAS_MIGRATION_SENTINEL_ID;
-use self::migration::ALIAS_MIGRATION_STATE_TABLE;
-#[cfg(test)]
-use self::migration::LEGACY_NODE_TABLE;
-#[cfg(test)]
-use self::migration::REBUILD_STATE_TABLE;
 
+use self::migration::PUBLICATION_STATE_TABLE;
+use self::migration::PublicationJournal;
 use self::migration::clear_publication_marker;
 #[cfg(test)]
 use self::migration::ensure_publication_state;
@@ -594,9 +611,12 @@ use self::migration::publication_marker_exists;
 use self::migration::publication_marker_id;
 use self::migration::reconcile_publication_journaled;
 use self::migration::recover_interrupted_publications;
-use self::migration::PublicationJournal;
-use self::migration::PUBLICATION_STATE_TABLE;
 
+#[cfg(test)]
+use self::files::CensusTarget;
+#[cfg(test)]
+use self::files::LINKED_FILES_ID_BATCH;
+pub use self::files::MultiFormMemoryRetrieval;
 #[cfg(test)]
 pub use self::files::bridge_enrichment_counter_for_tests;
 #[cfg(test)]
@@ -612,17 +632,18 @@ use self::files::set_linked_files;
 #[cfg(test)]
 use self::files::set_linked_files_batched;
 #[cfg(test)]
-use self::files::CensusTarget;
-pub use self::files::MultiFormMemoryRetrieval;
-#[cfg(test)]
-use self::files::LINKED_FILES_ID_BATCH;
+use self::graph_read::RELATED_FETCH_LIMIT;
 #[cfg(test)]
 use self::graph_read::fetch_related_subgraph;
 use self::graph_read::is_active_id;
 #[cfg(test)]
-use self::graph_read::related_links_query;
+use self::lexical::LEXICAL_ROWS_PER_TURN;
 #[cfg(test)]
-use self::graph_read::RELATED_FETCH_LIMIT;
+use self::lexical::LexicalHydrationOptions;
+#[cfg(test)]
+use self::lexical::MAX_LEXICAL_SCAN_ROWS;
+#[cfg(test)]
+use self::lexical::RevalidateRequest;
 #[cfg(test)]
 use self::lexical::hydrate_lexical_hits;
 #[cfg(test)]
@@ -633,14 +654,16 @@ pub(crate) use self::lexical::revalidate_lexical_snapshot_page;
 pub(crate) use self::lexical::search_lexical_paged;
 #[cfg(test)]
 use self::lexical::take_lexical_row;
+pub use self::search::CallerScope;
+pub use self::search::HybridDomainSearchRequest;
 #[cfg(test)]
-use self::lexical::LexicalHydrationOptions;
-#[cfg(test)]
-use self::lexical::RevalidateRequest;
-#[cfg(test)]
-use self::lexical::LEXICAL_ROWS_PER_TURN;
-#[cfg(test)]
-use self::lexical::MAX_LEXICAL_SCAN_ROWS;
+use self::search::PREFILTER_SCAN_CAP;
+use self::search::STRUCTURAL_MEMORY_TYPES;
+use self::search::SearchInnerRequest;
+pub use self::search::SearchPage;
+pub use self::search::SearchVisibility;
+pub use self::search::TantivyLexicalRequest;
+pub(crate) use self::search::dedup_excluded_memory_types;
 #[cfg(test)]
 use self::search::dot_product;
 #[cfg(test)]
@@ -654,25 +677,19 @@ use self::search::is_registry_row;
 use self::search::prefilter_query;
 #[cfg(test)]
 use self::search::push_bounded_score;
+use self::search::raw_distance_row_passes;
 #[cfg(test)]
 use self::search::recheck_rows;
 use self::search::rows_by_id;
 use self::search::search_inner;
 #[cfg(test)]
 use self::search::search_inner_with_prefilter;
-pub use self::search::CallerScope;
-pub use self::search::HybridDomainSearchRequest;
-use self::search::SearchInnerRequest;
-pub use self::search::SearchPage;
-pub use self::search::SearchVisibility;
-pub use self::search::TantivyLexicalRequest;
-#[cfg(test)]
-use self::search::PREFILTER_SCAN_CAP;
-use self::search::STRUCTURAL_MEMORY_TYPES;
 
+use self::normative::NORMATIVE_MEMORY_TYPES;
 use self::normative::normative_slot_limit;
 use self::normative::reserve_normative_slots;
-use self::normative::NORMATIVE_MEMORY_TYPES;
+pub use self::rows::QUARANTINE_NAMESPACE;
+pub(crate) use self::rows::RowResult;
 use self::rows::bare_id_of;
 use self::rows::cypher_float_array;
 pub(crate) use self::rows::escape_ladybug_string;
@@ -686,9 +703,23 @@ use self::rows::publication_version_of;
 use self::rows::reject_embedded_namespace;
 use self::rows::reject_quarantine_namespace;
 use self::rows::row_flag_true;
-pub(crate) use self::rows::RowResult;
-pub use self::rows::QUARANTINE_NAMESPACE;
 
+use self::edges::EdgeCitations;
+use self::edges::EdgeProvenanceSource;
+use self::edges::EdgeReplay;
+pub use self::edges::EdgeSpec;
+#[cfg(test)]
+use self::edges::LinkedNode;
+use self::edges::LinkedNodes;
+use self::edges::ProvenancedEdge;
+#[cfg(test)]
+use self::edges::TARGET_LOOKUP_BATCH;
+#[cfg(test)]
+use self::edges::TOPOLOGY_KEYS;
+pub(crate) use self::edges::TRUSTED_VAULT_IMPORT_MARKER;
+#[cfg(test)]
+pub(crate) use self::edges::VAULT_IMPORTER_AGENT;
+use self::edges::WriteShapeWarning;
 use self::edges::bind_unpinned_own_target;
 use self::edges::bump_access_count;
 use self::edges::create_missing_edges;
@@ -696,34 +727,35 @@ use self::edges::declared_target_candidates;
 pub use self::edges::edge_specs;
 use self::edges::emit_write_shape_warning;
 use self::edges::exact_target_in_namespace_exists;
+use self::edges::failed_id_ref;
 pub use self::edges::has_exact_edge_targets;
 #[cfg(test)]
 pub use self::edges::is_legacy_exact_only_vault_row;
 use self::edges::is_trusted_vault_import;
+#[cfg(test)]
+use self::edges::keyed_lookup_query;
+use self::edges::linked_nodes;
+#[cfg(test)]
+use self::edges::linked_nodes_with;
 use self::edges::metadata_claims_vault_provenance;
 #[cfg(test)]
 use self::edges::parse_edge_specs;
 use self::edges::pick_declared_target;
 use self::edges::reconcile_contains_parents_on;
 use self::edges::reconcile_declared_edges_on;
+use self::edges::relation_key;
+use self::edges::resolve_declared_targets;
+#[cfg(test)]
+use self::edges::resolve_declared_targets_with;
 use self::edges::strip_vault_provenance;
 use self::edges::write_shape_warnings;
-use self::edges::EdgeCitations;
-use self::edges::EdgeProvenanceSource;
-use self::edges::EdgeReplay;
-#[cfg(test)]
-pub use self::edges::EdgeSpec;
-use self::edges::ProvenancedEdge;
-use self::edges::WriteShapeWarning;
-#[cfg(test)]
-use self::edges::TOPOLOGY_KEYS;
-pub(crate) use self::edges::TRUSTED_VAULT_IMPORT_MARKER;
-#[cfg(test)]
-pub(crate) use self::edges::VAULT_IMPORTER_AGENT;
 #[cfg(test)]
 use self::export::append_suffix;
 #[cfg(test)]
 use self::export::copy_file_bracketed_with;
+pub use self::generations::GenerationScope;
+use self::generations::ListScope;
+use self::generations::NORMATIVE_RELEVANCE_FLOOR;
 use self::generations::active_generation_of;
 use self::generations::active_generation_of_source;
 #[cfg(test)]
@@ -736,39 +768,48 @@ use self::generations::active_generations_of;
 use self::generations::all_active_generations;
 pub(crate) use self::generations::checked_generations_by_source_of;
 pub(crate) use self::generations::is_active_scoped_row;
+use self::generations::list_rows_in;
 #[cfg(test)]
 use self::generations::publication_phase_barrier;
 pub(crate) use self::generations::row_source_key;
 #[cfg(test)]
 use self::generations::snapshot_generation_of;
-pub use self::generations::GenerationScope;
-use self::generations::NORMATIVE_RELEVANCE_FLOOR;
 #[cfg(test)]
 use self::graph_read::links_by_key;
+use self::hygiene::HYGIENE_EDGE_KEYS;
+use self::hygiene::HygieneRow;
+use self::hygiene::HygieneTarget;
+use self::hygiene::HygieneWrite;
+use self::hygiene::PrefetchedView;
 use self::hygiene::hygiene_partial_error;
 use self::hygiene::hygiene_repair_chunk;
 use self::hygiene::hygiene_target_resolves;
 use self::hygiene::non_quarantine_predicate;
 use self::hygiene::plan_hygiene_row;
-use self::hygiene::HygieneRow;
-use self::hygiene::HygieneTarget;
-use self::hygiene::HygieneWrite;
-use self::hygiene::PrefetchedView;
-use self::hygiene::HYGIENE_EDGE_KEYS;
+use self::hygiene::short_id_names_one;
+#[cfg(test)]
+use self::hygiene::short_id_names_one_by;
 use self::identity_marker::MentionSymbolIdCache;
 pub use self::known_ids::KnownIds;
-#[cfg(test)]
-pub use self::limits::engine_in_flight;
-pub use self::limits::engine_stats;
 pub use self::limits::ENGINE_CALLS_FINISHED;
 pub use self::limits::ENGINE_CALLS_STARTED;
 pub use self::limits::READ_TURNS_BUSY;
 #[cfg(test)]
 pub(crate) use self::limits::READ_TURNS_BUSY_TEST_LOCK;
-pub use self::limits::WRITES_ABANDONED;
-pub use self::limits::WRITE_COLLISIONS;
 use self::limits::WRITE_COLLISION_RETRIES;
+pub use self::limits::WRITE_COLLISIONS;
+pub use self::limits::WRITES_ABANDONED;
+#[cfg(test)]
+pub use self::limits::engine_in_flight;
+pub use self::limits::engine_stats;
+use self::link_types::LinkTargets;
+use self::link_types::resolved_link_types;
+#[cfg(test)]
+use self::link_types::resolved_link_types_with;
 use self::migration::db_alias_state;
+#[cfg(test)]
+pub(crate) use self::ontology::OntobugCatalogOnConn;
+use self::ontology::OntologyLoad;
 use self::ontology::active_index_row;
 use self::ontology::add_managed_ontology_graph_on_conn;
 #[cfg(test)]
@@ -781,14 +822,13 @@ use self::ontology::load_ontology_row_into_index;
 use self::ontology::ontology_projection_options;
 use self::ontology::ontology_projection_role;
 use self::ontology::prevalidate_registry_shacl;
-#[cfg(test)]
-pub(crate) use self::ontology::OntobugCatalogOnConn;
-use self::ontology::OntologyLoad;
 use self::records::active_registry_row_in_conn;
 pub(crate) use self::records::effective_valid_to;
+pub(crate) use self::records::explicit_retirement_marker;
 pub(crate) use self::records::has_foreign_mesh_origin;
 use self::records::is_retired;
 pub(crate) use self::records::is_retired_at;
+pub(crate) use self::records::is_superseded;
 use self::records::is_write_collision;
 use self::records::memory_payload_from_row;
 use self::records::memory_payload_in_conn;
@@ -812,6 +852,15 @@ use self::vector_store::legacy_row_still_present;
 use self::vector_store::materialize_stub_file_node;
 use self::vector_store::retire_replaced_stubs;
 use self::vector_store::zero_vector_str;
+
+#[cfg(test)]
+use self::generation_reads::clear_abandoned_staging;
+#[cfg(test)]
+use self::generation_reads::ingest_pointers_of;
+#[cfg(test)]
+use self::generation_reads::previous_generations_of;
+#[cfg(test)]
+use self::generation_reads::staging_generations_of;
 
 /// Test-only instrumentation at the real managed-projection helper: how many
 /// graphs a namespace projected, and in what order. Keyed by the projection

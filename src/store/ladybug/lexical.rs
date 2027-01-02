@@ -1,17 +1,17 @@
+use super::ActiveGenerations;
+use super::HashMap;
+#[cfg(test)]
+use super::LEXICAL_PUBLISH_AFTER_HYDRATION;
+use super::LadybugStore;
+use super::MemoryPayload;
+use super::QUARANTINE_NAMESPACE;
+use super::VectorStore;
 use super::is_archived;
 use super::is_mesh_conflicting;
 use super::is_registry_row;
 use super::is_retired_at;
 use super::row_source_key;
 use super::rows_by_id;
-use super::ActiveGenerations;
-use super::HashMap;
-use super::LadybugStore;
-use super::MemoryPayload;
-use super::VectorStore;
-#[cfg(test)]
-use super::LEXICAL_PUBLISH_AFTER_HYDRATION;
-use super::QUARANTINE_NAMESPACE;
 use anyhow::Result;
 
 /// Rows read per store turn while a lexical search loads its hits, so a
@@ -57,8 +57,8 @@ pub(super) async fn take_lexical_row(
 
 /// Upper bound on how many ranked hits one lexical search may examine while
 /// backing up a page whose top hits were dropped during hydration (#404).
-/// The window doubles from `limit` until the page is full, the index is
-/// exhausted, or this cap is reached. Widening stops here so a query whose
+/// The window starts at four times `limit` (within this cap) and doubles
+/// until the page is full, the index is exhausted, or this cap is reached. Widening stops here so a query whose
 /// hits are all rejected cannot scan the whole index.
 pub(super) const MAX_LEXICAL_SCAN_ROWS: usize = 1024;
 
@@ -519,6 +519,14 @@ pub(crate) async fn search_lexical_paged(
     })
 }
 
+use super::CallerScope;
+use super::HybridDomainSearchRequest;
+use super::RowResult;
+use super::STRUCTURAL_MEMORY_TYPES;
+use super::SearchInnerRequest;
+use super::SearchPage;
+use super::SearchVisibility;
+use super::TantivyLexicalRequest;
 #[cfg(test)]
 use super::current_store_bytes_at;
 use super::effective_valid_to;
@@ -526,14 +534,6 @@ use super::escape_ladybug_string;
 use super::estimate_field_row_bytes;
 use super::parse_metadata_or_warn;
 use super::search_inner;
-use super::CallerScope;
-use super::HybridDomainSearchRequest;
-use super::RowResult;
-use super::SearchInnerRequest;
-use super::SearchPage;
-use super::SearchVisibility;
-use super::TantivyLexicalRequest;
-use super::STRUCTURAL_MEMORY_TYPES;
 use crate::parser::ingest::split_scoped_id;
 use crate::traits::DomainSearchOutcome;
 use crate::traits::SearchResult;
@@ -667,10 +667,9 @@ impl LadybugStore {
             .tantivy_lexical
             .read()
             .unwrap_or_else(|e| e.into_inner())
+            && let Err(e) = idx.delete_memory(namespace, id)
         {
-            if let Err(e) = idx.delete_memory(namespace, id) {
-                tracing::warn!("tantivy delete_memory failed for {namespace}:{id}: {e}");
-            }
+            tracing::warn!("tantivy delete_memory failed for {namespace}:{id}: {e}");
         }
         let loaded = self.lexical_loaded.read().expect("lexical loaded lock");
         if !loaded.contains(namespace) {
@@ -704,6 +703,7 @@ impl LadybugStore {
     /// a slot another memory could have filled.
     pub async fn search_with_code_ast(
         &self,
+        principal: &str,
         namespace: &str,
         vector: Vec<f32>,
         limit: usize,
@@ -712,6 +712,7 @@ impl LadybugStore {
         let outcome = search_inner(
             self,
             SearchInnerRequest {
+                principal,
                 namespace,
                 vector,
                 limit,
@@ -722,6 +723,9 @@ impl LadybugStore {
                 query_text: None,
                 exact: true,
                 search_mode: crate::traits::SearchMode::Default,
+                shown: None,
+                keeps: None,
+                asked_domain_keys: None,
             },
         )
         .await?;
@@ -745,6 +749,9 @@ impl LadybugStore {
             query_text,
             exact,
             search_mode,
+            principal,
+            shown,
+            keeps,
         } = request;
         self.refresh_ontology(namespace).await;
         let ontology = self.get_ontology(namespace);
@@ -761,10 +768,25 @@ impl LadybugStore {
             }
         }
         let domain_keys: HashSet<String> = expanded;
+        // The same keys the reply narrows to when it leaves child domains out.
+        let asked_domain_keys = keeps
+            .as_ref()
+            .filter(|k| k.asked_domains_only && !domains.is_empty())
+            .map(|_| {
+                domains
+                    .iter()
+                    .filter_map(|d| {
+                        ontology
+                            .canonical_slug(d)
+                            .or_else(|| crate::domain::normalize_domain_slug(d))
+                    })
+                    .collect::<HashSet<String>>()
+            });
         let query_owned = query_text.map(|s| s.to_string());
         let outcome = search_inner(
             self,
             SearchInnerRequest {
+                principal,
                 namespace,
                 vector,
                 limit,
@@ -775,12 +797,15 @@ impl LadybugStore {
                 query_text: query_owned,
                 exact,
                 search_mode,
+                shown,
+                keeps,
+                asked_domain_keys,
             },
         )
         .await?;
         if outcome.incomplete {
             tracing::debug!(
-                "search_with_domain in '{}' reached fetch_limit ({} results); outcome.incomplete=true",
+                "search_with_domain in '{}' stopped short of a full page of kept rows ({} results); outcome.incomplete=true",
                 namespace,
                 outcome.results.len()
             );
@@ -1047,10 +1072,8 @@ impl LadybugStore {
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .is_some();
-        if tantivy_open {
-            if let Err(e) = self.rebuild_tantivy_lexical_locked(Some(namespace)).await {
-                tracing::warn!("lexical refresh after publish failed for {namespace}: {e}");
-            }
+        if tantivy_open && let Err(e) = self.rebuild_tantivy_lexical_locked(Some(namespace)).await {
+            tracing::warn!("lexical refresh after publish failed for {namespace}: {e}");
         }
     }
 
@@ -1589,11 +1612,11 @@ impl LadybugStore {
                 };
                 let doc = Self::lexical_doc(&ns_owned, &id, &payload);
                 if !include_retired {
-                    if let Some(vt) = doc.valid_to {
-                        if vt <= now_ts {
+                    if let Some(vt) = doc.valid_to
+    && vt <= now_ts {
+
                             continue;
                         }
-                    }
                     if doc.archived {
                         continue;
                     }
@@ -1622,13 +1645,12 @@ impl LadybugStore {
                             let src_str = format!("{}", erow[2]);
                             let vf = format!("{}", erow[3]).parse::<i64>().ok().filter(|v| *v > 0);
                             let vt = format!("{}", erow[4]).parse::<i64>().ok().filter(|v| *v > 0);
-                            if !include_retired {
-                                if let Some(vt_val) = vt {
-                                    if vt_val <= now_ts {
+                            if !include_retired
+                                && let Some(vt_val) = vt
+    && vt_val <= now_ts {
+
                                         continue;
                                     }
-                                }
-                            }
                             if !src_str.is_empty() && src_str != *warn_ns {
                                 tracing::debug!(
                                     "edge in '{}' carries origin source '{}'",

@@ -22,16 +22,16 @@ pub(crate) fn hygiene_meta_archived_inner(meta_str: &str) -> bool {
         .unwrap_or(false)
 }
 
+use super::Connection;
+use super::HashMap;
+use super::HashSet;
+use super::QUARANTINE_NAMESPACE;
+use super::Result;
+use super::RowResult;
 use super::escape_ladybug_string;
 use super::exact_target_exists;
 use super::hygiene_meta_archived;
 use super::resolve_target_on_write;
-use super::Connection;
-use super::HashMap;
-use super::HashSet;
-use super::Result;
-use super::RowResult;
-use super::QUARANTINE_NAMESPACE;
 
 impl<'a, 'db> LiveView<'a, 'db> {
     pub(super) fn new(conn: &'a Connection<'db>, namespace: &'a str) -> Self {
@@ -90,7 +90,8 @@ pub(super) trait HygieneView {
     fn is_known(&self, id: &str) -> bool;
     /// What the database says about a target that is not a live row here.
     fn target(&self, t: &str) -> HygieneTarget;
-    /// A long target that exactly one live row id of this namespace starts with.
+    /// A short id that names exactly one live row of this namespace, by the
+    /// short-id rule (`short_id_names_one_by`).
     fn unique_prefix(&self, t: &str) -> bool;
     /// The relationship `from -[rel]-> to` is already stored.
     fn edge_exists(&self, from: &str, to: &str, rel: &'static str) -> bool;
@@ -155,40 +156,40 @@ impl HygieneView for LiveView<'_, '_> {
     }
 
     fn unique_prefix(&self, t: &str) -> bool {
-        if t.len() < 7 {
-            return false;
-        }
-        let q = format!(
-            "MATCH (m:Memory) WHERE m.namespace = '{}' AND m.id STARTS WITH '{}' RETURN m.metadata",
-            escape_ladybug_string(self.namespace),
-            escape_ladybug_string(t)
-        );
-        match self.conn.query(&q) {
-            Ok(res) => {
-                let mut live = 0usize;
-                for row in res {
-                    let row = match row.row_result() {
-                        Ok(row) => row,
-                        Err(e) => {
-                            // Disposition: mirror this query's failure handling (record the failure).
-                            self.fail("looking up ids by prefix", e);
-                            return false;
-                        }
-                    };
-                    if !hygiene_meta_archived(&format!("{}", row[0])) {
-                        live += 1;
-                        if live > 1 {
-                            break;
+        short_id_names_one_by(t, |t| {
+            let q = format!(
+                "MATCH (m:Memory) WHERE m.namespace = '{}' AND m.id STARTS WITH '{}' RETURN m.metadata",
+                escape_ladybug_string(self.namespace),
+                escape_ladybug_string(t)
+            );
+            // A failed read counts no id, so the short id names nothing.
+            match self.conn.query(&q) {
+                Ok(res) => {
+                    let mut live = 0usize;
+                    for row in res {
+                        let row = match row.row_result() {
+                            Ok(row) => row,
+                            Err(e) => {
+                                // Disposition: mirror this query's failure handling (record the failure).
+                                self.fail("looking up ids by prefix", e);
+                                return 0;
+                            }
+                        };
+                        if !hygiene_meta_archived(&format!("{}", row[0])) {
+                            live += 1;
+                            if live > 1 {
+                                break;
+                            }
                         }
                     }
+                    live
                 }
-                live == 1
+                Err(e) => {
+                    self.fail("looking up ids by prefix", e);
+                    0
+                }
             }
-            Err(e) => {
-                self.fail("looking up ids by prefix", e);
-                false
-            }
-        }
+        })
     }
 
     fn edge_exists(&self, from: &str, to: &str, rel: &'static str) -> bool {
@@ -223,14 +224,7 @@ impl HygieneView for PrefetchedView {
         self.targets.get(t).copied().unwrap_or_default()
     }
     fn unique_prefix(&self, t: &str) -> bool {
-        t.len() >= 7
-            && self
-                .known_ids
-                .range(t.to_string()..)
-                .take_while(|x| x.starts_with(t))
-                .take(2)
-                .count()
-                == 1
+        short_id_names_one(&self.known_ids, t)
     }
     fn edge_exists(&self, from: &str, to: &str, rel: &'static str) -> bool {
         self.existing
@@ -467,27 +461,24 @@ pub(super) fn plan_hygiene_row(
                 || trigger == "after-mutation"
                 || trigger.starts_with("every-n-sessions:")
                 || trigger.starts_with("every-n-days:"));
-        if !is_valid {
-            if let Some(obj) = meta.as_object_mut() {
-                obj.insert(
-                    "trigger".to_string(),
-                    Value::String("session-start".to_string()),
-                );
-                shape_changed = true;
-            }
+        if !is_valid && let Some(obj) = meta.as_object_mut() {
+            obj.insert(
+                "trigger".to_string(),
+                Value::String("session-start".to_string()),
+            );
+            shape_changed = true;
         }
         if meta
             .get("remaining_fires")
             .and_then(|v| v.as_u64())
             .is_none()
+            && let Some(obj) = meta.as_object_mut()
         {
-            if let Some(obj) = meta.as_object_mut() {
-                obj.insert(
-                    "remaining_fires".to_string(),
-                    Value::Number(serde_json::Number::from(5)),
-                );
-                shape_changed = true;
-            }
+            obj.insert(
+                "remaining_fires".to_string(),
+                Value::Number(serde_json::Number::from(5)),
+            );
+            shape_changed = true;
         }
     }
     // (a3) task memory repair: backfill metadata.task defaults
@@ -525,14 +516,13 @@ pub(super) fn plan_hygiene_row(
             task_obj.insert("task_type".to_string(), Value::String("task".to_string()));
             task_changed = true;
         }
-        if task_changed
+        if (task_changed
             || meta.get("task").is_none()
-            || !meta.get("task").is_some_and(|v| v.is_object())
+            || !meta.get("task").is_some_and(|v| v.is_object()))
+            && let Some(obj) = meta.as_object_mut()
         {
-            if let Some(obj) = meta.as_object_mut() {
-                obj.insert("task".to_string(), Value::Object(task_obj));
-                shape_changed = true;
-            }
+            obj.insert("task".to_string(), Value::Object(task_obj));
+            shape_changed = true;
         }
     }
     // (a4) blank content: backfill from title, then location, then "legacy"
@@ -636,11 +626,11 @@ pub(super) fn plan_hygiene_row(
                 }
             }
         }
-        if kept.len() != arr.len() {
-            if let Some(obj) = meta.as_object_mut() {
-                obj.insert(k.to_string(), Value::Array(kept));
-                dangling_changed = true;
-            }
+        if kept.len() != arr.len()
+            && let Some(obj) = meta.as_object_mut()
+        {
+            obj.insert(k.to_string(), Value::Array(kept));
+            dangling_changed = true;
         }
     }
     if !unresolvable.is_empty() {
@@ -677,4 +667,33 @@ pub(super) fn plan_hygiene_row(
             dangling: dangling_changed,
         });
     }
+}
+
+/// The fewest bytes a short id needs to name a row.
+pub(super) const SHORT_ID_MIN_BYTES: usize = 7;
+
+/// The short-id rule: a short id names a row when it is at least
+/// `SHORT_ID_MIN_BYTES` long and exactly one known id starts with it.
+/// `count_starting_with` counts the known ids that start with it; a count
+/// stopped at 2 is enough. It is not called for a short id that is too short.
+pub(super) fn short_id_names_one_by(
+    short_id: &str,
+    count_starting_with: impl FnOnce(&str) -> usize,
+) -> bool {
+    short_id.len() >= SHORT_ID_MIN_BYTES && count_starting_with(short_id) == 1
+}
+
+/// `short_id_names_one_by` over a set of known ids. The ids that start with
+/// the short id sort together right after it, so two looks are enough.
+pub(super) fn short_id_names_one(
+    known_ids: &std::collections::BTreeSet<String>,
+    short_id: &str,
+) -> bool {
+    short_id_names_one_by(short_id, |short_id| {
+        known_ids
+            .range(short_id.to_string()..)
+            .take_while(|id| id.starts_with(short_id))
+            .take(2)
+            .count()
+    })
 }

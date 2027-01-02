@@ -1,7 +1,7 @@
 {
   "corpus_generation": 3,
-  "base_sha": "0aeb1d1570b0dcc867679b33520e10d00d0187b9",
-  "note": "Stamp for the gate-receipt fixture corpus. base_sha is the commit the expectations were computed against; corpus_generation is bumped whenever a fixture is added, removed, or changed. The self-test fails when the corpus and this stamp disagree, so a verdict computed against an older corpus or base cannot be replayed as current evidence. Re-stamped to the pre-sync main tip after the 2026-12-27 squash sync (#236): the previous base 7831480f was upstream lineage, which a squash merge leaves out of main's ancestry, so the anti-replay ancestry check failed. The corpus content is unchanged; only the recorded base now points to an in-history commit.",
+  "base_sha": "7831480f9b3c68efcaca8246b4c95a334070bbb6",
+  "note": "Stamp for the gate-receipt fixture corpus. base_sha is the commit the expectations were computed against; corpus_generation is bumped whenever a fixture is added, removed, or changed. The self-test fails when the corpus and this stamp disagree, so a verdict computed against an older corpus or base cannot be replayed as current evidence.",
   "fixtures": [
     "double-backtick-receipt",
     "each-unresolved-thread-has-its-own-receipt",

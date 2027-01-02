@@ -149,7 +149,7 @@ pub async fn archive_memory(
             Ok(Some((effective, vector, payload))) => (effective, vector, payload),
             Ok(None) => return ArchiveOutcome::NotFound { namespace, id },
             Err(e) => {
-                return ArchiveOutcome::Failed(format!("Failed to read memory {}: {}", id, e))
+                return ArchiveOutcome::Failed(format!("Failed to read memory {}: {}", id, e));
             }
         };
     // A row that carries an access list is writable only by a principal the
@@ -231,6 +231,7 @@ pub async fn archive_memory(
         }
     }
 
+    crate::task::refresh_session_file_after_memory_mutation(&store, &namespace, &arguments).await;
     // Class M (Wave 3): the tombstone's sync record goes through
     // `emit_checked` -- a failed durable append is a Failed outcome, not a
     // silent success the mesh never hears about. The pulse names the

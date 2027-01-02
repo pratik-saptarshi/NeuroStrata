@@ -186,18 +186,18 @@ pub fn row_matches_prefix_forms(location: &str, metadata: &Value, forms: &[Strin
         return true;
     }
     for key in ["relative_path", "path"] {
-        if let Some(p) = metadata.get(key).and_then(|v| v.as_str()) {
-            if path_prefix_forms_match(p, forms) {
-                return true;
-            }
+        if let Some(p) = metadata.get(key).and_then(|v| v.as_str())
+            && path_prefix_forms_match(p, forms)
+        {
+            return true;
         }
     }
     if let Some(locs) = metadata.get("locations").and_then(|v| v.as_array()) {
         for item in locs {
-            if let Some(p) = item.get("path").and_then(|v| v.as_str()) {
-                if path_prefix_forms_match(p, forms) {
-                    return true;
-                }
+            if let Some(p) = item.get("path").and_then(|v| v.as_str())
+                && path_prefix_forms_match(p, forms)
+            {
+                return true;
             }
         }
     }
@@ -214,10 +214,10 @@ pub fn row_matches_prefix_forms(location: &str, metadata: &Value, forms: &[Strin
                         if path_prefix_forms_match(p, forms) {
                             return true;
                         }
-                    } else if let Some(p) = item.get("path").and_then(|v| v.as_str()) {
-                        if path_prefix_forms_match(p, forms) {
-                            return true;
-                        }
+                    } else if let Some(p) = item.get("path").and_then(|v| v.as_str())
+                        && path_prefix_forms_match(p, forms)
+                    {
+                        return true;
                     }
                 }
             }
@@ -250,14 +250,13 @@ pub fn passes_filters(
     if !type_allowed(memory_type, filters) {
         return false;
     }
-    if memory_type == "fact" {
-        if let Some(shape) = &filters.fact_shape {
-            if !shape.is_empty() && shape != "any" {
-                if !fact_shape_matches(metadata, shape) {
-                    return false;
-                }
-            }
-        }
+    if memory_type == "fact"
+        && let Some(shape) = &filters.fact_shape
+        && !shape.is_empty()
+        && shape != "any"
+        && !fact_shape_matches(metadata, shape)
+    {
+        return false;
     }
     if !filters.path_prefix_forms.is_empty() {
         if !row_matches_prefix_forms(location, metadata, &filters.path_prefix_forms) {
@@ -267,15 +266,11 @@ pub fn passes_filters(
         .path_prefix
         .as_deref()
         .filter(|s| !s.trim().is_empty())
+        && !row_matches_prefix_forms(location, metadata, &[p.to_string()])
     {
-        if !row_matches_prefix_forms(location, metadata, &[p.to_string()]) {
-            return false;
-        }
-    }
-    if filters.exclude_stale && is_stale_for_filter(metadata) {
         return false;
     }
-    true
+    !(filters.exclude_stale && is_stale_for_filter(metadata))
 }
 
 /// Exact warning emitted when the removed `include_related` alias is used.
@@ -336,17 +331,64 @@ pub fn append_search_contract_line(
     graph_expanded_ids: Vec<String>,
 ) -> String {
     let contract = SearchMemoryContract::from_arguments(arguments, graph_expanded_ids);
-    report.push_str(&format!(
-        "\n\nsearch_contract: {}",
-        serde_json::to_string(&contract).unwrap_or_default()
-    ));
+    let contract_json = serde_json::to_string(&contract).unwrap_or_else(|e| {
+        serde_json::json!({"error": format!("search_contract_serialization_failed: {e}")})
+            .to_string()
+    });
+    report.push_str(&format!("\n\nsearch_contract: {}", contract_json));
+    report
+}
+
+/// The line a hybrid or vector reply carries when the store's widened scan
+/// reached its bound before it held a full page of rows the caller may read
+/// and the request keeps, or a row it picked was removed or stopped passing
+/// its checks before the reply. A
+/// reply showing a full page (`shown` rows of a `page`-row page) holds every
+/// row it can show, so it does not carry the line, unless the asked domain
+/// `fell_back` to other domains' rows: rows of the asked domain may lie past
+/// the bound, or be the row that was lost.
+pub fn append_scan_incomplete_line(
+    mut report: String,
+    incomplete: bool,
+    shown: usize,
+    page: usize,
+    fell_back: bool,
+) -> String {
+    if incomplete && (shown < page || fell_back) {
+        report.push_str(
+            "\n\nsearch_scan: incomplete — the scan reached its bound, or a row changed while the search ran, before a full page of rows you may read was found; narrow the query to see further matches",
+        );
+    }
     report
 }
 
 #[cfg(test)]
+#[allow(clippy::field_reassign_with_default, clippy::unnecessary_sort_by)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn a_full_page_never_carries_the_scan_line() {
+        let line = "search_scan: incomplete";
+        let short = append_scan_incomplete_line(String::new(), true, 4, 5, false);
+        assert!(short.contains(line), "{short}");
+        assert_eq!(
+            append_scan_incomplete_line(String::new(), true, 5, 5, false),
+            ""
+        );
+        assert_eq!(
+            append_scan_incomplete_line(String::new(), false, 0, 5, false),
+            ""
+        );
+        // A full page that fell back from the asked domain still says so.
+        let fell_back = append_scan_incomplete_line(String::new(), true, 5, 5, true);
+        assert!(fell_back.contains(line), "{fell_back}");
+        assert_eq!(
+            append_scan_incomplete_line(String::new(), false, 5, 5, true),
+            ""
+        );
+    }
 
     #[test]
     fn default_filters() {
@@ -365,9 +407,11 @@ mod tests {
         assert!(!type_allowed("code_ast", &f));
         assert!(type_allowed("rule", &f));
         // memory_types filter
-        let mut f2 = SearchFilters::default();
-        f2.memory_types = vec!["fact".to_string()];
-        f2.include_code_ast = true;
+        let f2 = SearchFilters {
+            memory_types: vec!["fact".to_string()],
+            include_code_ast: true,
+            ..SearchFilters::default()
+        };
         assert!(type_allowed("fact", &f2));
         assert!(!type_allowed("rule", &f2));
     }
@@ -471,11 +515,13 @@ mod tests {
 
     #[test]
     fn passes_filters_combines() {
-        let mut f = SearchFilters::default();
-        f.memory_types = vec!["fact".to_string()];
-        f.path_prefix = Some("src/".to_string());
-        f.exclude_stale = true;
-        f.include_code_ast = true;
+        let f = SearchFilters {
+            memory_types: vec!["fact".to_string()],
+            path_prefix: Some("src/".to_string()),
+            exclude_stale: true,
+            include_code_ast: true,
+            ..Default::default()
+        };
         let meta = json!({"source_currency":"current"});
         assert!(passes_filters("fact", &meta, "src/x.rs", &f));
         // wrong type
@@ -494,8 +540,10 @@ mod tests {
         let no_decision = json!({"source_currency":"current"});
         assert!(!passes_filters("fact", &no_decision, "src/x.rs", &f2));
         // code_ast type_allowed respects include_code_ast
-        let mut f3 = SearchFilters::default();
-        f3.include_code_ast = false;
+        let f3 = SearchFilters {
+            include_code_ast: false,
+            ..Default::default()
+        };
         assert!(!passes_filters("code_ast", &json!({}), "src/x.rs", &f3));
     }
 }

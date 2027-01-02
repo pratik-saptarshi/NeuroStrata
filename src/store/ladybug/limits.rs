@@ -1,5 +1,5 @@
 use super::try_wal_pair_sizes;
-use super::{edge_specs, EdgeProvenanceSource};
+use super::{EdgeProvenanceSource, edge_specs};
 use crate::traits::MemoryPayload;
 use lbug::SystemConfig;
 use serde_json::Value;
@@ -190,17 +190,27 @@ pub(super) fn resolved_store_limits() -> StoreLimits {
     );
     SAID.call_once(|| {
         for note in &notes {
-            eprintln!("WARNING: {note}");
+            crate::util::stderr_line(format_args!("WARNING: {note}"));
         }
         if limits.buffer_pool_bytes == 0 {
-            eprintln!("Buffer pool: sized by the engine (store.buffer_pool_bytes = 0)");
+            crate::util::stderr_line(format_args!(
+                "Buffer pool: sized by the engine (store.buffer_pool_bytes = 0)"
+            ));
         } else {
-            eprintln!("Buffer pool: capped at {} bytes", limits.buffer_pool_bytes);
+            crate::util::stderr_line(format_args!(
+                "Buffer pool: capped at {} bytes",
+                limits.buffer_pool_bytes
+            ));
         }
         if limits.max_db_bytes == 0 {
-            eprintln!("Store size cap: none (store.max_db_bytes = 0)");
+            crate::util::stderr_line(format_args!(
+                "Store size cap: none (store.max_db_bytes = 0)"
+            ));
         } else {
-            eprintln!("Store size cap: {} bytes", limits.max_db_bytes);
+            crate::util::stderr_line(format_args!(
+                "Store size cap: {} bytes",
+                limits.max_db_bytes
+            ));
         }
     });
     limits
@@ -754,7 +764,7 @@ impl WriteTimeoutEnvGuard {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let previous = std::env::var("NEUROSTRATA_WRITE_TIMEOUT_SECS").ok();
-        std::env::set_var("NEUROSTRATA_WRITE_TIMEOUT_SECS", secs);
+        unsafe { std::env::set_var("NEUROSTRATA_WRITE_TIMEOUT_SECS", secs) };
         Self {
             previous,
             _held: held,
@@ -766,8 +776,8 @@ impl WriteTimeoutEnvGuard {
 impl Drop for WriteTimeoutEnvGuard {
     fn drop(&mut self) {
         match &self.previous {
-            Some(value) => std::env::set_var("NEUROSTRATA_WRITE_TIMEOUT_SECS", value),
-            None => std::env::remove_var("NEUROSTRATA_WRITE_TIMEOUT_SECS"),
+            Some(value) => unsafe { std::env::set_var("NEUROSTRATA_WRITE_TIMEOUT_SECS", value) },
+            None => unsafe { std::env::remove_var("NEUROSTRATA_WRITE_TIMEOUT_SECS") },
         }
     }
 }

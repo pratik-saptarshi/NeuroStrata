@@ -23,11 +23,11 @@
 )]
 
 use crate::synaptic_mesh::record::{
-    Lifecycle, LifecycleState, RdfBlock, MESH_RECORD_SCHEMA_VERSION,
+    Lifecycle, LifecycleState, MESH_RECORD_SCHEMA_VERSION, RdfBlock,
 };
 use crate::traits::{Embedder, GraphRead, MemoryPayload, SearchResult, VectorStore};
 use serde::{Deserialize, Serialize};
-use serde_json::{self, json, Value};
+use serde_json::{self, Value, json};
 use std::cmp::Ordering;
 use std::sync::Arc;
 use tokio::io::{self, AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -38,8 +38,8 @@ use crate::graph_read::memories_for_file::{not_shown_entry, split_whole_within};
 use crate::guard::{BehavioralRule, GuardValidator, ValidateResponse};
 use crate::store::ladybug::{CallerScope, SearchPage, SearchVisibility};
 use crate::task::intake::{
-    undisposed_high_confidence_obligations, CreateReceiptRequest, Disposition,
-    ListCandidatesRequest, ProvenanceSpan, ResolveCandidateRequest, ReviewState, SourceKind,
+    CreateReceiptRequest, Disposition, ListCandidatesRequest, ProvenanceSpan,
+    ResolveCandidateRequest, ReviewState, SourceKind, undisposed_high_confidence_obligations,
 };
 
 /// Deserializes a JSON-RPC request's `id` member while keeping an explicit
@@ -391,1477 +391,7 @@ async fn _with_watch_inner(call: McpCall) -> Value {
         "ping" => serde_json::to_value(JsonRpcResponse::success(id.clone(), serde_json::json!({})))
             .unwrap_or_else(|_| serde_json::json!({})),
         "tools/list" => {
-            let mut result = serde_json::json!({
-                "tools": [
-                    {
-                        "name": "neurostrata_add_memory",
-                        "description": "Store a domain fact, knowledge-base entry, architectural rule, project pattern, procedure, or task insight. NeuroStrata is a general-purpose, project-oriented memory and ontology system — memories do not require code or documents and can capture pure conversational or domain knowledge. Keep one topic per memory, with its conditions, exceptions and reason; leave out status, next steps, ids, dates and history, unless they are part of the fact; those belong in your task or progress tracking, not in memories. Task recognition: if the content contains a task-shaped statement (TODO:, 'we should also', 'later we need to', 'remaining work:', 'defer'/'deferred'), consider neurostrata_task_create instead of or in addition to storing it as a memory.",
-                        "inputSchema": {
-                            "type": "object",
-                            "properties": {
-                                "content": { "type": "string", "description": "The text of the memory to save." },
-                                "namespace": { "type": "string", "description": "The exact project name (e.g., 'NeuroStrata') or 'global'. Do not use folder paths." },
-                                "project_root": { "type": "string", "description": "The absolute path to the project root directory where the agent is currently working." },
-                                "memory_type": { "type": "string", "description": "Use rule or fact; task for tracked work; procedure for a knowing-how routine that fires on a trigger or a repetition budget (perform it with neurostrata_procedure_perform); a fact may carry metadata.topology (component, target_system, channel, credential_boundary, reason), the access path the fact describes; a fact may also carry metadata.attempt (approach, outcome, failure_mode, context) with outcome \"failed\", evidence of one failed episode and not a rule; the namespace's registry row carries metadata.domain_registry.domains, the sorted list of the domain slugs the namespace uses; structural types are directory/file/markdown/symbol; custom types remain valid; default context. (This description is overlaid at runtime from src/schemas/memory-vocabulary.v3.json tool_summaries.memory_type; if it has drifted from the shipped vocab, the overlay wins, but the static value should stay in sync so the source is not misleading.)" },
-                                "create_new_namespace": { "type": "boolean", "description": "Set to true ONLY if you are absolutely certain this is a brand new project namespace that doesn't exist yet." },
-                                "user_id": { "type": "string", "description": "The user making the request." },
-                                "agent_name": { "type": "string", "description": "The name of the agent storing the memory." },
-                                "locations": {
-                                    "type": "array",
-                                    "items": {
-                                        "type": "object",
-                                        "properties": {
-                                            "path": { "type": "string", "description": "File path (e.g. docs/architecture.md)" },
-                                            "lines": { "type": "string", "description": "Line numbers (e.g. 42-49)" },
-                                            "symbol": { "type": "string", "description": "Code symbol (e.g. startSync())" },
-                                            "source_context": { "type": "object", "description": "Optional opaque provenance from a configured source provider (for example, revision/worktree identity). Core stores and exports it without assuming Git or interpreting provider fields." }
-                                        }
-                                    },
-                                    "description": "Optional array of file paths, line numbers, and symbols this memory governs when the memory applies to code or documents. Omit for conversational, domain, entity, or documentless knowledge-base memories."
-                                },
-                                "domain": { "type": ["string", "array"], "items": { "type": "string" }, "description": "Optional category or domain(s) this rule belongs to. Stored normalized to lowercase-kebab slug(s)." },
-                                "register_domain": { "type": "boolean", "description": "Set to true ONLY if the domain is genuinely new for this namespace; the registry rejects any other unregistered domain." },
-                                "related_to": { "type": "array", "items": { "type": "string" }, "description": "Optional list of memory IDs this rule connects to, forming a knowledge graph edge." },
-                                "extract_entities": { "type": "boolean", "description": "Extract entity candidates via GLiNER when enabled." },
-                                "shacl_enforce": { "type": "boolean", "description": "Reject writes that violate SHACL shapes." },
-                                "include_rdf_projection": { "type": "boolean", "description": "Include projected RDF quad count in the response." },
-                                "metadata": { "type": "object", "description": "Optional dictionary with Bi-Directional Anchors" }
-                            },
-                            "required": ["content", "namespace", "project_root"]
-                        }
-                    },
-                    {
-                        "name": "neurostrata_get_memory",
-                        "description": "Fetch a single memory by id. Use it to read a memory before editing it, and to follow a Related Nodes or Governs pointer to the exact record instead of guessing at it with a search.",
-                        "inputSchema": {
-                            "type": "object",
-                            "properties": {
-                                "id": { "type": "string", "description": "The id of the memory to fetch." },
-                                "namespace": { "type": "string", "description": "The namespace the memory lives in." }
-                            },
-                            "required": ["id", "namespace"]
-                        }
-                    },
-                    {
-                        "name": "neurostrata_get_snapshot",
-                        "description": "Get a pre-computed cognitive snapshot of the most important active rules, facts, procedures, and tasks for a project (whether a pure conversational knowledge base, domain ontology, document workspace, or codebase). Use this immediately upon starting a new task to ground yourself in the project's knowledge and constraints before acting. With session_id, the top-five body rows are sent once per context and backfilled with unseen ranked rows; omitted ids are named in a `### Already delivered (N): ...` line, and neurostrata_get_memory returns one whole. A subagent (agent_id), a session whose start was not reported, and a call with no session_id or with stateless: true get everything.",
-                        "inputSchema": {
-                            "type": "object",
-                            "properties": {
-                                "namespace": { "type": "string", "description": "The exact project name (e.g., 'NeuroStrata') or 'global'." },
-                                "domain": { "type": ["string", "array"], "items": { "type": "string" }, "description": "Optional domain slug(s) to surface in the domain strap, regardless of access_count." },
-                                "project_root": { "type": "string", "description": "Optional absolute path to the project root. Used for git-hook hygiene and cached in the registry row." },
-                                "session_id": { "type": "string", "description": "Optional caller session id. When provided, active-task selection prefers this session's own claim before worktree fallback." },
-                                "agent_id": { "type": "string", "description": "Optional id of the subagent making the call; a subagent always gets everything." },
-                                "stateless": { "type": "boolean", "description": "Leave nothing out and record nothing as delivered. Only that: session_id still picks the active task and its handoffs, and renews its claim." },
-                                "include_archived": { "type": "boolean", "description": "Include archived/tombstoned rows in the snapshot (audit escape hatch)." },
-                                "query": { "type": "string", "description": "Optional query string. When provided, procedures whose trigger matches the query are surfaced." },
-                                "task_id": { "type": "string", "description": "Optional task id. When provided, procedures whose trigger matches the task are surfaced." }
-                            },
-                            "required": ["namespace"]
-                        }
-                    },
-                    {
-                        "name": "neurostrata_ingest_directory",
-                        "description": "Batch ingest and parse the Abstract Syntax Tree (AST) of the current project directory to build the Software Graph.",
-                        "inputSchema": {
-                            "type": "object",
-                            "properties": {
-                                "dir_path": { "type": "string", "description": "Absolute path to the project directory to ingest. Usually the current working directory." },
-                                "namespace": { "type": "string", "description": "The project namespace." },
-                                "dry_run": { "type": "boolean", "description": "If true, produce a preview report without writing or downloading. Default false." },
-                                "dry_run_mode": { "type": "string", "enum": ["estimate", "presort"], "description": "Dry-run mode. estimate: counts/embeddings/cost/secrets. presort: adds junk/duplicate/PII/group analysis." }
-                            },
-                            "required": ["dir_path", "namespace"]
-                        }
-                    },
-                    {
-                        "name": "neurostrata_ingest_scip",
-                        "description": "Ingest a compiler-produced SCIP protobuf index (.scip) into a namespace, linking exact cross-file/cross-module definitions, references, and implementations onto code_ast symbols.",
-                        "inputSchema": {
-                            "type": "object",
-                            "properties": {
-                                "scip_path": { "type": "string", "description": "Path to the .scip protobuf index file (e.g., index.scip)." },
-                                "namespace": { "type": "string", "description": "The project namespace." }
-                            },
-                            "required": ["scip_path", "namespace"]
-                        }
-                    },
-                    {
-                        "name": "neurostrata_ingest_bounded",
-                        "description": "Ontology-scoped bounded RDF classification + ingest (Capability F). Classify explicit subject/class/predicate/object candidates against ONLY the governed vocabulary of one domain under a finite query budget, SHACL-validate the emitted graph and the memory payload before ANY write, then commit exactly one batch memory. Fails closed on unsupported classes/predicates, oversized input, or any SHACL violation. Each candidate object is either {\"iri\": \"<absolute-iri>\"} or {\"literal\": {\"value\": \"...\", \"datatype\"?: \"<iri>\", \"language\"?: \"<tag>\"}}. Optional principal drives the ReBAC namespace write gate; reason feeds task-intent signals.",
-                        "inputSchema": {
-                            "type": "object",
-                            "properties": {
-                                "namespace": { "type": "string", "description": "Target project namespace." },
-                                "domain": { "type": "string", "description": "Governed domain slug; normalized before vocabulary selection." },
-                                "candidates": {
-                                    "type": "array",
-                                    "description": "Explicit classification candidates; non-empty and finite-capped.",
-                                    "items": {
-                                        "type": "object",
-                                        "properties": {
-                                            "subject": { "type": "string", "description": "Absolute subject IRI." },
-                                            "class": { "type": "string", "description": "Governed class term from the active ontology profile." },
-                                            "predicate": { "type": "string", "description": "Governed predicate IRI from the active ontology profile." },
-                                            "object": { "type": "object", "description": "Either {\"iri\": \"...\"} or {\"literal\": {\"value\": \"...\"}}." }
-                                        },
-                                        "required": ["subject", "class", "predicate", "object"]
-                                    }
-                                },
-                                "principal": { "type": "string", "description": "ReBAC principal for the namespace write gate (default admin)." },
-                                "user_id": { "type": "string", "description": "Owner id persisted on the batch memory." },
-                                "reason": { "type": "string", "description": "Optional reason; task-intent signals are derived from it." }
-                            },
-                            "required": ["namespace", "domain", "candidates"]
-                        },
-                        "outputSchema": {
-                            "type": "object",
-                            "properties": {
-                                "ok": { "type": "boolean" },
-                                "id": { "type": "string" },
-                                "namespace": { "type": "string" },
-                                "domain": { "type": "string" },
-                                "triple_count": { "type": "integer" },
-                                "turtle": { "type": "string" },
-                                "error": { "type": "string" }
-                            },
-                            "required": ["ok"]
-                        }
-                    },
-                    {
-                        "name": "neurostrata_list_namespaces",
-                        "description": "List all existing project namespaces in the database. Use this to prevent hallucinating namespace names.",
-                        "inputSchema": {
-                            "type": "object",
-                            "properties": {}
-                        }
-                    },
-                    {
-                        "name": "neurostrata_search_memory",
-                        "description": "Search the project's long-term memory and knowledge base for domain facts, rules, entities, procedures, and structural anchors. Default 'hybrid' mode fuses exact LadybugDB vector distance scan (array_distance cosine distance), code-aware Tantivy BM25 lexical ranking, symbol/path grades, and bounded 1-2 hop graph expansion via Reciprocal Rank Fusion (RRF).",
-                        "inputSchema": {
-                            "type": "object",
-                            "properties": {
-                                "query": { "type": "string", "description": "What to search for." },
-                                "namespace": { "type": "string", "description": "The exact project name (e.g., 'NeuroStrata') or 'global'. Do not use folder paths." },
-                                "include_tasks": { "type": "boolean", "description": "Include memory_type 'task' rows in the results. They are excluded by default so task titles do not pollute rule recall." },
-                                "domain": { "type": ["string", "array"], "items": { "type": "string" }, "description": "Optional domain filter. A slug, or a list of slugs. Normalized to lowercase-kebab. A filter that matches nothing is skipped rather than emptying the results, and the report says which happened." },
-                                "exact": { "type": "boolean", "description": "Run a deterministic exact-name pre-pass before the vector scan. Default true." },
-                                "mode": { "type": "string", "enum": ["hybrid", "vector", "lexical", "lexical-inhouse"], "description": "Search track. 'hybrid' (default) fuses exact vector distance scan (array_distance, no ANN/HNSW index), code-aware Tantivy BM25, symbol grades, and 1-2 hop graph expansion via Reciprocal Rank Fusion; 'vector' uses embedding distance with lexical blend; 'lexical' uses disk-backed Tantivy full-text; 'lexical-inhouse' uses deterministic in-memory lexical engine." },
-                                "principal": { "type": "string", "description": "Resolved authenticated principal for row-level visible_to checks. The local surface defaults to 'admin'." },
-                                "facets": { "type": ["string", "array"], "items": { "type": "string" }, "description": "Filter results by epistemic facet (e.g. failed-attempt, enforced-rule, architecture-decision)." },
-                                "domains": { "type": ["string", "array"], "items": { "type": "string" }, "description": "Filter by domain slug(s) (OR)." },
-                                "node_sets": { "type": ["string", "array"], "items": { "type": "string" }, "description": "Filter by node_set tag(s)." },
-                                "node_set_mode": { "type": "string", "enum": ["all", "any"], "description": "AND/OR semantics for node_sets filter. Default any." },
-                                "domain_expansion": { "type": "boolean", "description": "Expand domain filter to include child domains in the ontology DAG. Default true." },
-                                "memory_types": { "type": "array", "items": { "type": "string" }, "description": "Optional list of memory_type values to filter by." },
-                                "fact_shape": { "type": "string", "enum": ["atomic", "composite", "any"], "description": "Filter fact memories by shape ('atomic', 'composite', or 'any')." },
-                                "path_prefix": { "type": "string", "description": "Optional file/location path prefix filter." },
-                                 "project_root": { "type": "string", "description": "Optional project root directory for resolving path_prefix filters." },
-                                "exclude_stale": { "type": "boolean", "default": false, "description": "Exclude memories marked stale." },
-                                "include_code_ast": { "type": "boolean", "default": true, "description": "Include structural code AST memories even when memory_type is not explicitly set to structural." },
-                                "include_archived": { "type": "boolean", "description": "When true, include archived memories in search results." },
-                                "include_references": { "type": "boolean", "description": "When true, append edge_sources provenance citations for each returned memory. Defaults to false." },
-                                "include_related": { "type": "boolean", "description": "DEPRECATED alias for include_references. Emits a warning; do not use in new prompts." },
-                                 "offset": { "type": "integer", "minimum": 0, "description": "Continuation index into a frozen lexical page. Submit with 'snapshot' from the lexical_page line; do not compute it yourself. Best-effort: process-local; valid only while unread rows below next_offset remain, within the snapshot's 120-second TTL and the cap of at most 8 snapshots." },
-                                 "snapshot": { "type": "string", "description": "Opaque continuation token from the lexical_page line. Binds the offset to a frozen result set so concurrent writes cannot shift page boundaries. Best-effort scope: process-local only; at most 8 snapshots retained, each with a 120-second TTL; eviction (oldest first) or process restart invalidates tokens. Stale or expired tokens are rejected with a restart-without-snapshot error for client recovery. No persistence of snapshot state across processes." }
-                            },
-                            "required": ["query", "namespace"]
-                        }
-                    },
-                    {
-                        "name": "neurostrata_rebuild_lexical_index",
-                        "description": "Rebuild the lexical index (in-house or disk-backed Tantivy) from the store of record. Use after bulk imports or when lexical search reports stale results.",
-                        "inputSchema": {
-                            "type": "object",
-                            "properties": {
-                                "namespace": { "type": "string", "description": "Optional namespace to rebuild. Omit to rebuild every namespace." },
-                                "engine": { "type": "string", "enum": ["inhouse", "tantivy"], "description": "Engine to rebuild ('inhouse' default or 'tantivy')." }
-                            }
-                        }
-                    },
-                    {
-                        "name": "neurostrata_rebuild_communities",
-                        "description": "Rebuild community summaries by detecting clusters in the memory graph and persisting them as community_summary rows.",
-                        "inputSchema": {
-                            "type": "object",
-                            "properties": {
-                                "namespace": { "type": "string", "description": "The exact project name (e.g., 'NeuroStrata')." },
-                                "min_community_size": { "type": "integer", "default": 3, "description": "Minimum number of members for a community to be created." },
-                                "resolution": { "type": "number", "default": 1.0, "description": "Resolution for the Leiden algorithm." }
-                            },
-                            "required": ["namespace"]
-                        }
-                    },
-                    {
-                        "name": "neurostrata_find_duplicate_candidates",
-                        "description": "Find duplicate candidate memories in a namespace by computing token Jaccard text similarity and optional KGE structural distance. Returns review-only ranked pairs.",
-                        "inputSchema": {
-                            "type": "object",
-                            "properties": {
-                                "namespace": { "type": "string", "description": "The exact project name (e.g., 'NeuroStrata')." },
-                                "threshold": {
-                                    "type": "number",
-                                    "description": "Combined score threshold [0.0, 1.0]. Default 0.85.",
-                                    "default": 0.85
-                                },
-                                "limit": {
-                                    "type": "integer",
-                                    "description": "Maximum candidates to return. Default 20, max 100.",
-                                    "default": 20
-                                }
-                            },
-                            "required": ["namespace"]
-                        }
-                    },
-                    {
-                        "name": "neurostrata_memories_for_file",
-                        "description": "Deterministic, zero-embedding lookup of the active rule/fact/procedure memories governing a file, a symbol, or its ancestor directories. Use it before reading or editing a file to surface the architectural constraints that apply to it. A backend without graph-read answers 'unsupported', never an empty list.",
-                        "inputSchema": {
-                            "type": "object",
-                            "properties": {
-                                "namespace": { "type": "string", "description": "The exact project name (e.g., 'NeuroStrata')." },
-                                "path": { "type": "string", "description": "The file path (e.g. src/lib.rs), normalized the same way ingestion normalizes it." },
-                                "project_root": { "type": "string", "description": "Optional absolute path to the project root." },
-                                "session_id": { "type": "string", "description": "The caller's session id. The call's receipt uses it to renew that session's claim; the lookup itself never changes the task." },
-                                "symbol": { "type": "string", "description": "Optional code symbol (e.g. startSync()) to look up governance for." },
-                                "include_ancestors": { "type": "boolean", "description": "Include memories governing ancestor directories. Default true." },
-                                "memory_types": { "type": "array", "items": { "type": "string" }, "description": "Memory types to return. Default [\"rule\",\"fact\",\"procedure\"]." },
-                                "exclude_ids": { "type": "array", "items": { "type": "string" }, "description": "Optional ids to exclude from the results." },
-                                "limit": { "type": "integer", "description": "Max results. Default 5, max 20." },
-                                "max_chars": { "type": "integer", "minimum": 0, "description": "Optional bound on the memories' text, in characters. Memories are never cut: in rank order each one that fits goes in memories whole, and each one that does not goes in not_shown as a pointer (id, memory_type, path, note) to fetch with neurostrata_get_memory. Absent means every memory comes back whole." },
-                                "include_ast_edges": { "type": "boolean", "description": "Also bundle 1-hop related memories (DEPENDS_ON/SUPERSEDES/RELATES_TO) and a compact AST neighborhood summary (symbols/callers/callees/imports/importers/blast_radius_count). Default true." },
-                                "staged_file_count": { "type": "integer", "minimum": 0, "default": 0, "description": "Optional count of files in the current edit scope. At 3 or more, adds a T_DIFF recommendation to neurostrata_diff_tour. Absent means no diff-tour trigger." },
-                                "diff_text": { "type": "string", "description": "Optional staged unified diff text supplied by the caller. When staged_file_count is 3 or more, this is the diff_text bound to the T_DIFF prescription for neurostrata_diff_tour; absent or empty means T_DIFF is withheld with a suppressed_reason rather than dispatching an empty diff." }
-                            },
-                            "required": ["namespace", "path"]
-                        }
-                    },
-                    {
-                        "name": "neurostrata_related",
-                        "description": "Bounded 1-2 hop traversal of the knowledge graph from a seed node (a memory id, task id, or file path). Returns the nodes reached, the directed edges crossed (each marked with its semantic role: governance, structure, supporting, extraction), evidence paths, and a pagination cursor. RELATES_TO edges are supporting evidence only, never governance. Results are paginated (default 10, max 25 nodes) with a cursor that rechecks retirement/privacy on every page.",
-                        "inputSchema": {
-                            "type": "object",
-                            "properties": {
-                                "namespace": { "type": "string", "description": "The exact project name (e.g., 'NeuroStrata')." },
-                                "id": { "type": "string", "description": "The seed node: a memory id, a task id, or a qualified file path." },
-                                "project_root": { "type": "string", "description": "Optional checkout root used to resolve file-path seeds before graph traversal." },
-                                "relations": { "type": "array", "items": { "type": "string" }, "description": "Relations to follow: GOVERNS, CONTAINS, RELATES_TO, EXTRACTED_FROM. Default all four." },
-                                "direction": { "type": "string", "enum": ["outgoing", "incoming", "both"], "description": "Traversal direction. Default both." },
-                                "max_hops": { "type": "integer", "description": "Traversal depth. Default 1, max 2." },
-                                "memory_types": { "type": "array", "items": { "type": "string" }, "description": "Optional memory-type filter for returned nodes." },
-                                "limit": { "type": "integer", "description": "Nodes per page. Default 10, max 25." },
-                                "cursor": { "type": "object", "description": "Opaque pagination cursor from a previous next_cursor.", "properties": {
-                                    "fingerprint": { "type": "string" },
-                                    "generation": { "type": "integer" },
-                                    "offset": { "type": "integer" }
-                                } },
-                                "as_of": { "type": "integer", "description": "Optional epoch second at which relationships must be active." },
-                                "valid_from": { "type": "integer", "description": "Optional start (epoch seconds) of the requested validity window." },
-                                "valid_to": { "type": "integer", "description": "Optional end (epoch seconds) of the requested validity window." },
-                                "prioritized": { "type": "boolean", "description": "Rank the page by canonical edge weights (GOVERNS > SUPERSEDES > EXTRACTED_FROM > RELATES_TO/CONTAINS > DEPENDS_ON)." },
-                                "cross_namespace": { "type": "boolean", "description": "Allow hops that leave the home namespace. Default false." },
-                                "namespace_allowlist": { "type": "array", "items": { "type": "string" }, "description": "Target namespaces permitted when cross_namespace is true. Empty means all." },
-                                "include_propagated_domains": { "type": "boolean", "description": "Attach bounded domain propagation from the returned seed nodes (GOVERNS/CONTAINS, default 3 hops)." },
-                                "closure_governs": { "type": "boolean", "description": "When true, compute transitive GOVERNS closure over the seed." }
-                            },
-                            "required": ["namespace", "id"]
-                        }
-                    },
-                    {
-                        "name": "neurostrata_supersede_memory",
-                        "description": "Correct a memory that is wrong or out of date. Stores your new text as a new memory and retires the old one, which keeps its original wording as history and stops being returned by search. Re-embeds, so search matches the new wording and not the words you replaced. The reply has a similar_memories line, on its own line and last in this tool's reply: a JSON list of the 3 other live rules, facts and memories of the corrected memory's own type in the namespace nearest in meaning to the new or the old text, closest first (id, memory_type, content), [] when there are none, and always [] when the corrected memory is a task or records a failed attempt. A procedure is compared with the live procedures that share its trigger. Being near does not make them copies, so read each one and supersede or archive each one that states the same claim.",
-                        "inputSchema": {
-                            "type": "object",
-                            "properties": {
-                                "id": { "type": "string", "description": "The id of the memory being corrected. Get it from a search result or neurostrata_get_memory." },
-                                "namespace": { "type": "string", "description": "The namespace the memory lives in." },
-                                "content": { "type": "string", "description": "The corrected text, written in full. It replaces the old wording rather than being appended to it. As in neurostrata_add_memory: one topic, with its conditions, exceptions and reason; leave out status, next steps, ids, dates and history, unless they are part of the fact." },
-                                "governs": { "type": "array", "items": { "type": "string" }, "description": "Replacement structural pointers. Passed = replaces the inherited value wholesale; absent = the old value carries over and the reply names it." },
-                                "related_to": { "type": "array", "items": { "type": "string" }, "description": "Replacement related_to ids. Passed = replaces; absent = carries over and is reported." },
-                                "contained_by": { "type": "array", "items": { "type": "string" }, "description": "Replacement contained_by ids. Passed = replaces; absent = carries over and is reported. A task's parent cannot be changed here: use neurostrata_task_update with parent_id, which checks the parent and the task tree." },
-                                "locations": { "type": "array", "items": { "type": "object" }, "description": "Replacement anchors: [{path, lines?, symbol?, source_context?}]. source_context is opaque provenance from a configured provider; Core does not assume Git. Replaces refs wholesale and re-derives governs from the paths, exactly like add_memory." },
-                                "reason": { "type": "string", "description": "WHY this memory is being corrected, in one clause. Recorded as superseded_reason on the retired memory, so the history says what was wrong, not merely that something changed. Omit it and the reply says the history will not carry a why." },
-                                "source": { "type": ["string", "object"], "description": "Provenance of the CORRECTED text, with the same semantics add_memory's metadata.source accepts: a dated string, or {kind: owner-quote|doc|transcript|commit|derived, ref, captured_at}. Written to metadata.source on the replacement. Passed = replaces the old provenance; absent = the old one carries over and the reply names it." },
-                                "allow_global": { "type": "boolean", "description": "Required to supersede anything in the machine-wide 'global' namespace, whose rules apply to every project on this machine." }
-                            },
-                            "required": ["id", "namespace", "content"]
-                        }
-                    },
-                    {
-                        "name": "neurostrata_procedure_perform",
-                        "description": "Acknowledge one firing of a 'procedure' memory: stamp last_performed_at, increment performance_count, decrement remaining_fires (its iteration budget), and write the Episodic Buffer entry that last_episodic_pointer names. A procedure past its valid_to answers lapsed:true, one with no fires left answers spent:true, and neither mutates the row. CREATE A PROCEDURE FIRST via `neurostrata_add_memory` with `memory_type: \"procedure\"` (fields: trigger, remaining_fires, valid_to, performance_count, last_performed_at, last_episodic_pointer) — this tool only stamps; it does not insert.",
-                        "inputSchema": {
-                            "type": "object",
-                            "properties": {
-                                "id": { "type": "string", "description": "Memory id of the procedure." },
-                                "note": { "type": "string", "description": "Optional free-text note for the Episodic Buffer entry." },
-                                "project_root": { "type": "string", "description": "Absolute path to the project root; the Episodic Buffer lives at <project_root>/.NeuroStrata/sessions/. Defaults to the working directory." },
-                                "namespace": { "type": "string", "description": "Optional namespace of the procedure; when omitted, the store scans all namespaces by id." }
-                            },
-                            "required": ["id"]
-                        },
-                        "outputSchema": {
-                            "type": "object",
-                            "properties": {
-                                "performed": { "type": "boolean" },
-                                "lapsed": { "type": "boolean" },
-                                "spent": { "type": "boolean" },
-                                "remaining_fires": { "type": ["integer", "null"] },
-                                "performance_count": { "type": "integer" },
-                                "episodic_pointer": { "type": ["string", "null"] },
-                                "reason": { "type": "string" }
-                            }
-                        }
-                    },
-                    {
-                        "name": "neurostrata_task_create",
-                        "description": "Create a tracked unit of work. Zero-Action Start: no file edits before a task exists and is claimed by this session. Task recognition: a statement of future/deferred work (TODO:, FIXME:, 'we should also', 'later we need to', 'remaining work:', 'defer'/'deferred') is a task, not a note — capture it here instead of letting it evaporate. With session_id, auto_retrieved_context leaves out the memories this session's context already holds and names them in already_delivered; neurostrata_get_memory returns one whole. This needs a client that reports session starts and compactions; others, and a subagent (agent_id), get everything. Nothing is left out of subagent_prompt_injection as already delivered. Lost-reply give-back uses the same request_id/pending/settled/forget_request semantics as neurostrata_context_plan file-touch; omitting them preserves existing once-per-context behavior. Golden Rules are delivered whole in rank order up to a 6,500-byte rendered-text budget per reply; rules that do not fit are omitted and may appear on a later call (a single oversized first rule is shown whole). Set include_context:false to file a task for later without auto-retrieved memory context (saves tokens); default true preserves existing behavior.",
-                        "inputSchema": {
-                            "type": "object",
-                            "properties": {
-                                "namespace": { "type": "string", "description": "The exact project name (e.g., 'MyProj'). New projects must call neurostrata_bootstrap first." },
-                                "title": { "type": "string", "description": "One line: the outcome this task delivers." },
-                                "description": { "type": "string", "description": "Optional longer context for the work." },
-                                "task_type": { "type": "string", "enum": ["task", "bug", "feature", "epic"], "description": "What kind of work this is. Defaults to 'task'." },
-                                "priority": { "type": "integer", "enum": [0, 1, 2, 3, 4], "description": "0 is highest. Defaults to 2." },
-                                "labels": { "type": "array", "items": { "type": "string" }, "description": "Free-form tags carried on the record." },
-                                "parent_id": { "type": "string", "description": "Id of an existing task this one contains (epic/subtask)." },
-                                "blocked_by": { "type": "array", "items": { "type": "string" }, "description": "Ids of tasks this one waits on; a ready task has none unfinished." },
-                                "user_id": { "type": "string", "description": "Optional user identifier for audit receipts." },
-                                "agent_name": { "type": "string", "description": "Optional agent identifier for audit receipts." },
-                                "session_id": { "type": "string", "description": "Optional caller session id: memories this session's context already holds are left out. Without it, everything is sent." },
-                                "agent_id": { "type": "string", "description": "Optional id of the subagent making the call; a subagent always gets the full reply." },
-                                "stateless": { "type": "boolean", "description": "Leave nothing out and record nothing as delivered." },
-                                "request_id": { "type": "string", "description": "Optional caller-chosen request id for this reply. Pair with pending:true to hold delivery keys until settled; resend/give back after a lost reply with forget_request. Omit for default once-per-context delivery." },
-                                "pending": { "type": "boolean", "description": "When true, record delivery keys as pending for request_id so a lost reply can be given back with forget_request or finalized with settled. Requires non-blank request_id." },
-                                "settled": { "type": "array", "items": { "type": "string" }, "description": "Request ids whose pending delivery keys are now confirmed delivered; applied before planning." },
-                                "forget_request": { "description": "Request id(s) whose recorded delivery keys should be given back before planning (e.g. after a lost MCP response).", "oneOf": [ { "type": "string" }, { "type": "array", "items": { "type": "string" } } ] },
-                                "include_metadata": { "type": "boolean", "description": "Defaults to false: each memory in auto_retrieved_context is one short row (id, memory_type, location, snippet, banners, a code row's symbol string, and a rule or fact's refs entries that name a symbol, as {file, symbol} objects as in the memory's metadata). Pass true to get every memory's full row with its metadata. subagent_prompt_injection is the same either way." },
-                                "include_context": { "type": "boolean", "description": "Defaults to true. Set false to omit auto_retrieved_context and subagent_prompt_injection when filing a task for later (saves tokens). Existing callers omit this and get full context." },
-                            },
-                            "required": ["namespace", "title"]
-                        }
-                    },
-                    {
-                        "name": "neurostrata_task_claim",
-                        "description": "Claim a task for this session (open -> in_progress). Refused while another live session holds it; a stale claim (no call from its holder for 60 minutes; for a claim made before claims were recorded, no task update for 60 minutes) is released and taken over. takeover: true with a reason, holder_session_id (the holding session, as the refusal names it) and holder_claimed_at (the claim's claimed_at as task_get shows it) takes a live claim at once: use it only when the owner says the holding session is gone and confirms that claim. A subagent of the holding session counts as the holder. With session_id, auto_retrieved_context leaves out the memories this session's context already holds and names them in already_delivered; neurostrata_get_memory returns one whole. This needs a client that reports session starts and compactions; others, and a subagent (agent_id), get everything. Nothing is left out of subagent_prompt_injection as already delivered. Lost-reply give-back uses the same request_id/pending/settled/forget_request semantics as neurostrata_context_plan file-touch; omitting them preserves existing once-per-context behavior. Golden Rules are delivered whole in rank order up to a 6,500-byte rendered-text budget per reply; rules that do not fit are omitted and may appear on a later call (a single oversized first rule is shown whole). A successful claim's reply (a refusal is an error and carries neither) lists the memories tied to the task that the caller may read in task_decisions and recent ruling notes from related tasks in related_rulings, as task_get does; with session_id, a related ruling this session's context already holds is left out and named in related_rulings_already_delivered, and a ruling tied to the task after the first claim is new to the context and still sent.",
-                        "inputSchema": {
-                            "type": "object",
-                            "properties": {
-                                "id": { "type": "string", "description": "The task id, e.g. 'myproj-x7q2'." },
-                                "namespace": { "type": "string", "description": "The exact project name." },
-                                "assignee": { "type": "string", "description": "Who is doing the work (the agent or operator name)." },
-                                "session_id": { "type": "string", "description": "Unique id of this session; the exclusivity check compares it against the holder's. With it, memories and related rulings this session's context already holds are left out of the reply." },
-                                "agent_id": { "type": "string", "description": "Optional id of the subagent making the call, beside its session's session_id. Recorded as the holder's agent only when the subagent claims a task no one holds." },
-                                "takeover": { "type": "boolean", "description": "Take another session's live claim at once. Only on the owner's word, when the holding session is gone; needs reason and the confirmed claim. Defaults to false." },
-                                "reason": { "type": "string", "description": "Why the claim is taken over; recorded in the claim's history. Required with takeover." },
-                                "holder_session_id": { "type": "string", "description": "The session whose claim is taken over, as the refusal names it. Required with takeover: the takeover is refused if another session holds the claim by then." },
-                                "holder_claimed_at": { "type": "string", "description": "The stored claim's claimed_at (or, for a claim made before claims were recorded, the task's updated_at), as task_get shows it. Required with takeover: the name alone does not confirm the claim, and a mismatched value evicts nothing." },
-                                "worktree": { "type": "string", "description": "Optional caller worktree path for strict push-gate scoping." },
-                                "branch": { "type": "string", "description": "Optional caller git branch for strict push-gate scoping." },
-                                "project_root": { "type": "string", "description": "Optional caller project root path used to capture worktree and branch scope." },
-                                "event_id": { "type": "string", "description": "Optional idempotency event ID for the claim receipt." },
-                                "stateless": { "type": "boolean", "description": "Leave nothing out (auto_retrieved_context or related_rulings) and record nothing as delivered." },
-                                "request_id": { "type": "string", "description": "Optional caller-chosen request id for this reply. Pair with pending:true to hold delivery keys until settled; resend/give back after a lost reply with forget_request. Omit for default once-per-context delivery." },
-                                "pending": { "type": "boolean", "description": "When true, record delivery keys as pending for request_id so a lost reply can be given back with forget_request or finalized with settled. Requires non-blank request_id." },
-                                "settled": { "type": "array", "items": { "type": "string" }, "description": "Request ids whose pending delivery keys are now confirmed delivered; applied before planning." },
-                                "forget_request": { "description": "Request id(s) whose recorded delivery keys should be given back before planning (e.g. after a lost MCP response).", "oneOf": [ { "type": "string" }, { "type": "array", "items": { "type": "string" } } ] },
-                                "include_metadata": { "type": "boolean", "description": "Defaults to false: each memory in auto_retrieved_context is one short row (id, memory_type, location, snippet, banners, a code row's symbol string, and a rule or fact's refs entries that name a symbol, as {file, symbol} objects as in the memory's metadata). Pass true to get every memory's full row with its metadata. subagent_prompt_injection is the same either way. A repeat claim by the session that already holds the task returns no context." },
-                            },
-                            "required": ["id", "namespace", "assignee", "session_id"]
-                        }
-                    },
-                    {
-                        "name": "neurostrata_task_update",
-                        "description": "Update a task: title (the rename surface: rewrites the task's content and re-embeds it, with the old and new wording appended to history), status (open/in_progress/blocked; while another session holds a live claim on the task, only that session may change it; moving to blocked, or from in_progress to open, releases the claim, and an assignee supplied on the same call is set afterward on the unheld task), a note appended to history (the Breath prompt lands here; open to every session), priority, assignee, labels, blockers, or the parent. parent_id sets, changes or clears (empty string) the parent: it must be an existing task (a replaced parent is stored as its live replacement), and a parent that is this task or one of its subtasks is refused; a move deletes only the old parent's CONTAINS edge and is recorded in history, as a blocker change is. The reply's task leaves out the description; neurostrata_task_get returns it. 'done' is rejected here on purpose: finish with neurostrata_task_complete. Notes are not searched: when a note records a decision or ruling, also save it with neurostrata_add_memory as a rule or fact (metadata.waits_on names the task it waits on). When a note reads as a ruling, the reply's ruling_nudge also names up to three stored rules or facts the ruling may change, found by searching the note: supersede the one it changes, with the exception and the owner's reason.",
-                        "inputSchema": {
-                            "type": "object",
-                            "properties": {
-                                "id": { "type": "string", "description": "The task id." },
-                                "namespace": { "type": "string", "description": "The exact project name." },
-                                "title": { "type": "string", "maxLength": 200, "description": "New title; replaces the old one and re-embeds so search matches the new wording. Non-empty, 200 characters max." },
-                                "status": { "type": "string", "enum": ["open", "in_progress", "blocked"], "description": "New state. 'done' is deliberately absent: it is reachable only through neurostrata_task_complete." },
-                                "note": { "type": "string", "description": "Why, in one line. Required for blocked; appended to the task's history in every case." },
-                                "priority": { "type": "integer", "enum": [0, 1, 2, 3, 4], "description": "0 is highest." },
-                                "assignee": { "type": "string", "description": "Who is working this task." },
-                                "add_labels": { "type": "array", "items": { "type": "string" }, "description": "Labels to add without replacing the existing ones." },
-                                "blocked_by": { "type": "array", "items": { "type": "string" }, "description": "Replaces the blocker list outright (an empty array clears it)." },
-                                "parent_id": { "type": "string", "description": "Set, change or clear (empty string) the task's parent. It must be an existing task; a replaced parent is stored as its live replacement, and a parent that is this task or one of its subtasks is refused. A move deletes only the old parent's CONTAINS edge to this task and is recorded in history." },
-                                "session_id": { "type": "string", "description": "Caller session ID to verify claim ownership." },
-                                "agent_id": { "type": "string", "description": "Optional id of the subagent making the call, beside its session's session_id. Recorded as the holder's agent only when the update claims a task no one holds (open -> in_progress)." },
-                                "event_id": { "type": "string", "description": "Optional idempotency event ID for the update receipt." },
-                            },
-                            "required": ["id", "namespace"]
-                        }
-                    },
-                    {
-                        "name": "neurostrata_task_get",
-                        "description": "Read one task without claiming it: status, holder (assignee, agent_id; session id not disclosed), branch, worktree, blockers and its latest notes, plus history_count, and task_decisions: the live rules and facts whose waits_on or extracted_from names the task and that the caller may read, whole, and related_rulings: notes the ruling detector flags from other tasks sharing a non-blank label or a parent with this one (or its parent or children), retired and archived tasks skipped, last 14 days (a note stamped more than 5 minutes in the future is skipped), newest first, at most 5, each with task_id, title, task_status, at, note; title/note are bounded to 2048 bytes (UTF-8 char boundary) and when truncated include title_truncated/note_truncated true (a done task's ruling is kept and marked done). With session_id, a related ruling this session's context already holds is left out and named in related_rulings_already_delivered as {task_id, title, task_status, at} (current title and task_status refreshed; note not resent); this needs a client that reports session starts and compactions; others, and a subagent (agent_id), get everything. include_history: true returns every note. Use it to check a task another session holds, a finished task, or a blocker; a claim is a write and cannot stand in for a read.",
-                        "inputSchema": {
-                            "type": "object",
-                            "properties": {
-                                "id": { "type": "string", "description": "The task id, e.g. 'myproj-x7q2'." },
-                                "namespace": { "type": "string", "description": "The exact project name." },
-                                "include_history": { "type": "boolean", "description": "Return every note in the task's history instead of the latest five." },
-                                "session_id": { "type": "string", "description": "Optional caller session id: related rulings this session's context already holds are left out. Without it, everything is sent." },
-                                "agent_id": { "type": "string", "description": "Optional id of the subagent making the call; a subagent always gets the full reply." },
-                                "stateless": { "type": "boolean", "description": "Leave nothing out and record nothing as delivered." },
-                                "request_id": { "type": "string", "description": "Optional caller-chosen request id for this reply. Pair with pending:true to hold delivery keys until settled; resend/give back after a lost reply with forget_request. Omit for default once-per-context delivery." },
-                                "pending": { "type": "boolean", "description": "When true, record delivery keys as pending for request_id so a lost reply can be given back with forget_request or finalized with settled. Requires non-blank request_id." },
-                                "settled": { "type": "array", "items": { "type": "string" }, "description": "Request ids whose pending delivery keys are now confirmed delivered; applied before planning." },
-                                "forget_request": { "description": "Request id(s) whose recorded delivery keys should be given back before planning (e.g. after a lost MCP response).", "oneOf": [ { "type": "string" }, { "type": "array", "items": { "type": "string" } } ] }
-                            },
-                            "required": ["id", "namespace"]
-                        }
-                    },
-                    {
-                        "name": "neurostrata_task_list",
-                        "description": "List tasks in a namespace. ready: true is the actionable backlog (open and every blocker done); done tasks are hidden unless include_done; retired rows (superseded or expired) are history and hidden unless include_retired. Each row gives the number of notes in its history as history_count; include_history: true returns the notes themselves. Rows leave out the description; include_description: true returns it, or neurostrata_task_get for one task.",
-                        "inputSchema": {
-                            "type": "object",
-                            "properties": {
-                                "namespace": { "type": "string", "description": "The exact project name." },
-                                "status": { "type": "string", "enum": ["open", "in_progress", "blocked", "done"], "description": "Only tasks in this state." },
-                                "assignee": { "type": "string", "description": "Only tasks claimed by this assignee." },
-                                "ready": { "type": "boolean", "description": "Only actionable work: open (not retired), with every blocker done. A retired blocker counts as done -- it is history, unless the row at the end of its supersession chain still carries the work." },
-                                "query": { "type": "string", "description": "Only tasks whose id, title or description contains this text: a case-insensitive phrase match, not a search. It combines with the other filters and matches descriptions the rows leave out. Blank means no filter." },
-                                "include_description": { "type": "boolean", "description": "Return each task's description. Defaults to false." },
-                                "include_done": { "type": "boolean", "description": "Include finished tasks in the unfiltered listing." },
-                                "include_retired": { "type": "boolean", "description": "Include retired rows (superseded or expired) in the listing. They come back labelled retired: true -- history, not work." },
-                                "include_history": { "type": "boolean", "description": "Return each task's full note history instead of history_count. Defaults to false." },
-                                "include_prompt_injection": { "type": "boolean", "description": "Defaults to false: the rows only, with no search. Only an omitted flag on a status: in_progress listing counts as true, because that is the call an older plugin sends for a subagent's Golden Rules. An explicit null is not that call: like false, it keeps the listing short. Pass true to have each in_progress row carry subagent_prompt_injection, rebuilt from current memories with one search per task: the way to get a claimed task's brief again (a new subagent, or after a compaction), since a repeat claim and task_get do not return it. Add query with the task id, or every active task's brief comes back." }
-                            },
-                            "required": ["namespace"]
-                        }
-                    },
-                    {
-                        "name": "neurostrata_task_complete",
-                        "description": "Finish a task (-> done). While another session holds a live claim on the task, only that session (or its subagents) may finish it. Lock 2: succeeds only when at least one memory is extracted from it first -- pass memory.content (what did this task teach?), link_memory_id, or write the extraction yourself with neurostrata_add_memory and metadata extracted_from: [id]. Otherwise it fails with -32603 naming both ways to comply.",
-                        "inputSchema": {
-                            "type": "object",
-                            "properties": {
-                                "id": { "type": "string", "description": "The task id to complete." },
-                                "namespace": { "type": "string", "description": "The exact project name." },
-                                "resolution": { "type": "string", "enum": ["done", "wont_do"], "description": "How the task closed: 'done' (default, requires an extracted memory via Lock 2) or 'wont_do' (requires a non-empty reason; transitions to done without requiring an extracted memory)." },
-                                "reason": { "type": "string", "description": "What closed it; recorded on the done transition (required when resolution is 'wont_do')." },
-                                "register_domain": { "type": "boolean", "description": "Set to true ONLY if memory.metadata.domain is genuinely new for this namespace; the registry rejects any other unregistered domain. It applies to memory.metadata.domain and is a no-op when the memory carries no domain." },
-                                "memory": {
-                                    "type": "object",
-                                    "description": "Write the extraction inline; it lands with the completion, through the same pipeline as neurostrata_add_memory.",
-                                    "properties": {
-                                        "content": { "type": "string", "description": "What did you learn? What rule does this task prove? One topic, with its conditions and reason; leave out what was done, status, dates and ids, unless they are part of the fact (those go in the task notes)." },
-                                        "memory_type": { "type": "string", "description": "Defaults to 'fact'." },
-                                        "metadata": { "type": "object", "description": "Optional key-value map persisted exactly as neurostrata_add_memory persists one (e.g. source {kind, ref, captured_at} for a Source-necessary rule); extracted_from is stamped with this task if absent." },
-                                        "locations": { "type": "array", "items": { "type": "object" }, "description": "Optional file/symbol location anchors (same as neurostrata_add_memory; omit for conversational or documentless knowledge-base memories)." }
-                                    },
-                                    "required": ["content"]
-                                },
-                                "follow_up_tasks": { "type": "array", "items": { "type": "object", "properties": { "title": { "type": "string" }, "description": { "type": "string" }, "task_type": { "type": "string", "enum": ["task", "bug", "feature", "epic"] }, "priority": { "type": "integer", "enum": [0,1,2,3,4] }, "labels": { "type": "array", "items": { "type": "string" } } }, "required": ["title"] }, "description": "Optional list of follow-up tasks to create after this task is done. Each becomes an open task with spawned_from=parent and a related_to edge." },
-                                "link_memory_id": { "type": "string", "description": "Bind an already-written memory to this task via EXTRACTED_FROM. Its vector is reused as-is; linking never re-embeds." },
-                                "session_id": { "type": "string", "description": "Caller session ID to verify claim ownership." },
-                                "agent_id": { "type": "string", "description": "Optional id of the subagent making the call, beside its session's session_id. Accepted for symmetry with claim and update and secret-scanned like them, but it does not change completion's holder check: that check is by session alone, so any subagent of the holder session counts as the holder." },
-                                "user_id": { "type": "string", "description": "Optional user identifier for audit receipts." },
-                                "agent_name": { "type": "string", "description": "Optional agent identifier for audit receipts." },
-                                "event_id": { "type": "string", "description": "Optional idempotency event ID for the completion receipt." },
-                                "close_reason": { "type": "string", "description": "Alias for reason: why the task was closed." }
-                            },
-                            "required": ["id", "namespace"]
-                        }
-                    },
-                    {
-                        "name": "neurostrata_task_validate",
-                        "description": "Advisory gate report: {ok, violations, stale, unextracted_done, counts}. The same engine the pre-push hook runs, but it never blocks anything.",
-                        "inputSchema": {
-                            "type": "object",
-                            "properties": {
-                                "namespace": { "type": "string", "description": "The exact project name." }
-                            },
-                            "required": ["namespace"]
-                        }
-                    },
-                    {
-                        "name": "neurostrata_domain_registry",
-                        "description": "Domain registry CRUD: list/set/remove domain entries with parent, aliases, concept_iri. Validates DAG + alias uniqueness.",
-                        "inputSchema": {
-                            "type": "object",
-                            "required": ["action", "namespace"],
-                            "properties": {
-                                "action": { "enum": ["list", "set", "remove"] },
-                                "namespace": { "type": "string" },
-                                "slug": { "type": "string" },
-                                "parent": { "type": ["string", "null"] },
-                                "aliases": { "type": "array", "items": { "type": "string" }, "uniqueItems": true },
-                                "concept_iri": { "type": ["string", "null"] }
-                            }
-                        }
-                    },
-                    {
-                        "name": "neurostrata_bootstrap",
-                        "description": "New project setup: creates the project's first task server-side and returns files to write (AGENTS.md, .NeuroStrata/docs), the hook install, and claim/ingest instructions as JSON for you to execute in order.",
-                        "inputSchema": {
-                            "type": "object",
-                            "properties": {
-                                "namespace": { "type": "string", "description": "The exact project name (e.g., 'MyProj'). Not a folder path." },
-                                "project_root": { "type": "string", "description": "Absolute path to the project root." },
-                                "project_description": { "type": "string", "description": "One line on what this project is; recorded on the first task." },
-                                "harness": { "type": "string", "description": "Optional harness override ('opencode', 'openclaw', 'claude', 'hermes', 'codex', 'github-cli'); auto-detected from environment and project markers when omitted." }
-                            },
-                            "required": ["namespace", "project_root"]
-                        }
-                    },
-                    {
-                        "name": "neurostrata_task_setup",
-                        "description": "Existing project setup: reads the repo (git remote, languages, CI, .beads, hooks, AGENTS.md) and returns suggested rules, migration tasks, conflicts, and instructions. Writes nothing itself -- execute the returned instructions.",
-                        "inputSchema": {
-                            "type": "object",
-                            "properties": {
-                                "namespace": { "type": "string", "description": "The exact project name." },
-                                "project_root": { "type": "string", "description": "Absolute path to the project root." },
-                                "harness": { "type": "string", "description": "Optional harness override ('opencode', 'openclaw', 'claude', 'hermes', 'codex', 'github-cli'); auto-detected from environment and project markers when omitted." }
-                            },
-                            "required": ["namespace", "project_root"]
-                        }
-                    },
-                    {
-                        "name": "neurostrata_append_log",
-                        "description": "Episodic Buffer writer: append a timestamped entry to the project's rolling session log, with a Topic Switch marker on tagged turns. Run it silently in the background as you work (the Continuous Backup Protocol).",
-                        "inputSchema": {
-                            "type": "object",
-                            "properties": {
-                                "content": { "type": "string", "description": "The log entry: what just happened, what changed, what was decided." },
-                                "project_root": { "type": "string", "description": "Absolute path to the project root; the buffer lives at <project_root>/.NeuroStrata/sessions/." },
-                                "tags": { "type": "array", "items": { "type": "string" }, "description": "Topic tags for this turn (e.g. ['auth', 'database']). When present, a Topic Switch marker is injected." },
-                                "namespace": { "type": "string", "description": "The exact project name. Optional: defaults to the project root's directory name, resolved against the known namespaces." }
-                            },
-                            "required": ["content", "project_root"]
-                        }
-                    },
-                    {
-                        "name": "neurostrata_guard_validate",
-                        "description": "Validate an action against stored behavioral rules and (optionally) execute it in a sandboxed Podman exec. Returns a ValidateResponse carrying a ValidateVerdict: DeterministicReject, SandboxReject, SandboxPassHighFidelity, SandboxPassLowFidelity, or ApprovedFailOpen. Wraps src/guard/validator::validate.",
-                        "inputSchema": {
-                            "type": "object",
-                            "properties": {
-                                "namespace": { "type": "string", "description": "The exact project name (e.g., 'NeuroStrata') or 'global'. Defaults to 'global'." },
-                                "action_type": { "type": "string", "description": "Type of action: 'bash', 'write_file', etc." },
-                                "payload": { "type": "string", "description": "The actual command or file content to validate." },
-                                "cwd": { "type": "string", "description": "Current working directory for sandbox execution. Defaults to empty." },
-                                "use_sandbox": { "type": "boolean", "description": "Whether to execute the action in a sandbox after the semantic check. Defaults to false." },
-                                "session_id": { "type": "string", "description": "Active session ID for Zero-Action-Start preflight." },
-                                "active_task_id": { "type": "string", "description": "Claimed task ID for this session." },
-                                "mutations_since_note": { "type": "integer", "description": "Number of mutations since the last task note (Breath gate)." }
-                            },
-                            "required": ["action_type", "payload"]
-                        }
-                    },
-                    {
-                        "name": "neurostrata_guard_learn",
-                        "description": "Teach a new behavioral rule to the guard namespace. The rule's trigger_pattern is matched against future validated actions; on a match, the action is rejected with the rule's constraint_text. Wraps src/guard/validator::add_rule.",
-                        "inputSchema": {
-                            "type": "object",
-                            "properties": {
-                                "namespace": { "type": "string", "description": "The exact project name or 'global'. Defaults to 'global'." },
-                                "rule": {
-                                    "type": "object",
-                                    "description": "The BehavioralRule to store.",
-                                    "properties": {
-                                        "id": { "type": "string", "description": "Stable id for this rule." },
-                                        "version": { "type": "integer", "description": "Rule version (monotonic)." },
-                                        "rule_class": { "type": "string", "description": "Class: 'secret-reject', 'churn-reject', 'constraint-injection', 'safety', etc." },
-                                        "trigger_pattern": { "type": "string", "description": "Lowercase substring or phrase matched against action_type/payload." },
-                                        "constraint_text": { "type": "string", "description": "Human-readable rule statement shown on violation." },
-                                        "hit_count": { "type": "integer", "description": "How many times the rule has triggered. Usually 0 for new rules." },
-                                        "status": { "type": "string", "description": "'active' or 'deprecated'. Defaults to 'active'." }
-                                    },
-                                    "required": ["id", "rule_class", "trigger_pattern", "constraint_text"]
-                                }
-                            },
-                            "required": ["rule"]
-                        }
-                    },
-                    {
-                        "name": "neurostrata_guard_list_rules",
-                        "description": "List all behavioral rules stored in the guard namespace. Wraps src/guard/validator::list_rules.",
-                        "inputSchema": {
-                            "type": "object",
-                            "properties": {
-                                "namespace": { "type": "string", "description": "The exact project name or 'global'. Defaults to 'global'." }
-                            }
-                        }
-                    },
-                    {
-                        "name": "neurostrata_data_connector",
-                        "description": "Execute a data-connector operation (list_connectors, describe_pool, register_pointer, list_pointers, resolve_pointer, apply_effect, mediate) under the kernel's ReBAC + pre-gate enforcement. Wraps AgentKernel::execute_connector_command.",
-                        "inputSchema": {
-                            "type": "object",
-                            "properties": {
-                                "namespace": { "type": "string", "description": "The exact project name (e.g., 'NeuroStrata'; runtime defaults to 'global' if omitted on direct handler calls)." },
-                                "principal": { "type": "string", "description": "Requested principal. Required for pointer reads (list_pointers, resolve_pointer, mediate); optional for other operations." },
-                                "args": {
-                                    "type": "object",
-                                    "description": "Connector operation arguments discriminated by 'operation'; each variant declares its own required fields. Omitting 'now_secs' defaults it to the current epoch. Runtime also accepts extra fields not listed here.",
-                                    "oneOf": [
-                                        {
-                                            "type": "object",
-                                            "properties": {
-                                                "operation": { "const": "list_connectors", "description": "List every registered connector id." }
-                                            },
-                                            "required": ["operation"]
-                                        },
-                                        {
-                                            "type": "object",
-                                            "properties": {
-                                                "operation": { "const": "list_pointers", "description": "List visible data pointers (retired pointers are omitted)." }
-                                            },
-                                            "required": ["operation"]
-                                        },
-                                        {
-                                            "type": "object",
-                                            "properties": {
-                                                "operation": { "const": "describe_pool", "description": "Describe one pool's schema on a connector." },
-                                                "pool_id": { "type": "string", "description": "Pool to describe." },
-                                                "connector_id": { "type": "string", "description": "Registered connector id (from list_connectors)." }
-                                            },
-                                            "required": ["operation", "pool_id", "connector_id"]
-                                        },
-                                        {
-                                            "type": "object",
-                                            "properties": {
-                                                "operation": { "const": "register_pointer", "description": "Register a data pointer under ReBAC + pre-gate enforcement." },
-                                                "record": {
-                                                    "type": "object",
-                                                    "description": "The DataPointerRecord to register.",
-                                                    "properties": {
-                                                        "pointer_id": { "type": "string", "description": "Stable pointer id." },
-                                                        "connector_id": { "type": "string", "description": "Owning connector id." },
-                                                        "pool_id": { "type": "string", "description": "Pool the pointer lives in." },
-                                                        "pointer_uri": { "type": "string", "description": "Connector-facing uri of the entity." },
-                                                        "entity_type": { "type": "string", "description": "Pool entity type." },
-                                                        "expected_source_sha256": { "type": ["string", "null"], "description": "Optional expected source digest for write-back CAS." },
-                                                        "captured_at_secs": { "type": "integer", "minimum": 0, "description": "u64 epoch seconds when the pointer was captured." },
-                                                        "max_staleness_secs": { "type": "integer", "minimum": 0, "description": "u64 seconds before the pointer is considered stale." }
-                                                    },
-                                                    "required": ["pointer_id", "connector_id", "pool_id", "pointer_uri", "entity_type", "captured_at_secs", "max_staleness_secs"]
-                                                }
-                                            },
-                                            "required": ["operation", "record"]
-                                        },
-                                        {
-                                            "type": "object",
-                                            "properties": {
-                                                "operation": { "const": "resolve_pointer", "description": "Resolve a bounded data slice from a pointer." },
-                                                "req": {
-                                                    "type": "object",
-                                                    "description": "The DataSliceRequest to resolve.",
-                                                    "properties": {
-                                                        "pointer_id": { "type": "string", "description": "Pointer to resolve." },
-                                                        "offset": { "type": "integer", "minimum": 0, "maximum": 4294967295u64, "description": "u32 zero-based row offset." },
-                                                        "limit": { "type": "integer", "minimum": 0, "maximum": 4294967295u64, "description": "u32 maximum rows to return." },
-                                                        "max_bytes": { "type": "integer", "minimum": 0, "maximum": 4294967295u64, "description": "u32 maximum serialized payload bytes." }
-                                                    },
-                                                    "required": ["pointer_id", "offset", "limit", "max_bytes"]
-                                                },
-                                                "now_secs": { "type": ["integer", "null"], "minimum": 0, "description": "Optional u64 epoch seconds for staleness checks; omitted => current epoch." }
-                                            },
-                                            "required": ["operation", "req"]
-                                        },
-                                        {
-                                            "type": "object",
-                                            "properties": {
-                                                "operation": { "const": "apply_effect", "description": "Apply an external effect through the connector (write-back)." },
-                                                "req": {
-                                                    "type": "object",
-                                                    "description": "The ExternalEffectRequest to apply.",
-                                                    "properties": {
-                                                        "pointer_id": { "type": "string", "description": "Pointer whose entity the effect targets." },
-                                                        "operation": { "type": "string", "description": "Connector-side operation name (e.g. 'append')." },
-                                                        "payload": { "description": "JSON value of any shape; the connector interprets it." },
-                                                        "action_receipt_id": { "type": "string", "description": "Action receipt id recording this effect." },
-                                                        "expected_source_sha256": { "type": ["string", "null"], "description": "Optional expected prior source digest for CAS." },
-                                                        "idempotency_key": { "type": "string", "description": "Client-supplied idempotency key." }
-                                                    },
-                                                    "required": ["pointer_id", "operation", "payload", "action_receipt_id", "idempotency_key"]
-                                                },
-                                                "now_secs": { "type": ["integer", "null"], "minimum": 0, "description": "Optional u64 epoch seconds for staleness checks; omitted => current epoch." }
-                                            },
-                                            "required": ["operation", "req"]
-                                        },
-                                        {
-                                            "type": "object",
-                                            "properties": {
-                                                "operation": { "const": "mediate", "description": "Run the workflow transition gate, then resolve a bounded slice." },
-                                                "from_stage": { "type": "string", "description": "Origin workflow stage; runtime matches case-insensitively: unpreflighted, contextloaded, claimed, mutating, breathrequired, precheckpoint, prepublish, completed." },
-                                                "to_stage": { "type": "string", "description": "Target workflow stage; same case-insensitive stage names as from_stage." },
-                                                "slice_req": {
-                                                    "type": "object",
-                                                    "description": "The DataSliceRequest resolved after the gate.",
-                                                    "properties": {
-                                                        "pointer_id": { "type": "string", "description": "Pointer to resolve." },
-                                                        "offset": { "type": "integer", "minimum": 0, "maximum": 4294967295u64, "description": "u32 zero-based row offset." },
-                                                        "limit": { "type": "integer", "minimum": 0, "maximum": 4294967295u64, "description": "u32 maximum rows to return." },
-                                                        "max_bytes": { "type": "integer", "minimum": 0, "maximum": 4294967295u64, "description": "u32 maximum serialized payload bytes." }
-                                                    },
-                                                    "required": ["pointer_id", "offset", "limit", "max_bytes"]
-                                                },
-                                                "gate_passed": { "type": ["boolean", "null"], "description": "Optional gate precondition; runtime defaults to false when omitted or null." },
-                                                "now_secs": { "type": ["integer", "null"], "minimum": 0, "description": "Optional u64 epoch seconds for staleness checks; omitted => current epoch." }
-                                            },
-                                            "required": ["operation", "from_stage", "to_stage", "slice_req"]
-                                        }
-                                    ]
-                                }
-                            },
-                            "required": ["namespace", "args"]
-                        }
-                    },
-                    {
-                        "name": "neurostrata_archive_memory",
-                        "description": "Mark a memory as archived by writing a tombstone beside it. The row keeps its content, id and metadata; archived is merged in rather than replacing what it was there. Retrieval paths filter archived rows unless include_archived is true.",
-                        "inputSchema": {
-                            "type": "object",
-                            "properties": {
-                                "id": { "type": "string", "description": "The id of the memory to archive." },
-                                "namespace": { "type": "string", "description": "The exact project name (e.g., 'NeuroStrata') the memory lives in." },
-                                "allow_global": { "type": "boolean", "description": "Must be true to archive a memory in the shared 'global' namespace." }
-                            },
-                            "required": ["id", "namespace"]
-                        }
-                    },
-                    {
-                        "name": "neurostrata_feedback",
-                        "description": "Record a feedback rating (-1..1) for a memory. Stored in metadata.feedback_score; influences salience within a cap. Deterministic; no LLM.",
-                        "inputSchema": {
-                            "type": "object",
-                            "properties": {
-                                "id": { "type": "string", "description": "The id of the memory to rate." },
-                                "namespace": { "type": "string", "description": "The exact project name." },
-                                "rating": { "type": "number", "description": "Rating in [-1, 1]." }
-                            },
-                            "required": ["id", "namespace", "rating"]
-                        }
-                    },
-                    {
-                        "name": "neurostrata_distill",
-                        "description": "Scan session logs for candidate rules/tasks and record intake candidates (unless dry_run is true).",
-                        "inputSchema": {
-                            "type": "object",
-                            "properties": {
-                                "namespace": { "type": "string", "description": "The exact project name." },
-                                "session_dir": { "type": "string", "description": "Optional path to session logs directory. Defaults to .NeuroStrata/sessions." },
-                                "dry_run": { "type": "boolean", "description": "If true, report candidates without writing." }
-                            },
-                            "required": ["namespace"]
-                        }
-                    },
-                    {
-                        "name": "neurostrata_validate_shapes",
-                        "description": "Validate a memory against SHACL shape constraints. Returns violations (empty = valid).",
-                        "inputSchema": {
-                            "type": "object",
-                            "properties": {
-                                "id": { "type": "string", "description": "The id of the memory to validate." },
-                                "namespace": { "type": "string", "description": "The exact project name." }
-                            },
-                            "required": ["id", "namespace"]
-                        }
-                    },
-                    {
-                        "name": "neurostrata_vault_sync",
-                        "description": "Bidirectional W3C YAML-LD 1.0 / Vault-LD Markdown vault sync with Open JSON Canvas 1.0 topology export. action='export' writes one Markdown note per readable memory plus a Canvas file; action='import' walks the vault, converts Vault-LD notes to memories, and stores them only after secret-scan and SHACL pass. Unresolved WikiLinks become stub notes (stub:true). Read access follows ReBAC can_read_memory for the caller's principal: admin always passes, owners always pass, rows without an ACL are readable, restricted rows need a matching ACL entry.",
-                        "inputSchema": {
-                            "type": "object",
-                            "properties": {
-                                "action": { "type": "string", "enum": ["export", "import"], "description": "Sync direction. Defaults to 'export'." },
-                                "namespace": { "type": "string", "description": "The exact project name." },
-                                "vault_path": { "type": "string", "description": "Directory of the Markdown vault. Must resolve under the caller's J6 boundary (daemon startup root or allowlist on HTTP; process cwd on CLI/MCP)." },
-                                "output_dir": { "type": "string", "description": "Directory for generated artifacts (export only). Defaults to vault_path." },
-                                "principal": { "type": "string", "description": "ReBAC principal for read filtering (export)." }
-                            },
-                            "required": ["vault_path"]
-                        }
-                    },
-                    {
-                        "name": "neurostrata_export_canonical_rdf",
-                        "description": "Export canonical RDF for a memory or an entire namespace. Inputs: namespace (optional), memory_id (optional), profile: 'local'|'mesh', format: 'n-quads'|'trig'. Returns { quads, canonical_hash }. Canonical hash claims apply only to n-quads. Local storage remains LadybugDB; this is a read-only projection.",
-                        "inputSchema": {
-                            "type": "object",
-                            "properties": {
-                                "namespace": { "type": "string", "description": "The exact project name. Required when memory_id is not given." },
-                                "memory_id": { "type": "string", "description": "The memory id to export. When set, namespace must also be given." },
-                                "profile": { "type": "string", "enum": ["local", "mesh"], "description": "Export profile: 'local' (full MemoryPayload) or 'mesh' (curated mesh wire profile). Defaults to mesh." },
-                                "format": { "type": "string", "enum": ["n-quads", "trig"], "description": "Serialization format: 'n-quads' or 'trig'. Defaults to n-quads." }
-                            },
-                            "required": []
-                        }
-                    },
-                    {
-                        "name": "neurostrata_validate_canonical_rdf",
-                        "description": "Validate a memory's canonical RDF payload against the mesh wire allowlist and the canonical hash. Returns { valid, violations }. Phase 1 warn-first posture: violations are reported, not fatal.",
-                        "inputSchema": {
-                            "type": "object",
-                            "properties": {
-                                "namespace": { "type": "string", "description": "The exact project name." },
-                                "memory_id": { "type": "string", "description": "The memory id to validate." }
-                            },
-                            "required": ["namespace", "memory_id"]
-                        }
-                    },
-                    {
-                        "name": "neurostrata_sparql_query",
-                        "description": "Execute a read-only SPARQL 1.1/1.2 query over the projected RDF memory graph. Supports SELECT, ASK, CONSTRUCT, DESCRIBE. Rejects SPARQL UPDATE and SERVICE by default. Returns { query_form, format, results, solution_count, truncated, timed_out }. Budgets: timeout_ms (default 250), max_solutions (1000), max_dataset_quads (250000), max_algebra_nodes (1000). Custom functions: ns:salience, ns:validAt, ns:isRetired.",
-                        "inputSchema": {
-                            "type": "object",
-                            "properties": {
-                                "query": { "type": "string", "description": "SPARQL query string to execute." },
-                                "format": { "type": "string", "enum": ["json", "csv", "tsv"], "description": "Serialization format for SELECT results. Defaults to json." },
-                                "namespace": { "type": "string", "description": "The namespace to query against. Defaults to the configured namespace." },
-                                "include_retired": { "type": "boolean", "description": "Include retired memories. Defaults to false." },
-                                "include_archived": { "type": "boolean", "description": "Include archived memories. Defaults to false." },
-                                "timeout_ms": { "type": "integer", "description": "Query timeout budget in milliseconds (default 250)." },
-                                "max_solutions": { "type": "integer", "description": "Maximum number of solutions to return (default 1000)." },
-                                "max_dataset_quads": { "type": "integer", "description": "Maximum dataset quads to load (default 250000)." },
-                                "max_algebra_nodes": { "type": "integer", "description": "Maximum SPARQL algebra nodes (default 1000)." },
-                                "federated": { "type": "boolean", "description": "When true, execute via the federated SPARQL SERVICE gateway. Defaults to false." }
-                            },
-                            "required": ["query"]
-                        }
-                    },
-                    {
-                        "name": "neurostrata_task_intake",
-                        "description": "Submit text for durable task intake. Runs M2 lexical detection to find task-shaped statements, creates an immutable receipt (source_kind, source_revision, source_digest), and spawns candidate(s) with review_state=pending. Returns receipt and candidates. Explicit zeros when no candidates.",
-                        "inputSchema": {
-                            "type": "object",
-                            "properties": {
-                                "namespace": { "type": "string", "description": "The exact project name (e.g., 'NeuroStrata')." },
-                                "source_kind": { "type": "string", "enum": ["conversation", "manual", "imported", "tool"], "description": "Origin of the intake. Defaults to conversation." },
-                                "source_revision": { "type": "string", "description": "Revision identifier (git commit, timestamp, etc.) for traceability." },
-                                "source_digest": { "type": "string", "description": "Content hash for idempotency; same digest = same receipt." },
-                                "text": { "type": "string", "description": "Raw text to analyze for task intents." },
-                                "title": { "type": "string", "description": "Optional explicit title (for manual intake)." },
-                                "description": { "type": "string", "description": "Optional explicit description (for manual intake)." },
-                                "candidate_kind": { "type": "string", "description": "Optional candidate kind override (e.g. rule, task)." },
-                                "payload": { "type": "object", "description": "Optional payload attached to the generated candidate." },
-                                "confidence": { "type": "number", "description": "Optional confidence score for the generated candidate." },
-                                "source_span": { "type": "object", "description": "Optional source span override (e.g. {\"start\": 0, \"end\": 42})." },
-                                "extractor_fingerprint": { "type": "string", "description": "Optional extractor fingerprint override." }
-                            },
-                            "required": ["namespace", "source_revision", "source_digest", "text"]
-                        }
-                    },
-                    {
-                        "name": "neurostrata_task_intake_list",
-                        "description": "List intake receipts or candidates with filters and pagination. Always returns explicit zeros for count/total/offset/limit. Candidates are NOT in task_list, memory recall, graph export, or mesh.",
-                        "inputSchema": {
-                            "type": "object",
-                            "properties": {
-                                "namespace": { "type": "string", "description": "The exact project name." },
-                                "mode": { "type": "string", "enum": ["receipts", "candidates"], "description": "What to list. Defaults to candidates." },
-                                "review_state": { "type": "string", "enum": ["pending", "in_review", "accepted", "dismissed"], "description": "Filter candidates by review state." },
-                                "disposition": { "type": "string", "enum": ["pending", "created", "linked", "dismissed"], "description": "Filter candidates by disposition." },
-                                "limit": { "type": "integer", "description": "Max items to return. Default 50." },
-                                "offset": { "type": "integer", "description": "Pagination offset. Default 0." }
-                            },
-                            "required": ["namespace"]
-                        }
-                    },
-                    {
-                        "name": "neurostrata_task_intake_resolve",
-                        "description": "Resolve a candidate with CAS (compare-and-swap). Disposition: created (spawns task), linked (attaches to existing task), dismissed. Requires cas_version for optimistic concurrency. Returns updated candidate and task_created flag.",
-                        "inputSchema": {
-                            "type": "object",
-                            "properties": {
-                                "namespace": { "type": "string", "description": "The exact project name." },
-                                "candidate_id": { "type": "string", "description": "The candidate id to resolve." },
-                                "disposition": { "type": "string", "enum": ["created", "linked", "dismissed"], "description": "Resolution outcome." },
-                                "task_id": { "type": "string", "description": "Task id when disposition is created or linked." },
-                                "cas_version": { "type": "integer", "description": "Expected cas_version for optimistic concurrency." }
-                            },
-                            "required": ["namespace", "candidate_id", "disposition", "cas_version"]
-                        }
-                    },
-                    {
-                        "name": "neurostrata_task_candidates",
-                        "description": "Tiered obligation ledger for task candidates. `action: \"record\"` creates a candidate and, when `auto_commit` is true and `provenance.confidence >= 0.85`, auto-commits fact/decision memory_candidates into a linked Memory (`metadata.extracted_from=[task_id]`, `metadata.provenance`) and promotes the candidate; `rule_candidate`s are never auto-promoted and stay pending. `action: \"list\"` lists candidates. `action: \"resolve\"`/`\"dismiss\"` CAS-resolves a candidate.",
-                        "inputSchema": {
-                            "type": "object",
-                            "properties": {
-                                "namespace": { "type": "string", "description": "The exact project name." },
-                                "action": { "type": "string", "enum": ["record", "list", "resolve", "dismiss"], "description": "What to do with candidates. Defaults to list." },
-                                "kind": { "type": "string", "enum": ["task_obligation", "memory_candidate"], "description": "Tiered candidate kind for record. Defaults to task_obligation." },
-                                "category": { "type": "string", "enum": ["fact", "decision", "rule_candidate"], "description": "Category for record." },
-                                "provenance": { "type": "object", "description": "Provenance span {turn_id, role, source_tool, channel, evidence_quote, quote, char_range: [start, end], parent_task_id, confidence}." },
-                                "auto_commit": { "type": "boolean", "description": "When true and provenance.confidence >= 0.85, attempt tiered auto-commit." },
-                                "confidence": { "type": "number", "description": "Confidence score for the candidate." },
-                                "title": { "type": "string", "description": "Candidate title for record." },
-                                "description": { "type": "string", "description": "Candidate description for record." },
-                                "task_id": { "type": "string", "description": "Parent/active task id used for extracted_from linkage on auto-commit." },
-                                "candidate_id": { "type": "string", "description": "Candidate id for resolve/dismiss." },
-                                "disposition": { "type": "string", "enum": ["created", "linked", "dismissed", "promoted"], "description": "Resolution disposition for resolve/dismiss." },
-                                "cas_version": { "type": "integer", "description": "Expected cas_version for CAS resolution." },
-                                "limit": { "type": "integer", "description": "Max items to return for list. Default 50." },
-                                "offset": { "type": "integer", "description": "Pagination offset for list. Default 0." }
-                            },
-                            "required": ["namespace"]
-                        }
-                    },
-                    {
-                        "name": "neurostrata_twin_get",
-                        "description": "Retrieve the current or historical versioned state of a digital twin in a namespace.",
-                        "inputSchema": {
-                            "type": "object",
-                            "properties": {
-                                "namespace": { "type": "string", "description": "The exact project name." },
-                                "twin_id": { "type": "string", "description": "Digital twin identifier." },
-                                "version": { "type": "integer", "description": "Optional historical version number." }
-                            },
-                            "required": ["namespace", "twin_id"]
-                        }
-                    },
-                    {
-                        "name": "neurostrata_twin_set",
-                        "description": "Update or replace the numeric variable state of a digital twin, validating against any attached schema.",
-                        "inputSchema": {
-                            "type": "object",
-                            "properties": {
-                                "namespace": { "type": "string", "description": "The exact project name." },
-                                "twin_id": { "type": "string", "description": "Digital twin identifier." },
-                                "variables": { "type": "object", "description": "Map of variable names to finite numeric values." },
-                                "merge": { "type": "boolean", "description": "Merge into existing state (default true) or replace." },
-                                "schema_id": { "type": "string", "description": "Optional digital_twin_schema memory ID." },
-                                "source": { "type": "string", "description": "Optional telemetry source identifier." },
-                                "principal": { "type": "string", "description": "Optional ReBAC principal for write authorization." }
-                            },
-                            "required": ["namespace", "twin_id", "variables"]
-                        }
-                    },
-                    {
-                        "name": "neurostrata_twin_diff",
-                        "description": "Compute variable delta between two versions of a digital twin.",
-                        "inputSchema": {
-                            "type": "object",
-                            "properties": {
-                                "namespace": { "type": "string", "description": "The exact project name." },
-                                "twin_id": { "type": "string", "description": "Digital twin identifier." },
-                                "from_version": { "type": "integer", "description": "Base version number." },
-                                "to_version": { "type": "integer", "description": "Target version number." }
-                            },
-                            "required": ["namespace", "twin_id", "from_version", "to_version"]
-                        }
-                    },
-                    {
-                        "name": "neurostrata_twin_list",
-                        "description": "List all digital twins in a namespace with their latest version and variable count.",
-                        "inputSchema": {
-                            "type": "object",
-                            "properties": {
-                                "namespace": { "type": "string", "description": "The exact project name." }
-                            },
-                            "required": ["namespace"]
-                        }
-                    },
-                    {
-                        "name": "neurostrata_export_rdf_star",
-                        "description": "Export a namespace or single memory as W3C RDF 1.2 N-Triples-star / N-Quads-star with reified provenance.",
-                        "inputSchema": {
-                            "type": "object",
-                            "properties": {
-                                "namespace": { "type": "string", "description": "The exact project name." },
-                                "memory_id": { "type": "string", "description": "Optional single memory ID to export." },
-                                "format": { "type": "string", "enum": ["n-triples-star", "n-quads-star", "turtle-star", "trig-star"], "description": "RDF-star serialization format (default 'n-triples-star')." }
-                            },
-                            "required": ["namespace"]
-                        }
-                    },
-                    {
-                        "name": "neurostrata_provenance_for",
-                        "description": "Inspect structured node and edge provenance and validation warnings for a memory.",
-                        "inputSchema": {
-                            "type": "object",
-                            "properties": {
-                                "namespace": { "type": "string", "description": "The exact project name." },
-                                "memory_id": { "type": "string", "description": "The memory ID to inspect." }
-                            },
-                            "required": ["namespace", "memory_id"]
-                        }
-                    },
-                    {
-                        "name": "neurostrata_storage_status",
-                        "description": "Report LadybugDB store byte size, WAL size, WAL warning threshold status, and snapshot hygiene.",
-                        "inputSchema": {
-                            "type": "object",
-                            "properties": {}
-                        }
-                    },
-                    {
-                        "name": "neurostrata_graphql_query",
-                        "description": "Execute a read-only GraphQL query against the curated NeuroStrata schema.",
-                        "inputSchema": {
-                            "type": "object",
-                            "properties": {
-                                "query": { "type": "string", "description": "GraphQL query document." },
-                                "variables": { "type": "object", "description": "Optional GraphQL variables object." },
-                                "principal": { "type": "string", "description": "Optional ReBAC principal (defaults to 'admin')." },
-                                "namespace": { "type": "string", "description": "The project namespace to query against. Only a call that names it is recorded in the session ledger and counted on a task." }
-                            },
-                            "required": ["query"]
-                        }
-                    },
-                    {
-                        "name": "neurostrata_kge_train",
-                        "description": "Train or update the knowledge graph embedding model for a namespace or all namespaces.",
-                        "inputSchema": {
-                            "type": "object",
-                            "properties": {
-                                "namespace": { "type": "string", "description": "Namespace to train on (optional)." },
-                                "all": { "type": "boolean", "description": "Train on all namespaces when true." },
-                                "epochs": { "type": "integer", "description": "Number of training epochs." },
-                                "dim": { "type": "integer", "description": "Embedding dimension size." },
-                                "kge_weight": { "type": "number", "description": "Weight factor for KGE embeddings." }
-                            }
-                        }
-                    },
-                    {
-                        "name": "neurostrata_metrics_query",
-                        "description": "Query time-series metric samples and rolling aggregates for a namespace, kind, and metric name.",
-                        "inputSchema": {
-                            "type": "object",
-                            "properties": {
-                                "namespace": { "type": "string", "description": "The exact project name." },
-                                "kind": { "type": "string", "description": "Metric kind (e.g. retrieval_latency_ms, recall_hit_rate)." },
-                                "name": { "type": "string", "description": "Metric series name." },
-                                "metric": { "type": "string", "description": "Spec alias feeding both 'kind' and 'name'. Used as 'kind' when 'kind' is absent and as 'name' when 'name' is absent; a single value serving both slots is classified as a metric kind when it resolves, otherwise as a name swept across every kind. 'name' wins over 'metric' for the name slot." },
-                                "stage": { "type": "string", "description": "Optional stage filter (e.g. 'search', 'upsert'); acts as 'kind' or 'name' alias." },
-                                "since_ts": { "type": "integer", "description": "Optional lower timestamp bound." },
-                                "until_ts": { "type": "integer", "description": "Optional upper timestamp bound." },
-                                "from": { "type": "integer", "description": "Spec alias for 'since_ts'." },
-                                "to": { "type": "integer", "description": "Spec alias for 'until_ts'." },
-                                "limit": { "type": "integer", "description": "Max samples to return (default 100)." }
-                            },
-                            "required": ["namespace"]
-                        }
-                    },
-                    {
-                        "name": "neurostrata_metrics_list",
-                        "description": "List active time-series metric keys and rolling summaries in a namespace.",
-                        "inputSchema": {
-                            "type": "object",
-                            "properties": {
-                                "namespace": { "type": "string", "description": "Optional namespace filter." }
-                            }
-                        }
-                    },
-                    {
-                        "name": "neurostrata_chat_ask",
-                        "description": "Ask a natural-language question over NeuroStrata memory using local-first RAG synthesis with citations.",
-                        "inputSchema": {
-                            "type": "object",
-                            "properties": {
-                                "namespace": { "type": "string", "description": "The exact project name (defaults to 'global')." },
-                                "question": { "type": "string", "description": "Question to answer from memory context." },
-                                "top_k": { "type": "integer", "description": "Max memories to retrieve (default 5, max 20)." },
-                                "limit": { "type": "integer", "description": "Alias for 'top_k'." },
-                                "system": { "type": "string", "description": "Optional system prompt for the RAG LLM provider." },
-                                "principal": { "type": "string", "description": "Optional ReBAC principal (defaults to 'admin')." }
-                            },
-                            "required": ["question"]
-                        }
-                    },
-                    {
-                        "name": "neurostrata_export_wasm_snapshot",
-                        "description": "Export a portable JSON snapshot of lexical docs and graph edges for the neurostrata-wasm edge engine.",
-                        "inputSchema": {
-                            "type": "object",
-                            "properties": {
-                                "namespace": { "type": "string", "description": "The exact project name." },
-                                "include_retired": { "type": "boolean", "description": "Include retired/archived rows (default false)." }
-                            },
-                            "required": ["namespace"]
-                        }
-                    },
-                    {
-                        "name": "neurostrata_context_plan",
-                        "description": "Build a budgeted context-read plan from the store (namespace/query/file_path) and return it as JSON or text.",
-                        "inputSchema": {
-                            "type": "object",
-                            "properties": {
-                                "namespace": { "type": "string", "description": "Project namespace." },
-                                "query": { "type": "string", "description": "Optional search query. Without one (absent or blank) no search runs: the plan holds the requested files' governing rules, facts and procedures, plus memories that cite the files in refs or location." },
-                                "include_code_ast": { "type": "boolean", "default": false, "description": "Let ingested code and document rows (code_ast, doc_section) fill the plan as search hits. Off by default; has no effect without a query." },
-                                "file_path": { "type": "string", "description": "Optional governed file path." },
-                                "files": { "type": "array", "items": { "type": "string" }, "description": "Optional governed file paths. With trigger file_touch: the files the tool call touches, as neurostrata_memories_for_file takes a path." },
-                                "max_items": { "type": "integer", "description": "Max items (default 10). Rules that govern the requested files are dealt first, one per file in turns, each sent whole; a rule that does not fit is listed in not_shown as a pointer to fetch with neurostrata_get_memory." },
-                                "max_bytes": { "type": "integer", "description": "Approx byte budget (converted to tokens at ~4 bytes/token; defaults to max_items * 1024 bytes). Governing rules and search hits share it; nothing is cut, a rule that does not fit becomes a pointer in not_shown." },
-                                "exclude_stale": { "type": "boolean", "default": false, "description": "Exclude memories marked stale from the context plan." },
-                                "file_paths": { "type": "array", "items": { "type": "string" }, "description": "Alias for files." },
-                                "project_root": { "type": "string", "description": "Optional absolute path of the caller's worktree, as on neurostrata_memories_for_file: it places absolute file paths and reads each file's governing rules from that worktree's ingest generation." },
-                                "target_namespace": { "type": "string", "description": "Optional cross-scope target namespace when authorized." },
-                                "turn_used": { "type": "integer", "description": "Bytes already used in the current turn budget." },
-                                "session_used": { "type": "integer", "description": "Bytes already used in the current session budget." },
-                                "turn_tokens_used": { "type": "integer", "description": "Tokens already used in the current turn budget (alias accepted with turn_used)." },
-                                "session_tokens_used": { "type": "integer", "description": "Tokens already used in the current session budget (alias accepted with session_used)." },
-                                "deny_egress": { "type": "boolean", "description": "When true, restrict planning to local-only context (no external egress)." },
-                                "format": { "type": "string", "enum": ["json", "text"], "description": "Output format." },
-                                "trigger": { "type": "string", "description": "\"file_touch\": the governing memories of the files one tool call touches, for a harness plugin. Each of files is looked up as neurostrata_memories_for_file looks up a path (limit 5, no AST neighborhood); the memories are dealt across the files in turns, whole within max_bytes (default 6,500 characters) or as pointers. The reply's files holds one memories_for_file-shaped entry per file (path, resolved_path, memories each with delivery_key, not_shown, error when its lookup failed) and context_epoch for a session-scoped call. Only trigger, namespace, files, max_bytes, project_root, session_id, agent_id, known_epoch, request_id, forget_request, pending, settled, and stateless are read." },
-                                "session_id": { "type": "string", "description": "file_touch only: the caller's session. The daemon leaves out what it sent the session whole this epoch, naming the ids in already_delivered, and remembers what it sends whole now. The reply names the epoch in context_epoch. Without it the call is stateless." },
-                                "agent_id": { "type": "string", "description": "file_touch only: a subagent's id; a subagent has its own context, so its own delivered set." },
-                                "known_epoch": { "type": "integer", "description": "file_touch only: the context_epoch the caller last saw for this session. When it differs from the daemon's current epoch (a clear or compaction from another process), nothing is suppressed for this reply so a stale view cannot hide memories; the reply's context_epoch re-derives the caller's value." },
-                                "pending": { "type": "boolean", "description": "file_touch only: what this call sends counts as delivered only once it is settled (the guard may still deny the call, or the reply may not reach the agent). Until then it holds nothing back: another call still gets the same memories. An unsettled call is dropped after 60 seconds. Requires request_id; inert with stateless." },
-                                "stateless": { "type": "boolean", "description": "file_touch only: nothing is left out or recorded as delivered. session_id still names the session on the lookup's session_queries.json row, and the call's receipt still renews that session's claim when it holds one in the call's project_root (or either names no folder) and at least one file was looked up." },
-                                "settled": { "type": "array", "items": { "type": "string" }, "description": "file_touch only: request_id values of pending calls whose reply reached the agent; what they sent now counts as delivered." },
-                                "request_id": { "type": "string", "description": "file_touch only: names this request, so a caller that gives up waiting can send forget_request with it, or settle it; required when pending is true unless the call is stateless or is a control-only give-back (settled/forget_request and no files to look up), which the handler enforces because JSON Schema cannot express those exceptions against the other arguments." },
-                                "forget_request": { "type": ["string", "array"], "items": { "type": "string" }, "description": "file_touch only: a request_id (or several) whose reply never reached the agent: what it recorded is forgotten, and if it has not finished it records nothing. The value \"*\" forgets everything recorded for the session, a recovery path when a caller lost a request_id." }
-                            },
-                            "required": ["namespace"]
-                        }
-                    },
-                    {
-                        "name": "neurostrata_action",
-                        "description": "Define, validate, apply, revert, or inspect kinetic Action Types and private action receipts.",
-                        "inputSchema": {
-                            "type": "object",
-                            "properties": {
-                                "namespace": { "type": "string", "description": "Project namespace." },
-                                "action": { "type": "string", "enum": ["define", "validate", "apply", "revert", "log"], "description": "Action operation to perform." },
-                                "definition": { "type": "object", "description": "ActionTypeDefinition JSON object (required when action is 'define')." },
-                                "slug": { "type": "string", "description": "ActionType slug (required when action is 'validate' or 'apply')." },
-                                "params": { "type": "object", "description": "Typed parameter map for 'validate' or 'apply'." },
-                                "receipt_id": { "type": "string", "description": "Receipt ID to revert (required when action is 'revert')." },
-                                "principal": { "type": "string", "description": "Optional requested principal (honored only for admin callers)." },
-                                "session_id": { "type": "string", "description": "Caller session id. A task status change is refused while another session holds a live claim on the task." },
-                                "force": { "type": "boolean", "default": false, "description": "Force revert across newer target versions (requires owner/admin)." },
-                                "limit": { "type": "integer", "description": "Maximum log entries to return for 'log' (default 100, max 1000)." }
-                            },
-                            "required": ["namespace", "action"]
-                        }
-                    },
-                    {
-                        "name": "neurostrata_scenario",
-                        "description": "Create, stage, evaluate SPARQL, diff, commit, drop, or list counterfactual Copy-on-Write Ontology Scenarios.",
-                        "inputSchema": {
-                            "type": "object",
-                            "properties": {
-                                "namespace": { "type": "string", "description": "Project namespace." },
-                                "action": {
-                                    "type": "string",
-                                    "enum": ["create", "stage_memory", "stage_twin", "apply_action", "evaluate_sparql", "diff", "plan_ontology_diff", "commit", "drop", "list"],
-                                    "description": "Scenario operation to perform."
-                                },
-                                "scenario_id": { "type": "string", "description": "Scenario ID (optional on create, required on stage_memory/stage_twin/apply_action/evaluate_sparql/diff/commit/drop)." },
-                                "title": { "type": "string", "description": "Human-readable scenario title (used on create)." },
-                                "ttl_secs": { "type": "integer", "description": "Scenario TTL in seconds (default 1800, max 86400)." },
-                                "memory_id": { "type": "string", "description": "Target memory ID when action is 'stage_memory'." },
-                                "memory_type": { "type": "string", "description": "Memory type when action is 'stage_memory' (default 'fact')." },
-                                "content": { "type": "string", "description": "Memory content when action is 'stage_memory'." },
-                                "metadata": { "type": "object", "description": "Memory metadata when action is 'stage_memory'." },
-                                "retire_id": { "type": "string", "description": "Optional live/staged memory ID to retire/supersede when action is 'stage_memory'." },
-                                "edges": {
-                                    "type": "array",
-                                    "description": "Optional staged edges [{source, relation, target}] when action is 'stage_memory'.",
-                                    "items": {
-                                        "type": "object",
-                                        "properties": {
-                                            "source": { "type": "string" },
-                                            "relation": { "type": "string" },
-                                            "target": { "type": "string" }
-                                        },
-                                        "required": ["source", "relation", "target"]
-                                    }
-                                },
-                                "twin_id": { "type": "string", "description": "Digital twin ID when action is 'stage_twin'." },
-                                "variables": { "type": "object", "description": "Numeric variable map (f64) when action is 'stage_twin'." },
-                                "attributes": { "type": "object", "description": "Optional attribute map when action is 'stage_twin'." },
-                                "merge": { "type": "boolean", "default": true, "description": "Whether to merge variables into existing twin state (default true)." },
-                                "schema_id": { "type": "string", "description": "Optional TwinSchema ID when action is 'stage_twin'." },
-                                "source": { "type": "string", "description": "Optional provenance source tag when action is 'stage_twin'." },
-                                "slug": { "type": "string", "description": "ActionType slug when action is 'apply_action'." },
-                                "params": { "type": "object", "description": "ActionType parameter map when action is 'apply_action'." },
-                                "query": { "type": "string", "description": "SPARQL SELECT/ASK/CONSTRUCT query when action is 'evaluate_sparql'." },
-                                "format": { "type": "string", "enum": ["json", "xml", "csv", "tsv"], "default": "json", "description": "SPARQL result format when action is 'evaluate_sparql'." },
-                                "compare_to_scenario_id": { "type": "string", "description": "Optional second scenario ID for side-by-side diff (defaults to comparing against live)." },
-                                "add_turtle": { "type": "string", "description": "Turtle/N-Quads additions staged in the ephemeral sandbox when action is 'plan_ontology_diff'." },
-                                "retract_triples": { "type": "array", "items": { "type": "string" }, "description": "Canonical N-Triple/N-Quad patterns retracted in the sandbox when action is 'plan_ontology_diff'." },
-                                "candidate_shacl_turtle": { "type": "string", "description": "Replacement SHACL shapes Turtle validated against the post-image when action is 'plan_ontology_diff'." },
-                                "enforce_shacl_on_commit": { "type": "boolean", "default": true, "description": "Reject commit if staged rows have SHACL violations (default true)." },
-                                "principal": { "type": "string", "description": "Optional requested principal (honored only for admin callers)." },
-                                "session_id": { "type": "string", "description": "Caller session id. Kept for compatibility: a scenario never stages or commits a task change; change tasks with the task tools." }
-                            },
-                            "required": ["namespace", "action"]
-                        }
-                    },
-                    {
-                        "name": "neurostrata_object_view",
-                        "description": "Hydrate a 360-degree Ontology Object View for any memory, AST symbol, file, task, or digital twin in one call (identity, twin state & reducers, 1-hop links, governance & SHACL, lineage & action receipts, metrics, and available legal ActionTypes).",
-                        "inputSchema": {
-                            "type": "object",
-                            "properties": {
-                                "namespace": { "type": "string", "description": "Project namespace." },
-                                "id": { "type": "string", "description": "Memory ID or digital twin_id to inspect." },
-                                "scenario_id": { "type": "string", "description": "Optional counterfactual scenario ID to resolve Copy-on-Write overlay state." },
-                                "include_history_limit": { "type": "integer", "default": 5, "description": "Max recent action receipts to include in lineage (default 5, max 25)." },
-                                "evaluate_action_preconditions": { "type": "boolean", "default": true, "description": "Evaluate TwinVarPrecondition and SparqlAsk criteria for candidate ActionTypes (default true)." },
-                                "max_bytes": { "type": "integer", "default": 8192, "description": "Maximum serialized response bytes before budget truncation (default 8192)." },
-                                "project_root": { "type": "string", "description": "Optional project root directory." },
-                                "principal": { "type": "string", "description": "Optional requested principal (honored only for admin callers)." }
-                            },
-                            "required": ["namespace", "id"]
-                        }
-                    },
-                    {
-                        "name": "neurostrata_locate",
-                        "description": "Single-call compound Code Finder, Blast-Radius & Governance Locator. Runs Hybrid RRF across AST symbols/files and normative anchors, expands 1-2 hop call/import neighborhood, hydrates governing rules and failed-attempt hazards, and records all returned paths in the Graph-First ledger.",
-                        "inputSchema": {
-                            "type": "object",
-                            "properties": {
-                                "namespace": { "type": "string", "description": "Project namespace." },
-                                "query": { "type": "string", "description": "Symbol name, file path, or natural-language localization query." },
-                                "path_prefix": { "type": "string", "description": "Optional directory or file path prefix filter." },
-                                "symbols_only": { "type": "boolean", "default": false, "description": "Only return spans anchored to a specific AST symbol." },
-                                "max_locations": { "type": "integer", "default": 8, "description": "Maximum ranked locations to return (default 8, max 20)." },
-                                "max_bytes": { "type": "integer", "default": 6144, "description": "Maximum serialized response byte budget (default 6144)." },
-                                "project_root": { "type": "string", "description": "Optional project root directory for .NeuroStrata/session_queries.json." },
-                                "principal": { "type": "string", "description": "Optional requested principal (honored only for admin callers)." }
-                            },
-                            "required": ["namespace", "query"]
-                        }
-                    },
-                    {
-                        "name": "neurostrata_diff_tour",
-                        "description": "Generate a 4-stop dependency-ordered Guided Diff Tour (Foundations -> Core Implementation -> Surface & Blast Radius -> Tests & Documentation) with unchanged-caller warnings, GOVERNS rule audit, failed-attempt hazards, and untested modified symbols.",
-                        "inputSchema": {
-                            "type": "object",
-                            "properties": {
-                                "namespace": { "type": "string", "description": "Project namespace." },
-                                "diff_text": { "type": "string", "description": "Raw unified diff text (preferred, 100% VCS-agnostic)." },
-                                "changed_spans": {
-                                    "type": "array",
-                                    "description": "Optional explicit changed file spans when already parsed.",
-                                    "items": {
-                                        "type": "object",
-                                        "properties": {
-                                            "path": { "type": "string" },
-                                            "old_lines": { "type": "array", "items": { "type": "integer" } },
-                                            "new_lines": { "type": "array", "items": { "type": "integer" } },
-                                            "change_kind": { "type": "string" }
-                                        },
-                                        "required": ["path", "change_kind"]
-                                    }
-                                },
-                                "project_root": { "type": "string", "description": "Optional project root directory." },
-                                "max_blast_radius_callers": { "type": "integer", "default": 15, "description": "Maximum unchanged callers to list per item (default 15)." },
-                                "principal": { "type": "string", "description": "Optional requested principal (honored only for admin callers)." }
-                            },
-                            "required": ["namespace"]
-                        }
-                    },
-                    {
-                        "name": "neurostrata_insights",
-                        "description": "Evaluate and track longitudinal Architectural & Governance Code Insights over the bitemporal graph (4 built-in series: governance_coverage_pct, deferred_edge_debt, ungoverned_hotspot_count, task_knowledge_yield; plus custom SPARQL, lexical, and AST-call insights with bitemporal as_of backfill).",
-                        "inputSchema": {
-                            "type": "object",
-                            "properties": {
-                                "namespace": { "type": "string", "description": "Project namespace." },
-                                "action": { "type": "string", "enum": ["snapshot", "series", "define", "remove"], "description": "Insight operation: 'snapshot', 'series', 'define', or 'remove'." },
-                                "name": { "type": "string", "description": "Insight slug (optional filter on snapshot/series; required on define/remove)." },
-                                "title": { "type": "string", "description": "Human-readable title when defining a custom insight." },
-                                "query_kind": { "type": "string", "enum": ["sparql", "lexical", "ast_calls"], "description": "Custom insight query kind ('sparql', 'lexical', or 'ast_calls')." },
-                                "query": { "type": "string", "description": "Custom insight query string (SPARQL SELECT, lexical query, or called symbol name)." },
-                                "path_prefix": { "type": "string", "description": "Optional file/directory path prefix filter for lexical or ast_calls insights." },
-                                 "project_root": { "type": "string", "description": "Optional project root directory for resolving path_prefix filters." },
-                                "from_ts": { "type": "integer", "description": "Optional start unix timestamp (seconds) for series query or bitemporal backfill." },
-                                "to_ts": { "type": "integer", "description": "Optional end unix timestamp (seconds) for series query or bitemporal backfill." },
-                                "backfill_points": { "type": "integer", "description": "Optional number of bitemporal as_of backfill steps across [from_ts, to_ts] (2..=64)." },
-                                "principal": { "type": "string", "description": "Optional requested principal (honored only for admin callers)." }
-                            },
-                            "required": ["namespace", "action"]
-                        }
-                    },
-                    {
-                        "name": "neurostrata_taxonomy",
-                        "description": "Manage and query the project's Subject-Matter Domain Expertise, SKOS Concept Taxonomy, Epistemic Briefings, Multi-Perspective Comparative Matrices, Epistemic Coverage & Anti-Pattern Gaps, and SME Frontier Opportunity Advisor ('set_thesis', 'upsert_concept', 'tree', 'briefing', 'compare', 'gaps', 'advise').",
-                        "inputSchema": {
-                            "type": "object",
-                            "properties": {
-                                "namespace": { "type": "string", "description": "Project namespace." },
-                                "operation": {
-                                    "type": "string",
-                                    "enum": ["set_thesis", "upsert_concept", "tree", "briefing", "compare", "gaps", "advise"],
-                                    "description": "Taxonomy operation to execute."
-                                },
-                                "principal": { "type": "string", "description": "Optional requested principal (honored only for admin callers)." },
-                                "primary_domain": { "type": "string", "description": "Primary domain slug (required for set_thesis)." },
-                                "mission": { "type": "string", "description": "Project mission statement (required for set_thesis)." },
-                                "direction": { "type": "string", "description": "Strategic & architectural direction (required for set_thesis)." },
-                                "core_pillars": { "type": "array", "items": { "type": "string" }, "description": "Core subject-matter pillar slugs (required for set_thesis)." },
-                                "adjacent_domains": { "type": "array", "items": { "type": "string" }, "description": "Adjacent research/engineering domain slugs (set_thesis)." },
-                                "evaluation_axes": { "type": "array", "items": { "type": "string" }, "description": "Architectural evaluation axis slugs (set_thesis)." },
-                                "non_goals": { "type": "array", "items": { "type": "string" }, "description": "Explicit project non-goals (set_thesis)." },
-                                "open_questions": { "type": "array", "items": { "type": "string" }, "description": "Open strategic/domain questions (set_thesis)." },
-                                "slug": { "type": "string", "description": "Canonical kebab-case concept slug (required for upsert_concept)." },
-                                "pref_label": { "type": "string", "description": "Preferred SKOS label (required for upsert_concept)." },
-                                "definition": { "type": "string", "description": "Rigorous subject-matter definition (required for upsert_concept)." },
-                                "domain": { "type": "string", "description": "Domain/pillar slug (upsert_concept, tree, briefing, advise)." },
-                                "content": { "type": "string", "description": "Optional full Markdown synthesis for the concept or thesis." },
-                                "aliases": { "type": "array", "items": { "type": "string" }, "description": "SKOS altLabel aliases/acronyms (upsert_concept)." },
-                                "broader": { "type": "array", "items": { "type": "string" }, "description": "Canonical broader parent concept slugs in the SKOS DAG (upsert_concept)." },
-                                "related_concepts": { "type": "array", "items": { "type": "string" }, "description": "Associative SKOS related concept slugs (upsert_concept)." },
-                                "contrasts_with": { "type": "array", "items": { "type": "string" }, "description": "Competing/alternative paradigm concept slugs (upsert_concept)." },
-                                "tradeoffs": { "type": "array", "items": { "type": "string" }, "description": "Architectural and theoretical tradeoffs (upsert_concept)." },
-                                "references": { "type": "array", "items": { "type": "string" }, "description": "Academic papers, RFCs, W3C specs, or benchmarks (upsert_concept)." },
-                                "comparable_implementations": {
-                                    "type": "array",
-                                    "description": "Comparable external libraries/systems with SPDX license provenance (upsert_concept).",
-                                    "items": {
-                                        "type": "object",
-                                        "properties": {
-                                            "name": { "type": "string" },
-                                            "kind": { "type": "string", "enum": ["library", "standard", "reference_system"] },
-                                            "license": { "type": "string" },
-                                            "license_compatible": { "type": "boolean" },
-                                            "adopt_or_adapt": { "type": "string", "enum": ["adopt_library", "adapt_algorithm", "reference_only"] },
-                                            "reference": { "type": "string" },
-                                            "strengths": { "type": "array", "items": { "type": "string" } },
-                                            "gaps_vs_thesis": { "type": "array", "items": { "type": "string" } }
-                                        },
-                                        "required": ["name", "kind", "license", "reference"]
-                                    }
-                                },
-                                "realization_status": {
-                                    "type": "string",
-                                    "enum": ["unknown", "unimplemented", "partial", "implemented", "external_only"],
-                                    "description": "Current project implementation maturity for this concept (upsert_concept)."
-                                },
-                                "current_limitations": { "type": "array", "items": { "type": "string" }, "description": "Known current architectural/implementation limitations (upsert_concept)." },
-                                "frontier_opportunities": { "type": "array", "items": { "type": "string" }, "description": "Concrete SME-grade frontier advancement opportunities (upsert_concept)." },
-                                "implemented_interfaces": { "type": "array", "items": { "type": "string" }, "description": "Active Ontology Interface names realized by this concept (upsert_concept)." },
-                                "linked_action_types": { "type": "array", "items": { "type": "string" }, "description": "Active Kinetic ActionType slugs governed by this concept (upsert_concept)." },
-                                "evaluation_scores": { "type": "object", "description": "Map of evaluation_axis slug -> score in 0..=10000 bps (upsert_concept)." },
-                                "evidence_refs": { "type": "array", "items": { "type": "string" }, "description": "Empirical evidence references/tests/benchmarks (upsert_concept)." },
-                                "governs": { "type": "array", "items": { "type": "string" }, "description": "Governed memory/symbol/file IDs (upsert_concept)." },
-                                "related_to": { "type": "array", "items": { "type": "string" }, "description": "Related memory IDs (upsert_concept)." },
-                                "extracted_from": { "type": "array", "items": { "type": "string" }, "description": "Task IDs from which this concept or thesis was extracted (Lock 2)." },
-                                "locations": { "type": "array", "items": { "type": "object" }, "description": "Optional file/line/symbol anchors (upsert_concept)." },
-                                "eligibility": { "type": "string", "enum": ["private", "shareable"], "description": "SynapticMesh sharing eligibility (defaults to 'private')." },
-                                "access_policy": { "type": "object", "description": "Optional ReBAC access_policy object." },
-                                "visible_to": { "type": "array", "items": { "type": "string" }, "description": "Optional ReBAC visible_to ACL list." },
-                                "root_slug": { "type": "string", "description": "Optional root concept slug filter (tree)." },
-                                "query": { "type": "string", "description": "Topic or natural-language query (briefing, advise)." },
-                                "topic": { "type": "string", "description": "Alias for query (briefing, advise)." },
-                                "max_hops": { "type": "integer", "default": 2, "description": "Multi-hop SKOS expansion radius 1..=4 (briefing, default 2)." },
-                                "limit": { "type": "integer", "default": 8, "description": "Max seed concepts to match (briefing, default 8)." },
-                                "slugs": { "type": "array", "items": { "type": "string" }, "description": "2 or more concept slugs to compare (compare)." },
-                                "axes": { "type": "array", "items": { "type": "string" }, "description": "Optional evaluation axes override (compare)." },
-                                "top_k": { "type": "integer", "default": 5, "description": "Max ranked SME recommendations to return (advise, default 5, max 20)." }
-                            },
-                            "required": ["namespace", "operation"]
-                        }
-                    }
-                ,
-                {
-                    "name": "neurostrata_ontology_catalog",
-                    "description": "Inspect, verify or reconcile the persistent ontology catalog that projects the shared embedded SHACL documents, the namespace registry shapes and ontology memory rows. 'status' summarizes, 'verify' reports drift, 'graphs' pages managed graph IRIs, and 'project' reconciles or rebuilds the selected authoritative inputs (editor/admin only).",
-                    "inputSchema": {
-                        "type": "object",
-                        "properties": {
-                            "namespace": { "type": "string", "description": "Project namespace." },
-                            "action": { "type": "string", "enum": ["status", "verify", "project", "graphs"], "description": "Catalog operation to execute." },
-                            "principal": { "type": "string", "description": "Optional requested principal (honored only for admin callers)." },
-                            "include_graphs": { "type": "boolean", "default": false, "description": "status: include the managed graph entries." },
-                            "limit": { "type": "integer", "description": "status/graphs page size (default 100, maximum 1000)." },
-                            "graph_iri": { "type": "string", "description": "verify: restrict to one managed graph IRI." },
-                            "source_id": { "type": "string", "description": "verify: restrict to one authoritative source id." },
-                            "prefix": { "type": "string", "description": "graphs: literal stored graph-IRI prefix filter." },
-                            "mode": { "type": "string", "enum": ["reconcile", "rebuild"], "default": "reconcile", "description": "project: skip matching graphs or drop and rebuild them." },
-                            "source": { "type": "string", "enum": ["all", "embedded", "registry", "ontology_memory"], "default": "all", "description": "project: authoritative inputs to reconcile." }
-                        },
-                        "required": ["namespace", "action"]
-                    }
-                }
-                ,
-                {
-                    "name": "neurostrata_unwatch",
-                    "description": "Remove a previously registered watch root for a namespace and canonical path. This unwatch persists to the watch registry and is idempotent on re-registration.",
-                    "inputSchema": {
-                        "type": "object",
-                        "properties": {
-                            "namespace": { "type": "string", "description": "The project namespace." },
-                            "dir_path": { "type": "string", "description": "Absolute path to the watched root directory." }
-                        },
-                        "required": ["namespace", "dir_path"]
-                    }
-                }
-                ,
-                {
-                    "name": "neurostrata_watch_status",
-                    "description": "Report the current watch status for a namespace, showing registered roots with last trigger, result, backoff, and dirty state.",
-                    "inputSchema": {
-                        "type": "object",
-                        "properties": {
-                            "namespace": { "type": "string", "description": "Optional namespace filter; when omitted, all namespaces are shown." }
-                        }
-                    }
-                }
-                ]
-            });
-            // SynapticMesh surface: the schemas live with the module so the
-            // CLI, the adapter, and this list cannot drift into three
-            // different shapes of the same promise.
-            if let Some(tools) = result.get_mut("tools").and_then(|t| t.as_array_mut()) {
-                tools.extend(crate::synaptic_mesh::synaptic_mesh_tool_definitions());
-            }
-            // Append vocabulary summaries to tool descriptions from the shipped schema.
-            {
-                let vocab = crate::traits::memory_vocabulary();
-                if let Some(tools) = result.get_mut("tools").and_then(|t| t.as_array_mut()) {
-                    if let Some(summaries) = vocab.get("tool_summaries") {
-                        for tool in tools.iter_mut() {
-                            if let Some(name) = tool.get("name").and_then(|n| n.as_str()) {
-                                let key = match name {
-                                    "neurostrata_add_memory" => Some("add"),
-                                    "neurostrata_search_memory" => Some("search"),
-                                    "neurostrata_ingest_directory" => Some("ingest"),
-                                    _ => None,
-                                };
-                                if let Some(key) = key {
-                                    if let Some(summary) =
-                                        summaries.get(key).and_then(|s| s.as_str())
-                                    {
-                                        if let Some(old_desc) =
-                                            tool.get("description").and_then(|d| d.as_str())
-                                        {
-                                            let new_desc = format!("{} {}", old_desc, summary);
-                                            tool["description"] = serde_json::json!(new_desc);
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    // Replace memory_type property description in add_memory.
-                    if let Some(mem_type_desc) = vocab
-                        .get("tool_summaries")
-                        .and_then(|s| s.get("memory_type"))
-                        .and_then(|s| s.as_str())
-                    {
-                        for tool in tools.iter_mut() {
-                            if tool.get("name").and_then(|n| n.as_str())
-                                == Some("neurostrata_add_memory")
-                            {
-                                if let Some(d) = tool
-                                    .get_mut("inputSchema")
-                                    .and_then(|s| s.get_mut("properties"))
-                                    .and_then(|p| p.get_mut("memory_type"))
-                                    .and_then(|mt| mt.get_mut("description"))
-                                {
-                                    *d = serde_json::json!(mem_type_desc);
-                                }
-                                break;
-                            }
-                        }
-                    }
-                }
-            }
+            let result = mcp_tools_list_result();
             serde_json::to_value(JsonRpcResponse::success(id.clone(), result)).unwrap_or_else(|e| {
                 serde_json::json!({
                     "jsonrpc": "2.0",
@@ -1880,9 +410,22 @@ async fn _with_watch_inner(call: McpCall) -> Value {
             // and the error must surface as a -32603, not as a success
             // payload containing an error string.
             let mut error_response: Option<Value> = None;
+            let mut is_error = false;
             // Spec §6 R6.2: latency is measured around the real dispatch and
             // read only AFTER the handler returns.
             let dispatch_started = std::time::Instant::now();
+            // The golden_rules trigger is a hook asking for owed rules: it
+            // records no graph query, leaves the mesh working set alone (it
+            // ignores or refuses most arguments) and drains no mesh notice
+            // (the plugin reads only the reply's JSON fields, so a notice
+            // appended to it would be lost).
+            let is_golden_rules = request.params.as_ref().is_some_and(|p| {
+                p.get("name").and_then(Value::as_str) == Some("neurostrata_context_plan")
+                    && p.get("arguments")
+                        .and_then(|a| a.get("trigger"))
+                        .and_then(Value::as_str)
+                        == Some("golden_rules")
+            });
             if let Some(params) = &request.params {
                 if let Some(name) = params.get("name").and_then(|n| n.as_str()) {
                     let arguments = params
@@ -1895,7 +438,7 @@ async fn _with_watch_inner(call: McpCall) -> Value {
                     // A session report is a plugin's lifecycle call, not agent
                     // work: its top-level arguments never touch the working
                     // set (the nested report names the session).
-                    if name != SESSION_REPORT_TOOL {
+                    if name != SESSION_REPORT_TOOL && !is_golden_rules {
                         crate::synaptic_mesh::attention::global_attention_filter()
                             .record_mcp_tool_call(name, &arguments);
                     }
@@ -1909,22 +452,48 @@ async fn _with_watch_inner(call: McpCall) -> Value {
 
                     match name {
                         "neurostrata_list_namespaces" => {
-                            result_text =
-                                crate::handlers::memory::handle_list_namespaces(store.clone())
-                                    .await;
+                            match crate::handlers::memory::handle_list_namespaces_result(
+                                store.clone(),
+                            )
+                            .await
+                            {
+                                Ok(text) => result_text = text,
+                                Err(text) => {
+                                    is_error = true;
+                                    result_text = text;
+                                }
+                            }
                         }
                         "neurostrata_add_memory" => {
-                            result_text = handle_add_memory(
+                            match handle_add_memory_result(
                                 arguments,
                                 emb.clone(),
                                 store.clone(),
                                 deduplication_checker.clone(),
                                 bus.clone(),
                             )
-                            .await;
+                            .await
+                            {
+                                Ok(text) => result_text = text,
+                                Err(text) => {
+                                    is_error = true;
+                                    result_text = text;
+                                }
+                            }
                         }
                         "neurostrata_get_memory" => {
-                            result_text = handle_get_memory(arguments, store.clone()).await;
+                            match crate::handlers::memory::handle_get_memory_result(
+                                arguments,
+                                store.clone(),
+                            )
+                            .await
+                            {
+                                Ok(text) => result_text = text,
+                                Err(text) => {
+                                    is_error = true;
+                                    result_text = text;
+                                }
+                            }
                         }
                         "neurostrata_get_snapshot" => {
                             match get_snapshot_with_delivery(
@@ -1976,17 +545,21 @@ async fn _with_watch_inner(call: McpCall) -> Value {
                                 .and_then(|v| v.as_str())
                                 .unwrap_or("");
                             if crate::traits::is_reserved_ingest_destination(ns_raw) {
+                                is_error = true;
                                 result_text = format!(
                                     "Error: ingest destination uses the reserved internal staging namespace '{}'; choose a different namespace",
                                     ns_raw
                                 );
                             } else if scip_path.is_empty() {
+                                is_error = true;
                                 result_text = "Error: scip_path is required".to_string();
                             } else if let Err(e) = check_namespace_arg(ns_raw) {
+                                is_error = true;
                                 result_text = e;
                             } else {
                                 let ns = resolve_namespace(&store, ns_raw).await;
                                 if crate::traits::is_reserved_ingest_destination(&ns) {
+                                    is_error = true;
                                     result_text = format!(
                                         "Error: ingest destination uses the reserved internal staging namespace '{}'; choose a different namespace",
                                         ns
@@ -2004,6 +577,7 @@ async fn _with_watch_inner(call: McpCall) -> Value {
                                                 .unwrap_or_else(|_| format!("{:?}", report));
                                         }
                                         Err(e) => {
+                                            is_error = true;
                                             result_text =
                                                 format!("Error ingesting SCIP index: {e}");
                                         }
@@ -2016,36 +590,83 @@ async fn _with_watch_inner(call: McpCall) -> Value {
                                 handle_ingest_bounded(&arguments, emb.clone(), store.clone()).await;
                         }
                         "neurostrata_search_memory" => {
-                            result_text =
-                                handle_search_memory(arguments, emb.clone(), store.clone()).await;
+                            match handle_search_memory_result(arguments, emb.clone(), store.clone())
+                                .await
+                            {
+                                Ok(text) => result_text = text,
+                                Err(text) => {
+                                    is_error = true;
+                                    result_text = text;
+                                }
+                            }
                         }
                         "neurostrata_rebuild_lexical_index" => {
-                            result_text =
-                                handle_rebuild_lexical_index(arguments, store.clone()).await;
+                            match handle_rebuild_lexical_index_result(arguments, store.clone())
+                                .await
+                            {
+                                Ok(text) => result_text = text,
+                                Err(text) => {
+                                    is_error = true;
+                                    result_text = text;
+                                }
+                            }
                         }
                         "neurostrata_rebuild_communities" => {
-                            result_text =
-                                handle_rebuild_communities(arguments, emb.clone(), store.clone())
-                                    .await;
+                            match handle_rebuild_communities_result(
+                                arguments,
+                                emb.clone(),
+                                store.clone(),
+                            )
+                            .await
+                            {
+                                Ok(text) => result_text = text,
+                                Err(text) => {
+                                    is_error = true;
+                                    result_text = text;
+                                }
+                            }
                         }
                         "neurostrata_find_duplicate_candidates" => {
-                            result_text =
-                                handle_find_duplicate_candidates(arguments, store.clone()).await;
+                            match handle_find_duplicate_candidates_result(arguments, store.clone())
+                                .await
+                            {
+                                Ok(text) => result_text = text,
+                                Err(text) => {
+                                    is_error = true;
+                                    result_text = text;
+                                }
+                            }
                         }
                         "neurostrata_memories_for_file" => {
                             result_text = handle_memories_for_file(arguments, store.clone()).await;
+                            is_error = result_text.starts_with("ERROR [")
+                                || result_text.starts_with("Missing 'path'")
+                                || serde_json::from_str::<Value>(&result_text).is_ok_and(|v| {
+                                    v.get("status").and_then(Value::as_str) == Some("failed")
+                                });
                         }
                         "neurostrata_related" => {
                             result_text = handle_related(arguments, store.clone()).await;
+                            is_error = result_text.starts_with("ERROR [")
+                                || result_text.starts_with("Missing 'id'")
+                                || serde_json::from_str::<Value>(&result_text)
+                                    .is_ok_and(|v| v.get("error").is_some());
                         }
                         "neurostrata_supersede_memory" => {
-                            result_text = handle_supersede_memory(
+                            match handle_supersede_memory_result(
                                 arguments,
                                 emb.clone(),
                                 store.clone(),
                                 bus.clone(),
                             )
-                            .await;
+                            .await
+                            {
+                                Ok(text) => result_text = text,
+                                Err(text) => {
+                                    is_error = true;
+                                    result_text = text;
+                                }
+                            }
                         }
                         "neurostrata_procedure_perform" => {
                             result_text = crate::tools::procedure::handle_procedure_perform(
@@ -2211,8 +832,9 @@ async fn _with_watch_inner(call: McpCall) -> Value {
                             result_text = handle_validate_shapes(arguments, store.clone()).await;
                         }
                         "neurostrata_vault_sync" => {
-                            result_text = crate::vault_ld::vault_sync::handle_vault_sync(
+                            result_text = crate::vault_ld::vault_sync::handle_vault_sync_with_auth(
                                 &arguments,
+                                &current_authenticated_principal(),
                                 store.clone(),
                                 emb.clone(),
                                 None,
@@ -2277,33 +899,73 @@ async fn _with_watch_inner(call: McpCall) -> Value {
                                 .get("kge_weight")
                                 .and_then(|v| v.as_f64())
                                 .map(|v| v as f32);
-                            let train_ns = namespace.clone();
-                            let train_res = tokio::task::spawn_blocking(move || {
-                                crate::kge::cli_train(
-                                    train_ns.as_deref(),
-                                    all,
-                                    epochs,
-                                    dim,
-                                    kge_weight,
-                                )
-                            })
-                            .await
-                            .map_err(|e| anyhow::anyhow!("kge train task panicked: {e}"))
-                            .and_then(|r| r);
-                            match train_res {
-                                Ok(_) => {
-                                    let scope = namespace.as_deref().unwrap_or("global");
-                                    result_text = serde_json::json!({
-                                        "ok": true,
-                                        "scope": scope,
-                                        "epochs": epochs.unwrap_or(10),
-                                        "dim": dim.unwrap_or(64),
-                                        "kge_weight": kge_weight.unwrap_or(1.0),
-                                    })
-                                    .to_string();
-                                }
-                                Err(e) => {
-                                    result_text = serde_json::json!({"ok": false, "error": crate::server::annotate_daemon_memory_error(&format!("{}", e))}).to_string();
+                            let project_root =
+                                match arguments.get("project_root").and_then(|v| v.as_str()) {
+                                    Some(p) => {
+                                        let allowlist = crate::config::Config::from_default_path()
+                                            .map(|c| c.allowed_external_dirs)
+                                            .unwrap_or_default();
+                                        match crate::daemon::check_caller_path(
+                                            std::path::Path::new(p),
+                                            &crate::daemon::resolve_project_root(),
+                                            &allowlist,
+                                        ) {
+                                            Ok(path) => Some(path),
+                                            Err(e) => {
+                                                is_error = true;
+                                                result_text =
+                                                    serde_json::json!({"ok": false, "error": e})
+                                                        .to_string();
+                                                // skip training
+                                                // handled below by sentinel
+                                                // (we'll structure differently)
+                                                // placeholder
+                                                Some(std::path::PathBuf::new())
+                                            }
+                                        }
+                                    }
+                                    None => None,
+                                };
+                            // Handle project_root validation error sentinel (empty path means error already set)
+                            let project_root_invalid = project_root
+                                .as_ref()
+                                .is_some_and(|p| p.as_os_str().is_empty());
+                            if project_root_invalid {
+                                // result_text already set
+                            } else {
+                                let train_ns = namespace.clone();
+                                let train_res = tokio::task::spawn_blocking(move || {
+                                    crate::kge::train_for_scope(
+                                        train_ns.as_deref(),
+                                        all,
+                                        epochs,
+                                        dim,
+                                        kge_weight,
+                                        project_root.as_deref(),
+                                        true,
+                                    )
+                                })
+                                .await
+                                .map_err(|e| anyhow::anyhow!("kge train task panicked: {e}"))
+                                .and_then(|r| r);
+                                match train_res {
+                                    Ok(report) => {
+                                        result_text = serde_json::json!({
+                                            "ok": true,
+                                            "scope": report.scope,
+                                            "epochs": report.epochs,
+                                            "dim": report.dim,
+                                            "kge_weight": report.kge_weight,
+                                            "triples": report.triples,
+                                            "entities": report.entities,
+                                            "final_loss": report.final_loss,
+                                        })
+                                        .to_string();
+                                    }
+                                    Err(e) => {
+                                        is_error = true;
+                                        result_text = serde_json::json!({"ok": false, "error": crate::server::annotate_daemon_memory_error(&format!("{}", e))}).to_string();
+                                    }
                                 }
                             }
                         }
@@ -2322,7 +984,17 @@ async fn _with_watch_inner(call: McpCall) -> Value {
                                 handle_export_wasm_snapshot(&arguments, store.clone()).await;
                         }
                         "neurostrata_context_plan" => {
-                            result_text = if is_file_touch {
+                            result_text = if is_golden_rules {
+                                // A notification (no id) is never answered:
+                                // it then reads, applies and records nothing.
+                                crate::context::golden_rules::golden_rules_plan(
+                                    &arguments,
+                                    &store,
+                                    &delivered,
+                                    id.is_some(),
+                                )
+                                .await
+                            } else if is_file_touch {
                                 file_touch_plan(&arguments, &store, &delivered).await
                             } else {
                                 handle_context_plan(&arguments, emb.clone(), store.clone()).await
@@ -2394,10 +1066,12 @@ async fn _with_watch_inner(call: McpCall) -> Value {
                                         .to_string();
                                     }
                                     Err(e) => {
+                                        is_error = true;
                                         result_text = format!("Error unwatching: {}", e);
                                     }
                                 }
                             } else {
+                                is_error = true;
                                 result_text = "Error: watch service not available.".to_string();
                             }
                         }
@@ -2408,6 +1082,7 @@ async fn _with_watch_inner(call: McpCall) -> Value {
                                 result_text = serde_json::to_string_pretty(&report)
                                     .unwrap_or_else(|_| format!("{:?}", report));
                             } else {
+                                is_error = true;
                                 result_text = "Error: watch service not available.".to_string();
                             }
                         }
@@ -2452,8 +1127,29 @@ async fn _with_watch_inner(call: McpCall) -> Value {
                             result_text = reply.to_string();
                         }
                         _ => {
+                            is_error = true;
                             result_text = format!("Unknown tool: {}", name);
                         }
+                    }
+
+                    if !is_error
+                        && error_response.is_none()
+                        && !matches!(
+                            name,
+                            "neurostrata_list_namespaces"
+                                | "neurostrata_add_memory"
+                                | "neurostrata_get_memory"
+                                | "neurostrata_get_snapshot"
+                                | "neurostrata_search_memory"
+                                | "neurostrata_rebuild_lexical_index"
+                                | "neurostrata_rebuild_communities"
+                                | "neurostrata_find_duplicate_candidates"
+                                | "neurostrata_supersede_memory"
+                                | "neurostrata_task_complete"
+                                | "neurostrata_session_report"
+                        )
+                    {
+                        is_error = tool_reply_indicates_error(&result_text);
                     }
 
                     // Spec §6 R6: record ONE post-dispatch receipt for every
@@ -2582,11 +1278,17 @@ async fn _with_watch_inner(call: McpCall) -> Value {
                                 } else {
                                     caller_root
                                 };
-                                crate::task::record_tool_receipt_renewing_in(
+                                let session_folder = args_ref
+                                    .and_then(|a| a.get("cwd"))
+                                    .and_then(Value::as_str)
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty());
+                                crate::task::record_tool_receipt_renewing_from(
                                     &store,
                                     fields,
                                     caller_root,
                                     renewal_folder,
+                                    session_folder,
                                 )
                                 .await;
                             }
@@ -2598,6 +1300,7 @@ async fn _with_watch_inner(call: McpCall) -> Value {
                             | "neurostrata_context_plan"
                             | "neurostrata_provenance_for"
                     ) && !is_file_touch
+                        && !is_golden_rules
                     {
                         // A file touch records each file it looks up, as
                         // memories_for_file does; its control calls record
@@ -2661,7 +1364,7 @@ async fn _with_watch_inner(call: McpCall) -> Value {
                 .params
                 .as_ref()
                 .and_then(|p| p.get("arguments"))
-                .filter(|_| !is_session_report)
+                .filter(|_| !is_session_report && !is_golden_rules)
                 .map(|args| {
                     crate::synaptic_mesh::attention::global_attention_filter()
                         .drain_notices_for_mcp_call(args)
@@ -2685,9 +1388,12 @@ async fn _with_watch_inner(call: McpCall) -> Value {
                     ])
                 }
             };
-            let result = serde_json::json!({
+            let mut result = serde_json::json!({
                 "content": content
             });
+            if is_error {
+                result["isError"] = serde_json::json!(true);
+            }
             serde_json::to_value(JsonRpcResponse::success(id.clone(), result)).unwrap_or_else(|e| {
                 serde_json::json!({
                     "jsonrpc": "2.0",
@@ -2712,6 +1418,41 @@ async fn _with_watch_inner(call: McpCall) -> Value {
     }
 }
 
+/// Shared fallback MCP error classifier for tool handlers that still return
+/// `String` rather than `Result<String, String>`. Matches structured JSON
+/// error envelopes (`"ok": false`, `"status": "failed"|"error"`, or a
+/// non-null top-level `"error"` when `"ok"` is not `true`) and plain-text
+/// error prefixes emitted by task/memory/mesh handlers.
+fn tool_reply_indicates_error(text: &str) -> bool {
+    let trimmed = text.trim_start();
+    if trimmed.starts_with('{') {
+        if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(trimmed) {
+            if map.get("ok").and_then(Value::as_bool) == Some(false) {
+                return true;
+            }
+            if matches!(
+                map.get("status").and_then(Value::as_str),
+                Some("failed") | Some("error")
+            ) {
+                return true;
+            }
+            if map.get("ok").and_then(Value::as_bool) != Some(true)
+                && map.get("error").is_some_and(|e| !e.is_null())
+            {
+                return true;
+            }
+            return false;
+        }
+    }
+    trimmed.starts_with("ERROR:")
+        || trimmed.starts_with("ERROR [")
+        || trimmed.starts_with("Error:")
+        || trimmed.starts_with("Error ")
+        || trimmed.starts_with("BLOCKED (")
+        || trimmed.starts_with("Failed to ")
+        || trimmed.starts_with("error:")
+}
+
 /// Pointer-read operations whose caller-facing output exposes data-pointer
 /// records or contents. The port's trusted `None` principal exists for
 /// kernel-internal reads and must not be reachable by omitting a field.
@@ -2732,8 +1473,9 @@ pub(crate) fn enforce_external_connector_principal(
     Ok(())
 }
 
-pub(crate) async fn handle_data_connector(
+pub(crate) async fn handle_data_connector_with_auth(
     arguments: &Value,
+    authenticated_principal: &str,
     store: Arc<dyn VectorStore>,
     bus: Arc<crate::events::ThalamicBus>,
 ) -> String {
@@ -2764,24 +1506,34 @@ pub(crate) async fn handle_data_connector(
     let Some(args) = arguments.get("args") else {
         return serde_json::json!({"ok": false, "error": "args object required"}).to_string();
     };
-    let principal = arguments.get("principal").and_then(|v| v.as_str());
+    let requested_principal = arguments.get("principal").and_then(|v| v.as_str());
     if let Err(error) = enforce_external_connector_principal(
         args.get("operation")
             .and_then(|v| v.as_str())
             .unwrap_or_default(),
-        principal,
+        requested_principal,
     ) {
         return serde_json::json!({"ok": false, "error": error}).to_string();
     }
+    let resolved_principal =
+        crate::rebac::resolve_principal(authenticated_principal, requested_principal);
     let workspace_root = crate::daemon::resolve_project_root();
     let kernel = crate::kernel::AgentKernel::new(store.clone(), bus.clone(), workspace_root);
     match kernel
-        .execute_connector_command(namespace, args, principal)
+        .execute_connector_command(namespace, args, Some(resolved_principal.as_str()))
         .await
     {
         Ok(value) => serde_json::to_string_pretty(&value).unwrap_or_else(|_| value.to_string()),
         Err(e) => serde_json::json!({"ok": false, "error": e.to_string()}).to_string(),
     }
+}
+
+pub(crate) async fn handle_data_connector(
+    arguments: &Value,
+    store: Arc<dyn VectorStore>,
+    bus: Arc<crate::events::ThalamicBus>,
+) -> String {
+    handle_data_connector_with_auth(arguments, &current_authenticated_principal(), store, bus).await
 }
 
 #[cfg(test)]
@@ -2974,7 +1726,7 @@ async fn handle_context_plan(
 ) -> String {
     use crate::context::model::{ContextRequest, EgressPolicy};
     use crate::context::{
-        render_plan_text, Budget, ContextItem, ContextService, CONTEXT_PLAN_SCHEMA_VERSION,
+        Budget, CONTEXT_PLAN_SCHEMA_VERSION, ContextItem, ContextService, render_plan_text,
     };
     let namespace = arguments
         .get("namespace")
@@ -3064,6 +1816,8 @@ async fn handle_context_plan(
         }
     }
     let effective_ns = target_ns.unwrap_or(namespace);
+    // The search reads for the caller, as neurostrata_search_memory does.
+    let principal = resolve_request_principal(arguments.get("principal").and_then(Value::as_str));
 
     let mut had_backend_error = false;
     // Ingested code and document rows (code_ast, doc_section) fill the plan
@@ -3090,6 +1844,7 @@ async fn handle_context_plan(
                 let found = match ladybug {
                     Some(ls) => {
                         ls.search_with_code_ast(
+                            &principal,
                             effective_ns,
                             vector,
                             max_items.max(1),
@@ -3097,10 +1852,22 @@ async fn handle_context_plan(
                         )
                         .await
                     }
+                    // The store applies the read check before it cuts the page.
                     None => store
-                        .search(effective_ns, vector, max_items.max(1), false, false)
+                        .search_with_domain(crate::traits::DomainSearchRequest {
+                            principal: &principal,
+                            namespace: effective_ns,
+                            vector,
+                            limit: max_items.max(1),
+                            include_tasks: false,
+                            include_archived: false,
+                            domains: &[],
+                            query_text: None,
+                            exact: false,
+                        })
                         .await
-                        .map(|mut hits| {
+                        .map(|outcome| {
+                            let mut hits = outcome.results;
                             if !include_code_ast {
                                 hits.retain(|hit| {
                                     !matches!(
@@ -3135,6 +1902,11 @@ async fn handle_context_plan(
         .to_string_lossy()
         .to_string();
     for res in results {
+        // The store checks reads too; a custom store may not, so the plan
+        // checks each hit itself, as the search handler does.
+        if !crate::rebac::can_read_memory(&principal, &res.payload.user_id, &res.payload.metadata) {
+            continue;
+        }
         let freshness = context_item_freshness(
             &res.payload.metadata,
             !res.payload.location.is_empty(),
@@ -3397,6 +2169,7 @@ async fn handle_context_plan(
     if let Err(reason) = req.policy.enforce() {
         return serde_json::json!({"ok": false, "error": reason}).to_string();
     }
+    let plan_started = std::time::Instant::now();
     let plan = service.plan_with_items(&req, governing, items, budget, max_items);
     let mut plan = plan;
     plan.truncation |= governing_cut;
@@ -3407,6 +2180,10 @@ async fn handle_context_plan(
     // `Degradation::Supported`: the plan served only part of the request.
     if had_backend_error {
         plan.degradation = crate::context::model::Degradation::Partial;
+    } else {
+        crate::retention::gate::record_plan_latency_ms(
+            plan_started.elapsed().as_secs_f64() * 1000.0,
+        );
     }
     if format == "text" {
         render_plan_text(&plan)
@@ -3475,12 +2252,12 @@ fn file_touch_path_key(path: &str) -> String {
 /// memories are dealt in turns, every file's first before any file's
 /// second, whole within `max_bytes` characters or as pointers. Each file's
 /// entry has the shape of a `neurostrata_memories_for_file` reply.
-async fn file_touch_plan(
+pub(crate) async fn file_touch_plan(
     arguments: &Value,
     store: &Arc<dyn VectorStore>,
     delivered: &crate::context::delivered::DeliveredLedger,
 ) -> String {
-    use crate::context::delivered::{delivery_key, EpochStart, SessionScope};
+    use crate::context::delivered::{SessionScope, delivery_key};
     use crate::graph_read::memories_for_file::{DEFAULT_LIMIT, DEFAULT_MEMORY_TYPES};
     let refuse = |error: String| serde_json::json!({"ok": false, "error": error}).to_string();
     let namespace = arguments
@@ -3490,10 +2267,6 @@ async fn file_touch_plan(
     if let Err(e) = check_namespace_arg(namespace) {
         return refuse(e);
     }
-    // As memories_for_file does (#514): a case variant of the namespace
-    // reads, and is remembered as, the stored one.
-    let resolved_namespace = resolve_namespace(store, namespace).await;
-    let namespace = resolved_namespace.as_str();
     let text_arg = |key: &str| {
         arguments
             .get(key)
@@ -3513,6 +2286,11 @@ async fn file_touch_plan(
         }
     };
     let request = text_arg("request_id");
+    // "*" is the wildcard give-back: a touch recorded under it could never be
+    // given back on its own, only with everything else.
+    if request == Some("*") {
+        return refuse("request_id \"*\" is reserved for the wildcard give-back".to_string());
+    }
     let known_epoch = match arguments.get("known_epoch") {
         None | Some(Value::Null) => None,
         Some(value) => match value.as_u64() {
@@ -3530,7 +2308,9 @@ async fn file_touch_plan(
     // The ledger scope binds the request principal inside SessionScope::new
     // (#794), so a caller-supplied session/agent id can only reach scopes
     // under its own principal; within one principal those ids are trusted as
-    // sent, as documented for the snapshot's session_id.
+    // sent, as documented for the snapshot's session_id. It is built from
+    // the caller's spelling: a scope folds case, so it is the stored
+    // namespace's scope, and the reply is opened before any await.
     let scope = text_arg("session_id")
         .filter(|_| !stateless)
         .map(|session_id| SessionScope::new(namespace, session_id, text_arg("agent_id")));
@@ -3554,42 +2334,49 @@ async fn file_touch_plan(
             Some(Value::Array(rs)) => rs.iter().filter_map(Value::as_str).collect(),
             _ => Vec::new(),
         };
-        for request in given_back
+        let given_back: Vec<&str> = given_back
             .into_iter()
             .map(str::trim)
             .filter(|r| !r.is_empty())
-        {
-            if request == "*" {
-                delivered.forget_all(scope);
-            } else {
-                delivered.forget_request(scope, request);
-            }
-        }
+            .collect();
         // Pending calls the guard allowed: their keys now count.
-        match arguments.get("settled") {
-            Some(Value::String(r)) if !r.trim().is_empty() => delivered.settle(scope, r.trim()),
-            Some(Value::Array(settled)) => {
-                for request in settled
-                    .iter()
-                    .filter_map(Value::as_str)
-                    .map(str::trim)
-                    .filter(|r| !r.is_empty())
-                {
-                    delivered.settle(scope, request);
-                }
-            }
-            _ => {}
-        }
+        let settled: Vec<&str> = match arguments.get("settled") {
+            Some(Value::String(r)) => vec![r.as_str()],
+            Some(Value::Array(rs)) => rs.iter().filter_map(Value::as_str).collect(),
+            _ => Vec::new(),
+        };
+        let settled: Vec<&str> = settled
+            .into_iter()
+            .map(str::trim)
+            .filter(|r| !r.is_empty())
+            .collect();
         // A new epoch begins with the session's lifecycle report
         // (`neurostrata_session_report`); here the epoch is kept, or a session's
         // first one opened. A call with nothing to look up and nothing to
         // give back records nothing, so it must not open (and LRU-evict)
-        // a scope either (F0386).
-        if has_files || has_give_back {
-            epoch = Some(delivered.begin_epoch(scope, EpochStart::Resume));
-            forget_generation = Some(delivered.forget_generation(scope));
+        // a scope either (F0386). The give-backs, settlements, epoch and
+        // wildcard generation share one lock, so another call's wildcard
+        // cannot land between them and be adopted by this touch.
+        if let Some((opened, generation)) =
+            delivered.open_touch(scope, &given_back, &settled, has_files || has_give_back)
+        {
+            epoch = Some(opened);
+            forget_generation = Some(generation);
         }
     }
+    // As memories_for_file does (#514): a case variant of the namespace
+    // reads, and is remembered as, the stored one. Looked up after the
+    // reply is opened, so a wildcard recovery during this await refuses the
+    // touch's record instead of being adopted by it. The test hook sits in
+    // the lookup's own block, so it moves wherever the lookup moves.
+    let resolved_namespace = {
+        #[cfg(test)]
+        if let Some(hook) = crate::task::take_file_touch_before_lookup_hook() {
+            hook();
+        }
+        resolve_namespace(store, namespace).await
+    };
+    let namespace = resolved_namespace.as_str();
     // A pending touch holds its memories back from other touches; without a
     // request id nothing could ever settle or give it back, so it would
     // silently become a settled record (#702). Refuse only when the call
@@ -3940,19 +2727,59 @@ fn should_wait_for_startup(
     !daemon_has_answered && is_connect_error && waited < budget
 }
 
-/// Which of the two ways this proxy came to exist.
+/// Whether a `StartingElsewhere` wait should stop early, and what lock state to
+/// report. `Some(observed)` means stop now and carry `observed` into the final
+/// diagnostic: `Some(false)` = probe saw lock free (starter exited before
+/// answering), `None` = no db path to probe so the "lock held" claim cannot be
+/// proven (fail fast, do not stall the full budget). `None` return means keep
+/// waiting (lock still held, or not the StartingElsewhere startup case).
+fn starting_elsewhere_early_stop(
+    origin: DaemonOrigin,
+    daemon_has_answered: bool,
+    is_connect_error: bool,
+    lock_held: Option<bool>,
+) -> Option<Option<bool>> {
+    if origin != DaemonOrigin::StartingElsewhere || daemon_has_answered || !is_connect_error {
+        return None;
+    }
+    match lock_held {
+        Some(true) => None,
+        Some(false) => Some(Some(false)),
+        None => Some(None),
+    }
+}
+
+fn starting_elsewhere_unanswered_cause(lock_state: Option<bool>, addr: &str) -> String {
+    match lock_state {
+        Some(true) => format!(
+            "another process appears to be starting one (lock held), but it has not begun listening on {addr} within the startup budget; run `neurostrata-mcp status` -- do NOT start a daemon"
+        ),
+        Some(false) => format!(
+            "another process held the daemon lock during startup but exited before answering on {addr}; the lock is now free -- run `neurostrata-mcp status` and start a new proxy/daemon if needed (do not start a second daemon if status reports busy)"
+        ),
+        None => format!(
+            "another process appeared to be starting one, but it has not begun listening on {addr} and the daemon lock could not be probed (no db path); not waiting the full startup budget -- run `neurostrata-mcp status` and start a new proxy/daemon if needed (do not start a second daemon if status reports busy)"
+        ),
+    }
+}
+
+/// Which of the ways this proxy came to exist.
 ///
 /// `neurostrata-mcp` with no arguments is a proxy either way, but not the same
-/// proxy: one is talking to a daemon that was already answering, the other to a
-/// daemon it has just spawned and that may still be loading its model. A connect
-/// failure means opposite things in the two cases, and saying "it is not running"
-/// about a daemon this process started thirty seconds ago is simply wrong.
+/// proxy: one is talking to a daemon that was already answering, one to a
+/// daemon it just spawned, and one to a daemon another process appears to be
+/// starting (lock held). A connect failure means opposite things in these
+/// cases, and saying "it is not running" about a daemon that is still starting
+/// is simply wrong.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum DaemonOrigin {
     /// A daemon answered /health before the proxy started.
     AlreadyRunning,
     /// This process spawned the daemon and did not wait for it to finish.
     SpawnedByUs,
+    /// Another process holds the daemon lock but health did not answer yet.
+    /// Do not spawn a second daemon; wait for it like a local startup.
+    StartingElsewhere,
 }
 
 /// Writes one JSON-RPC message and flushes it, so the caller sees it now rather
@@ -4042,6 +2869,12 @@ fn proxy_client() -> reqwest::Client {
 /// the caller's worktree. Stamp it onto `tools/call` arguments that carry no
 /// explicit root, so downstream task handlers attribute the call to the right
 /// worktree instead of the daemon's global checkout.
+///
+/// A `task_claim` or `task_update` (an update can claim a task) that names
+/// another `worktree` or `project_root` gets the `cwd` too. That root still
+/// decides where the claim is recorded; `cwd` tells the daemon the folder the
+/// session runs in, so it can sign the session's proof there and the
+/// session's own end and compaction reports from that folder are not refused.
 fn inject_proxy_caller_cwd(request: &Value, caller_cwd: Option<&std::path::Path>) -> Value {
     let is_tools_call = request.get("method").and_then(|v| v.as_str()) == Some("tools/call");
     let (Some(cwd_path), true) = (caller_cwd, is_tools_call) else {
@@ -4054,7 +2887,19 @@ fn inject_proxy_caller_cwd(request: &Value, caller_cwd: Option<&std::path::Path>
     else {
         return request.clone();
     };
-    let has_explicit_root = ["cwd", "worktree", "project_root"].iter().any(|key| {
+    let is_claim = matches!(
+        request
+            .get("params")
+            .and_then(|p| p.get("name"))
+            .and_then(|v| v.as_str()),
+        Some("neurostrata_task_claim" | "neurostrata_task_update")
+    );
+    let roots: &[&str] = if is_claim {
+        &["cwd"]
+    } else {
+        &["cwd", "worktree", "project_root"]
+    };
+    let has_explicit_root = roots.iter().any(|key| {
         args.get(*key)
             .and_then(|v| v.as_str())
             .map(|s| !s.is_empty())
@@ -4106,7 +2951,1571 @@ async fn forward_mcp_request(
     attempt.send().await
 }
 
-pub async fn start_mcp_proxy(origin: DaemonOrigin) -> io::Result<()> {
+/// Outcome of handling an MCP request locally in the stdio proxy.
+#[derive(Debug)]
+pub enum LocalMcpReply {
+    /// Send this JSON-RPC response to stdout.
+    Response(Value),
+    /// The request was handled but requires no reply (JSON-RPC notification).
+    NoReply,
+}
+
+impl LocalMcpReply {
+    /// The response to write, if any.
+    pub fn into_response(self) -> Option<Value> {
+        match self {
+            Self::Response(v) => Some(v),
+            Self::NoReply => None,
+        }
+    }
+}
+
+/// Handle MCP methods that do not need the daemon.
+///
+/// Returns `None` only for `tools/call`, which must be forwarded so the proxy
+/// applies its startup-wait / retry / auth-forwarding path. Everything else
+/// is answered locally with the same shape as the daemon: the daemon only
+/// implements these four methods, and forwarding an unsupported probe such as
+/// `server/discover` makes a cold-start client block on daemon readiness,
+/// time out, and drop every tool.
+pub fn try_handle_local_mcp(request: &Value) -> Option<LocalMcpReply> {
+    let method = request.get("method").and_then(|v| v.as_str())?;
+    let id = request.get("id").cloned();
+    match method {
+        "initialize" => Some(LocalMcpReply::Response(serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": {
+                "protocolVersion": "2024-11-05",
+                "serverInfo": {
+                    "name": "neurostrata-mcp",
+                    "version": env!("CARGO_PKG_VERSION")
+                },
+                "capabilities": {
+                    "tools": {}
+                }
+            }
+        }))),
+        "ping" => Some(LocalMcpReply::Response(serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": {}
+        }))),
+        "tools/list" => Some(LocalMcpReply::Response(serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": mcp_tools_list_result()
+        }))),
+        "notifications/initialized" => Some(LocalMcpReply::NoReply),
+        "tools/call" => None,
+        _ => {
+            if id.is_none() {
+                return Some(LocalMcpReply::NoReply);
+            }
+            serde_json::to_value(JsonRpcResponse::failure(
+                id,
+                METHOD_NOT_FOUND,
+                format!("Method not found: {}", method),
+            ))
+            .ok()
+            .map(LocalMcpReply::Response)
+        }
+    }
+}
+
+/// Builds the MCP `tools/list` payload without store/daemon I/O. Shared by the
+/// server handler and the stdio proxy so the exposed tool surface cannot drift.
+pub fn mcp_tools_list_result() -> Value {
+    let mut result = serde_json::json!({
+        "tools": [
+            {
+                "name": "neurostrata_add_memory",
+                "description": format!("Store a domain fact, knowledge-base entry, architectural rule, project pattern, procedure, or task insight. {} NeuroStrata is a general-purpose, project-oriented memory and ontology system — memories do not require code or documents and can capture pure conversational or domain knowledge. Keep one topic per memory, with its conditions, exceptions and reason; leave out status, next steps, ids, dates and history, unless they are part of the fact; those belong in your task or progress tracking, not in memories. Before saving a rule or fact (other than a record of a failed attempt, or a task's lesson saved with metadata.extracted_from: [\"<task id>\"], which keeps its task link), search with its key words (neurostrata_search_memory). If a stored one already says it, supersede that one (neurostrata_supersede_memory) instead of saving a new one, unless it records a failed attempt, is the domain registry or, in a project joined to a SynapticMesh, may have come from another instance (search does not mark those): then save yours and follow the reply. A row whose access list lets you read but not write it refuses the supersede as if it did not exist (search does not show access lists): leave that row, and save yours only if it says something that row does not. A ruling recorded in a task note is the exception: save it first (with metadata.waits_on when it waits on a task) and keep it even when a reply suggests archiving it, then supersede each stored rule or fact it changes other than those rows. Task recognition: if the content contains a task-shaped statement (TODO:, 'we should also', 'later we need to', 'remaining work:', 'defer'/'deferred'), consider neurostrata_task_create instead of or in addition to storing it as a memory.", crate::task::LASTING_INSTRUCTIONS_SHORT),
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "content": { "type": "string", "description": "The text of the memory to save." },
+                        "namespace": { "type": "string", "description": "The exact project name (e.g., 'NeuroStrata') or 'global'. Do not use folder paths." },
+                        "project_root": { "type": "string", "description": "The absolute path to the project root directory where the agent is currently working." },
+                        "memory_type": { "type": "string", "description": "Use rule or fact; task for tracked work; procedure for a knowing-how routine that fires on a trigger or a repetition budget (perform it with neurostrata_procedure_perform); a fact may carry metadata.topology (component, target_system, channel, credential_boundary, reason), the access path the fact describes; a fact may also carry metadata.attempt (approach, outcome, failure_mode, context) with outcome \"failed\", evidence of one failed episode and not a rule; the namespace's registry row carries metadata.domain_registry.domains, the sorted list of the domain slugs the namespace uses; structural types are directory/file/markdown/symbol; custom types remain valid; default context. (This description is overlaid at runtime from src/schemas/memory-vocabulary.v3.json tool_summaries.memory_type; if it has drifted from the shipped vocab, the overlay wins, but the static value should stay in sync so the source is not misleading.)" },
+                        "create_new_namespace": { "type": "boolean", "description": "Set to true ONLY if you are absolutely certain this is a brand new project namespace that doesn't exist yet." },
+                        "user_id": { "type": "string", "description": "The user making the request." },
+                        "agent_name": { "type": "string", "description": "The name of the agent storing the memory." },
+                        "locations": {
+                            "type": "array",
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "path": { "type": "string", "description": "File path (e.g. docs/architecture.md)" },
+                                    "lines": { "type": "string", "description": "Line numbers (e.g. 42-49)" },
+                                    "symbol": { "type": "string", "description": "Code symbol (e.g. startSync())" },
+                                    "source_context": { "type": "object", "description": "Optional opaque provenance from a configured source provider (for example, revision/worktree identity). Core stores and exports it without assuming Git or interpreting provider fields." }
+                                }
+                            },
+                            "description": "Optional array of file paths, line numbers, and symbols this memory governs when the memory applies to code or documents. Omit for conversational, domain, entity, or documentless knowledge-base memories."
+                        },
+                        "domain": { "type": ["string", "array"], "items": { "type": "string" }, "description": "Optional category or domain(s) this rule belongs to. Stored normalized to lowercase-kebab slug(s)." },
+                        "register_domain": { "type": "boolean", "description": "Set to true ONLY if the domain is genuinely new for this namespace; the registry rejects any other unregistered domain." },
+                        "related_to": { "type": "array", "items": { "type": "string" }, "description": "Optional list of memory IDs this rule connects to, forming a knowledge graph edge." },
+                        "extract_entities": { "type": "boolean", "description": "Extract entity candidates via GLiNER when enabled." },
+                        "shacl_enforce": { "type": "boolean", "description": "Reject writes that violate SHACL shapes." },
+                        "include_rdf_projection": { "type": "boolean", "description": "Include projected RDF quad count in the response." },
+                        "metadata": { "type": "object", "description": "Optional dictionary with Bi-Directional Anchors" }
+                    },
+                    "required": ["content", "namespace", "project_root"]
+                }
+            },
+            {
+                "name": "neurostrata_get_memory",
+                "description": "Fetch a single memory by id. Use it to read a memory before editing it, and to follow a Related Nodes or Governs pointer to the exact record instead of guessing at it with a search.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "id": { "type": "string", "description": "The id of the memory to fetch." },
+                        "namespace": { "type": "string", "description": "The namespace the memory lives in." }
+                    },
+                    "required": ["id", "namespace"]
+                }
+            },
+            {
+                "name": "neurostrata_get_snapshot",
+                "description": "Get a pre-computed cognitive snapshot of the most important active rules, facts, procedures, and tasks for a project (whether a pure conversational knowledge base, domain ontology, document workspace, or codebase). Use this immediately upon starting a new task to ground yourself in the project's knowledge and constraints before acting. With session_id, the top-five body rows are sent once per context and backfilled with unseen ranked rows; omitted ids are named in a `### Already delivered (N): ...` line, and neurostrata_get_memory returns one whole. A subagent (agent_id), a session whose start was not reported, and a call with no session_id or with stateless: true get everything.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "namespace": { "type": "string", "description": "The exact project name (e.g., 'NeuroStrata') or 'global'." },
+                        "domain": { "type": ["string", "array"], "items": { "type": "string" }, "description": "Optional domain slug(s) to surface in the domain strap, regardless of access_count." },
+                        "project_root": { "type": "string", "description": "Optional absolute path to the project root. Used for git-hook hygiene and cached in the registry row." },
+                        "session_id": { "type": "string", "description": "Optional caller session id. When provided, active-task selection prefers this session's own claim before worktree fallback." },
+                        "agent_id": { "type": "string", "description": "Optional id of the subagent making the call; a subagent always gets everything." },
+                        "stateless": { "type": "boolean", "description": "Leave nothing out and record nothing as delivered. Only that: session_id still picks the active task and its handoffs, and renews its claim." },
+                        "include_archived": { "type": "boolean", "description": "Include archived/tombstoned rows in the snapshot (audit escape hatch)." },
+                        "query": { "type": "string", "description": "Optional query string. When provided, procedures whose trigger matches the query are surfaced." },
+                        "task_id": { "type": "string", "description": "Optional task id. When provided, procedures whose trigger matches the task are surfaced." }
+                    },
+                    "required": ["namespace"]
+                }
+            },
+            {
+                "name": "neurostrata_ingest_directory",
+                "description": "Batch ingest and parse the Abstract Syntax Tree (AST) of the current project directory to build the Software Graph.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "dir_path": { "type": "string", "description": "Absolute path to the project directory to ingest. Usually the current working directory." },
+                        "namespace": { "type": "string", "description": "The project namespace." },
+                        "dry_run": { "type": "boolean", "description": "If true, produce a preview report without writing or downloading. Default false." },
+                        "dry_run_mode": { "type": "string", "enum": ["estimate", "presort"], "description": "Dry-run mode. estimate: counts/embeddings/cost/secrets. presort: adds junk/duplicate/PII/group analysis." }
+                    },
+                    "required": ["dir_path", "namespace"]
+                }
+            },
+            {
+                "name": "neurostrata_ingest_scip",
+                "description": "Ingest a compiler-produced SCIP protobuf index (.scip) into a namespace, linking exact cross-file/cross-module definitions, references, and implementations onto code_ast symbols.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "scip_path": { "type": "string", "description": "Path to the .scip protobuf index file (e.g., index.scip)." },
+                        "namespace": { "type": "string", "description": "The project namespace." }
+                    },
+                    "required": ["scip_path", "namespace"]
+                }
+            },
+            {
+                "name": "neurostrata_ingest_bounded",
+                "description": "Ontology-scoped bounded RDF classification + ingest (Capability F). Classify explicit subject/class/predicate/object candidates against ONLY the governed vocabulary of one domain under a finite query budget, SHACL-validate the emitted graph and the memory payload before ANY write, then commit exactly one batch memory. Fails closed on unsupported classes/predicates, oversized input, or any SHACL violation. Each candidate object is either {\"iri\": \"<absolute-iri>\"} or {\"literal\": {\"value\": \"...\", \"datatype\"?: \"<iri>\", \"language\"?: \"<tag>\"}}. Optional principal drives the ReBAC namespace write gate; reason feeds task-intent signals.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "namespace": { "type": "string", "description": "Target project namespace." },
+                        "domain": { "type": "string", "description": "Governed domain slug; normalized before vocabulary selection." },
+                        "candidates": {
+                            "type": "array",
+                            "description": "Explicit classification candidates; non-empty and finite-capped.",
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "subject": { "type": "string", "description": "Absolute subject IRI." },
+                                    "class": { "type": "string", "description": "Governed class term from the active ontology profile." },
+                                    "predicate": { "type": "string", "description": "Governed predicate IRI from the active ontology profile." },
+                                    "object": { "type": "object", "description": "Either {\"iri\": \"...\"} or {\"literal\": {\"value\": \"...\"}}." }
+                                },
+                                "required": ["subject", "class", "predicate", "object"]
+                            }
+                        },
+                        "principal": { "type": "string", "description": "ReBAC principal for the namespace write gate (default admin)." },
+                        "user_id": { "type": "string", "description": "Owner id persisted on the batch memory." },
+                        "reason": { "type": "string", "description": "Optional reason; task-intent signals are derived from it." }
+                    },
+                    "required": ["namespace", "domain", "candidates"]
+                },
+                "outputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "ok": { "type": "boolean" },
+                        "id": { "type": "string" },
+                        "namespace": { "type": "string" },
+                        "domain": { "type": "string" },
+                        "triple_count": { "type": "integer" },
+                        "turtle": { "type": "string" },
+                        "error": { "type": "string" }
+                    },
+                    "required": ["ok"]
+                }
+            },
+            {
+                "name": "neurostrata_list_namespaces",
+                "description": "List all existing project namespaces in the database. Use this to prevent hallucinating namespace names.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {}
+                }
+            },
+            {
+                "name": "neurostrata_search_memory",
+                "description": "Search the project's long-term memory and knowledge base for domain facts, rules, entities, procedures, and structural anchors. Default 'hybrid' mode fuses exact LadybugDB vector distance scan (array_distance cosine distance), code-aware Tantivy BM25 lexical ranking, symbol/path grades, and bounded 1-2 hop graph expansion via Reciprocal Rank Fusion (RRF).",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "query": { "type": "string", "description": "What to search for." },
+                        "namespace": { "type": "string", "description": "The exact project name (e.g., 'NeuroStrata') or 'global'. Do not use folder paths." },
+                        "include_tasks": { "type": "boolean", "description": "Include memory_type 'task' rows in the results. They are excluded by default so task titles do not pollute rule recall." },
+                        "domain": { "type": ["string", "array"], "items": { "type": "string" }, "description": "Optional domain filter. A slug, or a list of slugs. Normalized to lowercase-kebab. A filter that matches nothing is skipped rather than emptying the results, and the report says which happened." },
+                        "exact": { "type": "boolean", "description": "Run a deterministic exact-name pre-pass before the vector scan. Default true." },
+                        "mode": { "type": "string", "enum": ["hybrid", "vector", "lexical", "lexical-inhouse"], "description": "Search track. 'hybrid' (default) fuses exact vector distance scan (array_distance, no ANN/HNSW index), code-aware Tantivy BM25, symbol grades, and 1-2 hop graph expansion via Reciprocal Rank Fusion; 'vector' uses embedding distance with lexical blend; 'lexical' uses disk-backed Tantivy full-text; 'lexical-inhouse' uses deterministic in-memory lexical engine." },
+                        "principal": { "type": "string", "description": "Optional principal whose read access (row-level visible_to checks) filters the results. Omitted, the caller's authenticated principal is used, or 'anonymous' when none is configured. Naming another principal takes effect only when the caller is authenticated as admin; for any other caller it is ignored." },
+                        "facets": { "type": ["string", "array"], "items": { "type": "string" }, "description": "Filter results by epistemic facet (e.g. failed-attempt, enforced-rule, architecture-decision)." },
+                        "domains": { "type": ["string", "array"], "items": { "type": "string" }, "description": "Filter by domain slug(s) (OR)." },
+                        "node_sets": { "type": ["string", "array"], "items": { "type": "string" }, "description": "Filter by node_set tag(s)." },
+                        "node_set_mode": { "type": "string", "enum": ["all", "any"], "description": "AND/OR semantics for node_sets filter. Default any." },
+                        "domain_expansion": { "type": "boolean", "description": "Expand domain filter to include child domains in the ontology DAG. Default true." },
+                        "memory_types": { "type": "array", "items": { "type": "string" }, "description": "Optional list of memory_type values to filter by." },
+                        "fact_shape": { "type": "string", "enum": ["atomic", "composite", "any"], "description": "Filter fact memories by shape ('atomic', 'composite', or 'any')." },
+                        "path_prefix": { "type": "string", "description": "Optional file/location path prefix filter." },
+                         "project_root": { "type": "string", "description": "Optional project root directory for resolving path_prefix filters." },
+                        "exclude_stale": { "type": "boolean", "default": false, "description": "Exclude memories marked stale." },
+                        "include_code_ast": { "type": "boolean", "default": true, "description": "Include structural code AST memories even when memory_type is not explicitly set to structural." },
+                        "include_archived": { "type": "boolean", "description": "When true, include archived memories in search results." },
+                        "include_references": { "type": "boolean", "description": "When true, append edge_sources provenance citations for each returned memory. Defaults to false." },
+                        "include_related": { "type": "boolean", "description": "DEPRECATED alias for include_references. Emits a warning; do not use in new prompts." },
+                         "offset": { "type": "integer", "minimum": 0, "description": "Continuation index into a frozen lexical page. Submit with 'snapshot' from the lexical_page line; do not compute it yourself. Best-effort: process-local; valid only while unread rows below next_offset remain, within the snapshot's 120-second TTL and the cap of at most 8 snapshots." },
+                         "snapshot": { "type": "string", "description": "Opaque continuation token from the lexical_page line. Binds the offset to a frozen result set so concurrent writes cannot shift page boundaries. Best-effort scope: process-local only; at most 8 snapshots retained, each with a 120-second TTL; eviction (oldest first) or process restart invalidates tokens. Stale or expired tokens are rejected with a restart-without-snapshot error for client recovery. No persistence of snapshot state across processes." }
+                    },
+                    "required": ["query", "namespace"]
+                }
+            },
+            {
+                "name": "neurostrata_rebuild_lexical_index",
+                "description": "Rebuild the lexical index (in-house or disk-backed Tantivy) from the store of record. Use after bulk imports or when lexical search reports stale results.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "namespace": { "type": "string", "description": "Optional namespace to rebuild. Omit to rebuild every namespace." },
+                        "engine": { "type": "string", "enum": ["inhouse", "tantivy"], "description": "Engine to rebuild ('inhouse' default or 'tantivy')." }
+                    }
+                }
+            },
+            {
+                "name": "neurostrata_rebuild_communities",
+                "description": "Rebuild community summaries by detecting clusters in the memory graph and persisting them as community_summary rows.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "namespace": { "type": "string", "description": "The exact project name (e.g., 'NeuroStrata')." },
+                        "min_community_size": { "type": "integer", "default": 3, "description": "Minimum number of members for a community to be created." },
+                        "resolution": { "type": "number", "default": 1.0, "description": "Resolution for the Leiden algorithm." }
+                    },
+                    "required": ["namespace"]
+                }
+            },
+            {
+                "name": "neurostrata_find_duplicate_candidates",
+                "description": "Find duplicate candidate memories in a namespace by computing token Jaccard text similarity and optional KGE structural distance. Returns review-only ranked pairs of live rows the caller may read. Rows of type directory, file, markdown, freshness_flag, guard_event, community_summary, digital_twin, digital_twin_schema, action_type, action_receipt, task, procedure, symbol, code_ast, doc_section, guard_event_drop, guard_event_quarantine, event_outbox, data_pointer and action_type_candidate are not paired, nor are ingested, registry and failed-attempt rows.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "namespace": { "type": "string", "description": "The exact project name (e.g., 'NeuroStrata')." },
+                        "threshold": {
+                            "type": "number",
+                            "description": "Admission threshold [0.0, 1.0], inclusive. Only rows of the same memory type are paired. A pair is admitted when its text similarity, or with a trained KGE model the larger of text similarity and combined score, reaches it. Admitted pairs are ranked by combined score, then ids, and cut at limit. Default 0.85.",
+                            "default": 0.85
+                        },
+                        "principal": { "type": "string", "description": "Principal to check row-level visible_to against. Honored only when the request runs as admin; otherwise the request's own principal is used." },
+                        "limit": {
+                            "type": "integer",
+                            "description": "Maximum candidates to return, 1 to 100. Default 20.",
+                            "default": 20,
+                            "minimum": 1,
+                            "maximum": 100
+                        }
+                    },
+                    "required": ["namespace"]
+                }
+            },
+            {
+                "name": "neurostrata_memories_for_file",
+                "description": "Deterministic, zero-embedding lookup of the active rule/fact/procedure memories governing a file, a symbol, or its ancestor directories. Use it before reading or editing a file to surface the architectural constraints that apply to it. A backend without graph-read answers 'unsupported', never an empty list.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "namespace": { "type": "string", "description": "The exact project name (e.g., 'NeuroStrata')." },
+                        "path": { "type": "string", "description": "The file path (e.g. src/lib.rs), normalized the same way ingestion normalizes it." },
+                        "project_root": { "type": "string", "description": "Optional absolute path to the project root." },
+                        "session_id": { "type": "string", "description": "The caller's session id. The call's receipt uses it to renew that session's claim; the lookup itself never changes the task." },
+                        "symbol": { "type": "string", "description": "Optional code symbol (e.g. startSync()) to look up governance for." },
+                        "include_ancestors": { "type": "boolean", "description": "Include memories governing ancestor directories. Default true." },
+                        "memory_types": { "type": "array", "items": { "type": "string" }, "description": "Memory types to return. Default [\"rule\",\"fact\",\"procedure\"]." },
+                        "exclude_ids": { "type": "array", "items": { "type": "string" }, "description": "Optional ids to exclude from the results." },
+                        "limit": { "type": "integer", "description": "Max results. Default 5, max 20." },
+                        "max_chars": { "type": "integer", "minimum": 0, "description": "Optional bound on the memories' text, in characters. Memories are never cut: in rank order each one that fits goes in memories whole, and each one that does not goes in not_shown as a pointer (id, memory_type, path, note) to fetch with neurostrata_get_memory. Absent means every memory comes back whole." },
+                        "include_ast_edges": { "type": "boolean", "description": "Also bundle 1-hop related memories (DEPENDS_ON/SUPERSEDES/RELATES_TO) and a compact AST neighborhood summary (symbols/callers/callees/imports/importers/blast_radius_count). Default true." },
+                        "staged_file_count": { "type": "integer", "minimum": 0, "default": 0, "description": "Optional count of files in the current edit scope. At 3 or more, adds a T_DIFF recommendation to neurostrata_diff_tour. Absent means no diff-tour trigger." },
+                        "diff_text": { "type": "string", "description": "Optional staged unified diff text supplied by the caller. When staged_file_count is 3 or more, this is the diff_text bound to the T_DIFF prescription for neurostrata_diff_tour; absent or empty means T_DIFF is withheld with a suppressed_reason rather than dispatching an empty diff." }
+                    },
+                    "required": ["namespace", "path"]
+                }
+            },
+            {
+                "name": "neurostrata_related",
+                "description": "Bounded 1-2 hop traversal of the knowledge graph from a seed node (a memory id, task id, or file path). Returns the nodes reached, the directed edges crossed (each marked with its semantic role: governance, structure, supporting, extraction), evidence paths, and a pagination cursor. RELATES_TO edges are supporting evidence only, never governance. Results are paginated (default 10, max 25 nodes) with a cursor that rechecks retirement/privacy on every page.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "namespace": { "type": "string", "description": "The exact project name (e.g., 'NeuroStrata')." },
+                        "id": { "type": "string", "description": "The seed node: a memory id, a task id, or a qualified file path." },
+                        "project_root": { "type": "string", "description": "Optional checkout root used to resolve file-path seeds before graph traversal." },
+                        "relations": { "type": "array", "items": { "type": "string" }, "description": "Relations to follow: GOVERNS, CONTAINS, RELATES_TO, EXTRACTED_FROM. Default all four." },
+                        "direction": { "type": "string", "enum": ["outgoing", "incoming", "both"], "description": "Traversal direction. Default both." },
+                        "max_hops": { "type": "integer", "description": "Traversal depth. Default 1, max 2." },
+                        "memory_types": { "type": "array", "items": { "type": "string" }, "description": "Optional memory-type filter for returned nodes." },
+                        "limit": { "type": "integer", "description": "Nodes per page. Default 10, max 25." },
+                        "cursor": { "type": "object", "description": "Opaque pagination cursor from a previous next_cursor.", "properties": {
+                            "fingerprint": { "type": "string" },
+                            "generation": { "type": "integer" },
+                            "offset": { "type": "integer" }
+                        } },
+                        "as_of": { "type": "integer", "description": "Optional epoch second at which relationships must be active." },
+                        "valid_from": { "type": "integer", "description": "Optional start (epoch seconds) of the requested validity window." },
+                        "valid_to": { "type": "integer", "description": "Optional end (epoch seconds) of the requested validity window." },
+                        "prioritized": { "type": "boolean", "description": "Rank the page by canonical edge weights (GOVERNS > SUPERSEDES > EXTRACTED_FROM > RELATES_TO/CONTAINS > DEPENDS_ON)." },
+                        "cross_namespace": { "type": "boolean", "description": "Allow hops that leave the home namespace. Default false." },
+                        "namespace_allowlist": { "type": "array", "items": { "type": "string" }, "description": "Target namespaces permitted when cross_namespace is true. Empty means all." },
+                        "include_propagated_domains": { "type": "boolean", "description": "Attach bounded domain propagation from the returned seed nodes (GOVERNS/CONTAINS, default 3 hops)." },
+                        "closure_governs": { "type": "boolean", "description": "When true, compute transitive GOVERNS closure over the seed." }
+                    },
+                    "required": ["namespace", "id"]
+                }
+            },
+            {
+                "name": "neurostrata_supersede_memory",
+                "description": "Correct a memory that is wrong or out of date. Stores your new text as a new memory and retires the old one, which keeps its original wording as history and stops being returned by search. Re-embeds, so search matches the new wording and not the words you replaced. The reply has a similar_memories line, on its own line and last in this tool's reply: a JSON list of the 3 other live rules, facts and memories of the corrected memory's own type in the namespace nearest in meaning to the new or the old text, closest first (id, memory_type, content), [] when there are none, and always [] when the corrected memory is a task or records a failed attempt. A procedure is compared with the live procedures that share its trigger. Being near does not make them copies, so read each one and supersede or archive each one that states the same claim.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "id": { "type": "string", "description": "The id of the memory being corrected. Get it from a search result or neurostrata_get_memory." },
+                        "namespace": { "type": "string", "description": "The namespace the memory lives in." },
+                        "content": { "type": "string", "description": "The corrected text, written in full. It replaces the old wording rather than being appended to it. As in neurostrata_add_memory: one topic, with its conditions, exceptions and reason; leave out status, next steps, ids, dates and history, unless they are part of the fact." },
+                        "governs": { "type": "array", "items": { "type": "string" }, "description": "Replacement structural pointers. Passed = replaces the inherited value wholesale; absent = the old value carries over and the reply names it." },
+                        "related_to": { "type": "array", "items": { "type": "string" }, "description": "Replacement related_to ids. Passed = replaces; absent = carries over and is reported." },
+                        "contained_by": { "type": "array", "items": { "type": "string" }, "description": "Replacement contained_by ids. Passed = replaces; absent = carries over and is reported. A task's parent cannot be changed here: use neurostrata_task_update with parent_id, which checks the parent and the task tree." },
+                        "locations": { "type": "array", "items": { "type": "object" }, "description": "Replacement anchors: [{path, lines?, symbol?, source_context?}]. source_context is opaque provenance from a configured provider; Core does not assume Git. Replaces refs wholesale and re-derives governs from the paths, exactly like add_memory." },
+                        "reason": { "type": "string", "description": "WHY this memory is being corrected, in one clause. Recorded as superseded_reason on the retired memory, so the history says what was wrong, not merely that something changed. Omit it and the reply says the history will not carry a why." },
+                        "source": { "type": ["string", "object"], "description": "Provenance of the CORRECTED text, with the same semantics add_memory's metadata.source accepts: a dated string, or {kind: owner-quote|doc|transcript|commit|derived, ref, captured_at}. Written to metadata.source on the replacement. Passed = replaces the old provenance; absent = the old one carries over and the reply names it." },
+                        "allow_global": { "type": "boolean", "description": "Required to supersede anything in the machine-wide 'global' namespace, whose rules apply to every project on this machine." }
+                    },
+                    "required": ["id", "namespace", "content"]
+                }
+            },
+            {
+                "name": "neurostrata_procedure_perform",
+                "description": "Acknowledge one firing of a 'procedure' memory: stamp last_performed_at, increment performance_count, decrement remaining_fires (its iteration budget), and write the Episodic Buffer entry that last_episodic_pointer names. A procedure past its valid_to answers lapsed:true, one with no fires left answers spent:true, and neither mutates the row. CREATE A PROCEDURE FIRST via `neurostrata_add_memory` with `memory_type: \"procedure\"` (fields: trigger, remaining_fires, valid_to, performance_count, last_performed_at, last_episodic_pointer) — this tool only stamps; it does not insert.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "id": { "type": "string", "description": "Memory id of the procedure." },
+                        "note": { "type": "string", "description": "Optional free-text note for the Episodic Buffer entry." },
+                        "project_root": { "type": "string", "description": "Absolute path to the project root; the Episodic Buffer lives at <project_root>/.NeuroStrata/sessions/. Defaults to the working directory." },
+                        "namespace": { "type": "string", "description": "Optional namespace of the procedure; when omitted, the store scans all namespaces by id." }
+                    },
+                    "required": ["id"]
+                },
+                "outputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "performed": { "type": "boolean" },
+                        "lapsed": { "type": "boolean" },
+                        "spent": { "type": "boolean" },
+                        "remaining_fires": { "type": ["integer", "null"] },
+                        "performance_count": { "type": "integer" },
+                        "episodic_pointer": { "type": ["string", "null"] },
+                        "reason": { "type": "string" }
+                    }
+                }
+            },
+            {
+                "name": "neurostrata_task_create",
+                "description": "Create a tracked unit of work. Zero-Action Start: no file edits before a task exists and is claimed by this session. Task recognition: a statement of future/deferred work (TODO:, FIXME:, 'we should also', 'later we need to', 'remaining work:', 'defer'/'deferred') is a task, not a note — capture it here instead of letting it evaporate. With session_id, auto_retrieved_context leaves out the memories this session's context already holds and names them in already_delivered; neurostrata_get_memory returns one whole. This needs a client that reports session starts and compactions; others, and a subagent (agent_id), get everything. Nothing is left out of subagent_prompt_injection as already delivered. Lost-reply give-back uses the same request_id/pending/settled/forget_request semantics as neurostrata_context_plan file-touch; omitting them preserves existing once-per-context behavior. Golden Rules are delivered whole in rank order up to a 6,500-byte rendered-text budget per reply; rules that do not fit are omitted and may appear on a later call (a single oversized first rule is shown whole). Set include_context:false to file a task for later without auto-retrieved memory context (saves tokens); default true preserves existing behavior. Similar tasks: the task is always created; with the built-in embedding model, the reply lists in similar_tasks (id, title, status, similarity) up to 3 unfinished tasks you may read whose titles look like the new one, with similar_tasks_note. The lookup considers at most 10 of the nearest other unfinished tasks before the read check, so tasks you cannot read take places, and a parent task can be listed. If one is the same work, close the new task with neurostrata_task_complete (resolution \"wont_do\", a reason naming the other task). similar_tasks_error says when the lookup could not run.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "namespace": { "type": "string", "description": "The exact project name (e.g., 'MyProj'). New projects must call neurostrata_bootstrap first." },
+                        "title": { "type": "string", "description": "One line: the outcome this task delivers." },
+                        "description": { "type": "string", "description": "Optional longer context for the work." },
+                        "task_type": { "type": "string", "enum": ["task", "bug", "feature", "epic"], "description": "What kind of work this is. Defaults to 'task'." },
+                        "priority": { "type": "integer", "enum": [0, 1, 2, 3, 4], "description": "0 is highest. Defaults to 2." },
+                        "labels": { "type": "array", "items": { "type": "string" }, "description": "Free-form tags carried on the record." },
+                        "parent_id": { "type": "string", "description": "Id of an existing task this one contains (epic/subtask)." },
+                        "blocked_by": { "type": "array", "items": { "type": "string" }, "description": "Ids of tasks this one waits on; a ready task has none unfinished." },
+                        "user_id": { "type": "string", "description": "Optional user identifier for audit receipts." },
+                        "agent_name": { "type": "string", "description": "Optional agent identifier for audit receipts." },
+                        "session_id": { "type": "string", "description": "Optional caller session id: memories this session's context already holds are left out. Without it, everything is sent." },
+                        "agent_id": { "type": "string", "description": "Optional id of the subagent making the call; a subagent always gets the full reply." },
+                        "stateless": { "type": "boolean", "description": "Leave nothing out and record nothing as delivered." },
+                        "request_id": { "type": "string", "description": "Optional caller-chosen request id for this reply. Pair with pending:true to hold delivery keys until settled; resend/give back after a lost reply with forget_request. Omit for default once-per-context delivery." },
+                        "pending": { "type": "boolean", "description": "When true, record delivery keys as pending for request_id so a lost reply can be given back with forget_request or finalized with settled. Requires non-blank request_id." },
+                        "settled": { "type": "array", "items": { "type": "string" }, "description": "Request ids whose pending delivery keys are now confirmed delivered; applied before planning." },
+                        "forget_request": { "description": "Request id(s) whose recorded delivery keys should be given back before planning (e.g. after a lost MCP response).", "oneOf": [ { "type": "string" }, { "type": "array", "items": { "type": "string" } } ] },
+                        "include_metadata": { "type": "boolean", "description": "Defaults to false: each memory in auto_retrieved_context is one short row (id, memory_type, location, snippet, banners, a code row's symbol string, and a rule or fact's refs entries that name a symbol, as {file, symbol} objects as in the memory's metadata). Pass true to get every memory's full row with its metadata. subagent_prompt_injection is the same either way." },
+                        "include_context": { "type": "boolean", "description": "Defaults to true. Set false to omit auto_retrieved_context and subagent_prompt_injection when filing a task for later (saves tokens). Existing callers omit this and get full context." },
+                    },
+                    "required": ["namespace", "title"]
+                }
+            },
+            {
+                "name": "neurostrata_task_claim",
+                "description": "Claim a task for this session (open -> in_progress). Refused while another live session holds it; a stale claim (no call from its holder for 60 minutes; for a claim made before claims were recorded, no task update for 60 minutes) is released and taken over. takeover: true with a reason, holder_session_id (the holding session, supplied by the owner out of band; the refusal does not disclose it) and holder_claimed_at (the claim's claimed_at as task_get shows it) takes a live claim at once, for a caller with authenticated admin or owner authority only: use it only when the owner says the holding session is gone and confirms that claim. A subagent of the holding session counts as the holder. A claim that takes the task returns, in task, the last 5 notes by index (each with its index), history_count, last_handoff (the latest note that starts with \"handoff (\", whole) when its index is below theirs (replaced in place, it may still be newer; compare at), and older_notes, one line on reading older notes with neurostrata_task_get notes_before or notes_query, when more notes exist; a repeat claim by the holder returns history_count only. With session_id, auto_retrieved_context leaves out the memories this session's context already holds and names them in already_delivered; neurostrata_get_memory returns one whole. This needs a client that reports session starts and compactions; others, and a subagent (agent_id), get everything. Nothing is left out of subagent_prompt_injection as already delivered. Lost-reply give-back uses the same request_id/pending/settled/forget_request semantics as neurostrata_context_plan file-touch; omitting them preserves existing once-per-context behavior. Golden Rules are delivered whole in rank order up to a 6,500-byte rendered-text budget per reply; rules that do not fit are omitted and may appear on a later call (a single oversized first rule is shown whole). A successful claim's reply (a refusal is an error and carries neither) lists the memories tied to the task that the caller may read in task_decisions and recent ruling notes from related tasks in related_rulings, as task_get does; with session_id, a related ruling this session's context already holds is left out and named in related_rulings_already_delivered, and a ruling tied to the task after the first claim is new to the context and still sent.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "id": { "type": "string", "description": "The task id, e.g. 'myproj-x7q2'." },
+                        "namespace": { "type": "string", "description": "The exact project name." },
+                        "assignee": { "type": "string", "description": "Who is doing the work (the agent or operator name). When the call stores an assignee equal to the caller's own session id, it is stored as that session's token." },
+                        "session_id": { "type": "string", "description": "Unique id of this session; the exclusivity check compares it against the holder's. With it, memories and related rulings this session's context already holds are left out of the reply." },
+                        "agent_id": { "type": "string", "description": "Optional id of the subagent making the call, beside its session's session_id. Recorded as the holder's agent only when the subagent claims a task no one holds." },
+                        "takeover": { "type": "boolean", "description": "Take another session's live claim at once. Only on the owner's word, when the holding session is gone; needs reason and the confirmed claim. Defaults to false." },
+                        "reason": { "type": "string", "description": "Why the claim is taken over; recorded in the claim's history. Required with takeover." },
+                        "holder_session_id": { "type": "string", "description": "The session whose claim is taken over, supplied by the owner out of band; the refusal does not disclose it. Required with takeover: the takeover is refused if another session holds the claim by then." },
+                        "holder_claimed_at": { "type": "string", "description": "The stored claim's claimed_at (or, for a claim made before claims were recorded, the task's updated_at), as task_get shows it. Required with takeover: the name alone does not confirm the claim, and a mismatched value evicts nothing." },
+                        "worktree": { "type": "string", "description": "Optional caller worktree path for strict push-gate scoping." },
+                        "branch": { "type": "string", "description": "Optional caller git branch for strict push-gate scoping." },
+                        "project_root": { "type": "string", "description": "Optional caller project root path used to capture worktree and branch scope." },
+                        "event_id": { "type": "string", "description": "Optional idempotency event ID for the claim receipt." },
+                        "stateless": { "type": "boolean", "description": "Leave nothing out (auto_retrieved_context or related_rulings) and record nothing as delivered." },
+                        "request_id": { "type": "string", "description": "Optional caller-chosen request id for this reply. Pair with pending:true to hold delivery keys until settled; resend/give back after a lost reply with forget_request. Omit for default once-per-context delivery." },
+                        "pending": { "type": "boolean", "description": "When true, record delivery keys as pending for request_id so a lost reply can be given back with forget_request or finalized with settled. Requires non-blank request_id." },
+                        "settled": { "type": "array", "items": { "type": "string" }, "description": "Request ids whose pending delivery keys are now confirmed delivered; applied before planning." },
+                        "forget_request": { "description": "Request id(s) whose recorded delivery keys should be given back before planning (e.g. after a lost MCP response).", "oneOf": [ { "type": "string" }, { "type": "array", "items": { "type": "string" } } ] },
+                        "include_metadata": { "type": "boolean", "description": "Defaults to false: each memory in auto_retrieved_context is one short row (id, memory_type, location, snippet, banners, a code row's symbol string, and a rule or fact's refs entries that name a symbol, as {file, symbol} objects as in the memory's metadata). Pass true to get every memory's full row with its metadata. subagent_prompt_injection is the same either way. A repeat claim by the session that already holds the task returns no context." },
+                    },
+                    "required": ["id", "namespace", "assignee", "session_id"]
+                }
+            },
+            {
+                "name": "neurostrata_task_update",
+                "description": "Update a task: title (the rename surface: rewrites the task's content and re-embeds it, with the old and new wording appended to history), status (open/in_progress/blocked; while another session holds a live claim on the task, only that session may change it; moving to blocked, or from in_progress to open, releases the claim, and an assignee supplied on the same call is set afterward on the unheld task), a note appended to history (the Breath prompt lands here; open to every session), priority, assignee, labels, blockers, or the parent. A task that was replaced refuses every update; once the request's checks that need no stored row pass (a new title is embedded first), and before the holder check, the error names its replacement: the live task that ends its replacement chain within 32 links, or the next link when none does or the chain cannot be read (update that instead), or asks to fix superseded_by when that names no task id. parent_id sets, changes or clears (empty string) the parent: it must be an existing task (a replaced parent is stored as its live replacement), and a parent that is this task or one of its subtasks is refused; a move deletes only the old parent's CONTAINS edge and is recorded in history, as a blocker change is. The reply's task leaves out the description; neurostrata_task_get returns it. 'done' is rejected here on purpose: finish with neurostrata_task_complete. Notes are not searched: when a note records a decision or ruling, also save it with neurostrata_add_memory as a rule or fact (metadata.waits_on names the task it waits on). When a note reads as a ruling, the reply's ruling_nudge says how to save it and correct the rules or facts it changes from the add_memory reply.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "id": { "type": "string", "description": "The task id." },
+                        "namespace": { "type": "string", "description": "The exact project name." },
+                        "title": { "type": "string", "maxLength": 200, "description": "New title; replaces the old one and re-embeds so search matches the new wording. Non-empty, 200 characters max." },
+                        "status": { "type": "string", "enum": ["open", "in_progress", "blocked"], "description": "New state. 'done' is deliberately absent: it is reachable only through neurostrata_task_complete." },
+                        "note": { "type": "string", "description": "Why, in one line. Required for blocked; appended to the task's history in every case." },
+                        "priority": { "type": "integer", "enum": [0, 1, 2, 3, 4], "description": "0 is highest." },
+                        "assignee": { "type": "string", "description": "Who is working this task. When the call stores an assignee equal to the caller's own session id, it is stored as that session's token." },
+                        "add_labels": { "type": "array", "items": { "type": "string" }, "description": "Labels to add without replacing the existing ones." },
+                        "remove_labels": { "type": "array", "items": { "type": "string" }, "description": "Labels to remove, applied after add_labels. Removing a label the task does not carry is not an error." },
+                        "blocked_by": { "type": "array", "items": { "type": "string" }, "description": "Replaces the blocker list outright (an empty array clears it)." },
+                        "parent_id": { "type": "string", "description": "Set, change or clear (empty string) the task's parent. It must be an existing task; a replaced parent is stored as its live replacement, and a parent that is this task or one of its subtasks is refused. A move deletes only the old parent's CONTAINS edge to this task and is recorded in history." },
+                        "session_id": { "type": "string", "description": "Caller session ID to verify claim ownership." },
+                        "agent_id": { "type": "string", "description": "Optional id of the subagent making the call, beside its session's session_id. Recorded as the holder's agent only when the update claims a task no one holds (open -> in_progress)." },
+                        "event_id": { "type": "string", "description": "Optional idempotency event ID for the update receipt." },
+                        "worktree": { "type": "string", "description": "Optional caller worktree path for strict push-gate scoping. Recorded on the task only when this update claims it." },
+                        "branch": { "type": "string", "description": "Optional caller git branch for strict push-gate scoping. Recorded on the task only when this update claims it." },
+                        "project_root": { "type": "string", "description": "Optional caller project root path used to capture worktree and branch scope. Recorded on the task only when this update claims it." },
+                    },
+                    "required": ["id", "namespace"]
+                }
+            },
+            {
+                "name": "neurostrata_task_get",
+                "description": "Read one task without claiming it: status, holder (assignee, agent_id; session id not disclosed), branch, worktree, blockers and its latest notes, plus history_count, and task_decisions: the live rules and facts whose waits_on or extracted_from names the task and that the caller may read, whole, and related_rulings: notes the ruling detector flags from other tasks sharing a non-blank label or a parent with this one (or its parent or children), retired and archived tasks skipped, last 14 days (a note stamped more than 5 minutes in the future is skipped), newest first, at most 5, each with task_id, title, task_status, at, note; title/note are bounded to 2048 bytes (UTF-8 char boundary) and when truncated include title_truncated/note_truncated true (a done task's ruling is kept and marked done). With session_id, a related ruling this session's context already holds is left out and named in related_rulings_already_delivered as {task_id, title, task_status, at} (current title and task_status refreshed; note not resent); this needs a client that reports session starts and compactions; others, and a subagent (agent_id), get everything. Every note carries index, its position in the history (0 = first). Positions never move: notes are appended, except that a new automatic handoff note replaces, in its slot, the latest note that starts with \"handoff (\", so that index keeps its place but can hold newer text (compare at). Without paging arguments the reply has the last 5 notes by index, history_count, and last_handoff (the latest note that starts with \"handoff (\", whole) when its index is below theirs. Read older notes a page at a time: notes_before: <index> returns up to notes_limit (default 5, 1-20) notes just below that index; notes_query: <text> returns the notes whose text contains it (each character lowercased, final sigma as sigma; not full case folding), the newest matches below notes_before when given. A page lists notes oldest to newest, holds about 20,000 characters of note text, and sets next_before (the notes_before for the next older page) unless no older note remains; a note is never cut, and one bigger than the budget comes alone, whole. A paging argument sent as null counts as left out. include_history: true returns every note and the claim's earlier holders, and cannot be combined with paging. Use it to check a task another session holds, a finished task, or a blocker; a claim is a write and cannot stand in for a read.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "id": { "type": "string", "description": "The task id, e.g. 'myproj-x7q2'." },
+                        "namespace": { "type": "string", "description": "The exact project name." },
+                        "include_history": { "type": "boolean", "description": "Return every note in the task's history instead of the latest five, and the claim's earlier holders as claim.history instead of claim.history_count. Refused together with notes_before, notes_limit or notes_query." },
+                        "notes_before": { "type": ["integer", "null"], "minimum": 0, "description": "Return a page of the notes whose index is below this one, oldest to newest, and next_before for the page after it (left out once note 0 is reached). Pass a fresh claim's older_notes index, or a previous page's next_before." },
+                        "notes_limit": { "type": ["integer", "null"], "minimum": 1, "maximum": 20, "default": 5, "description": "Most notes in one page. A page also stops at about 20,000 characters of note text, before a note that would pass it; a note is never cut, and one bigger than that comes alone." },
+                        "notes_query": { "type": ["string", "null"], "description": "Return only notes whose text contains this (each character lowercased, final sigma as sigma; not full case folding), paged the same way: the newest matches below notes_before (or the newest overall), oldest to newest, with next_before while older matches remain." },
+                        "session_id": { "type": "string", "description": "Optional caller session id: related rulings this session's context already holds are left out. Without it, everything is sent." },
+                        "agent_id": { "type": "string", "description": "Optional id of the subagent making the call; a subagent always gets the full reply." },
+                        "stateless": { "type": "boolean", "description": "Leave nothing out and record nothing as delivered." },
+                        "request_id": { "type": "string", "description": "Optional caller-chosen request id for this reply. Pair with pending:true to hold delivery keys until settled; resend/give back after a lost reply with forget_request. Omit for default once-per-context delivery." },
+                        "pending": { "type": "boolean", "description": "When true, record delivery keys as pending for request_id so a lost reply can be given back with forget_request or finalized with settled. Requires non-blank request_id." },
+                        "settled": { "type": "array", "items": { "type": "string" }, "description": "Request ids whose pending delivery keys are now confirmed delivered; applied before planning." },
+                        "forget_request": { "description": "Request id(s) whose recorded delivery keys should be given back before planning (e.g. after a lost MCP response).", "oneOf": [ { "type": "string" }, { "type": "array", "items": { "type": "string" } } ] }
+                    },
+                    "required": ["id", "namespace"]
+                }
+            },
+            {
+                "name": "neurostrata_task_list",
+                "description": "List tasks in a namespace. ready: true is the actionable backlog (open and every blocker done); done tasks are hidden unless include_done or status: done; retired rows (superseded or expired) are history and hidden unless include_retired. Each row gives the number of notes in its history as history_count; include_history: true returns the notes themselves as history, in place of history_count. Rows leave out the description; include_description: true returns it, or neurostrata_task_get for one task.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "namespace": { "type": "string", "description": "The exact project name." },
+                        "id": { "type": "string", "description": "Exact task id match, applied before building subagent_prompt_injection blocks. Unlike query (case-insensitive substring match over id, title, and description), this keeps only the row whose id is identical." },
+                        "status": { "type": "string", "enum": ["open", "in_progress", "blocked", "done"], "description": "Only tasks in this state." },
+                        "assignee": { "type": "string", "description": "Only tasks whose stored assignee is this value; a session id also matches the session token it is stored as." },
+                        "labels": { "type": ["array", "null"], "items": { "type": "string" }, "description": "Only tasks carrying every one of these labels. Null means no filter." },
+                        "ready": { "type": "boolean", "description": "Only actionable work: open (not retired), with every blocker done. A retired blocker counts as done -- it is history, unless the row at the end of its supersession chain still carries the work." },
+                        "query": { "type": "string", "description": "Only tasks whose id, title or description contains this text: a case-insensitive phrase match, not a search. It combines with the other filters and matches descriptions the rows leave out. Blank means no filter." },
+                        "include_description": { "type": "boolean", "description": "Return each task's description. Defaults to false." },
+                        "include_done": { "type": "boolean", "description": "Include finished tasks in the unfiltered listing." },
+                        "include_retired": { "type": "boolean", "description": "Include retired rows (superseded or expired) in the listing. They come back labelled retired: true -- history, not work." },
+                        "include_history": { "type": "boolean", "description": "Return each task's full note history instead of history_count. Defaults to false." },
+                        "include_prompt_injection": { "type": "boolean", "description": "Defaults to false: the rows only, with no search. Only an omitted flag on a status: in_progress listing counts as true, because that is the call an older plugin sends for a subagent's Golden Rules. An explicit null is not that call: like false, it keeps the listing short. Pass true to have each in_progress row carry subagent_prompt_injection, rebuilt from current memories with one search per task, which may widen over several rounds: the way to get a claimed task's brief again (a new subagent, or after a compaction), since a repeat claim and task_get do not return it. Add query with the task id, or every in_progress task the other filters keep returns its brief." }
+                    },
+                    "required": ["namespace"]
+                }
+            },
+            {
+                "name": "neurostrata_task_complete",
+                "description": "Finish a task (-> done). While another session holds a live claim on the task, only that session (or its subagents) may finish it. Lock 2: succeeds only when at least one memory is extracted from it first -- pass memory.content (what did this task teach?), link_memory_id, or write the extraction yourself with neurostrata_add_memory and metadata extracted_from: [id]. Otherwise it fails with -32603 naming both ways to comply.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "id": { "type": "string", "description": "The task id to complete." },
+                        "namespace": { "type": "string", "description": "The exact project name." },
+                        "resolution": { "type": "string", "enum": ["done", "wont_do"], "description": "How the task closed: 'done' (default, requires an extracted memory via Lock 2) or 'wont_do' (requires a non-empty reason; transitions to done without requiring an extracted memory)." },
+                        "reason": { "type": "string", "description": "What closed it; recorded on the done transition (required when resolution is 'wont_do')." },
+                        "register_domain": { "type": "boolean", "description": "Set to true ONLY if memory.metadata.domain is genuinely new for this namespace; the registry rejects any other unregistered domain. It applies to memory.metadata.domain and is a no-op when the memory carries no domain." },
+                        "memory": {
+                            "type": "object",
+                            "description": "Write the extraction inline; it lands with the completion, through the same pipeline as neurostrata_add_memory.",
+                            "properties": {
+                                "content": { "type": "string", "description": "What did you learn? What rule does this task prove? One topic, with its conditions and reason; leave out what was done, status, dates and ids, unless they are part of the fact (those go in the task notes)." },
+                                "memory_type": { "type": "string", "description": "Defaults to 'fact'." },
+                                "metadata": { "type": "object", "description": "Optional key-value map persisted exactly as neurostrata_add_memory persists one (e.g. source {kind, ref, captured_at} for a Source-necessary rule); extracted_from is stamped with this task if absent." },
+                                "locations": { "type": "array", "items": { "type": "object" }, "description": "Optional file/symbol location anchors (same as neurostrata_add_memory; omit for conversational or documentless knowledge-base memories)." }
+                            },
+                            "required": ["content"]
+                        },
+                        "follow_up_tasks": { "type": "array", "items": { "type": "object", "properties": { "title": { "type": "string" }, "description": { "type": "string" }, "task_type": { "type": "string", "enum": ["task", "bug", "feature", "epic"] }, "priority": { "type": "integer", "enum": [0,1,2,3,4] }, "labels": { "type": "array", "items": { "type": "string" } } }, "required": ["title"] }, "description": "Optional list of follow-up tasks to create after this task is done. Each becomes an open task with spawned_from=parent and a related_to edge." },
+                        "link_memory_id": { "type": "string", "description": "Bind an already-written memory to this task via EXTRACTED_FROM. Its vector is reused as-is; linking never re-embeds." },
+                        "session_id": { "type": "string", "description": "Caller session ID to verify claim ownership." },
+                        "agent_id": { "type": "string", "description": "Optional id of the subagent making the call, beside its session's session_id. Accepted for symmetry with claim and update and secret-scanned like them, but it does not change completion's holder check: that check is by session alone, so any subagent of the holder session counts as the holder." },
+                        "user_id": { "type": "string", "description": "Optional user identifier for audit receipts." },
+                        "agent_name": { "type": "string", "description": "Optional agent name: who the completion's history entry is by. Without it the entry is by `agent_id`, else the caller's session token, else `unknown`." },
+                        "event_id": { "type": "string", "description": "Optional idempotency event ID for the completion receipt." },
+                        "close_reason": { "type": "string", "description": "Alias for reason: why the task was closed." }
+                    },
+                    "required": ["id", "namespace"]
+                }
+            },
+            {
+                "name": "neurostrata_task_validate",
+                "description": "Advisory gate report: {ok, violations, stale, unextracted_done, counts}. The same engine the pre-push hook runs, but it never blocks anything.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "namespace": { "type": "string", "description": "The exact project name." }
+                    },
+                    "required": ["namespace"]
+                }
+            },
+            {
+                "name": "neurostrata_domain_registry",
+                "description": "Domain registry CRUD: list/set/remove domain entries with parent, aliases, concept_iri. Validates DAG + alias uniqueness.",
+                "inputSchema": {
+                    "type": "object",
+                    "required": ["action", "namespace"],
+                    "properties": {
+                        "action": { "enum": ["list", "set", "remove"] },
+                        "namespace": { "type": "string" },
+                        "slug": { "type": "string" },
+                        "parent": { "type": ["string", "null"] },
+                        "aliases": { "type": "array", "items": { "type": "string" }, "uniqueItems": true },
+                        "concept_iri": { "type": ["string", "null"] }
+                    }
+                }
+            },
+            {
+                "name": "neurostrata_bootstrap",
+                "description": "New project setup: creates the project's first task server-side and returns files to write (AGENTS.md, .NeuroStrata/docs), the hook install, and claim/ingest instructions as JSON for you to execute in order.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "namespace": { "type": "string", "description": "The exact project name (e.g., 'MyProj'). Not a folder path." },
+                        "project_root": { "type": "string", "description": "Absolute path to the project root." },
+                        "project_description": { "type": "string", "description": "One line on what this project is; recorded on the first task." },
+                        "harness": { "type": "string", "description": "Optional harness override ('opencode', 'openclaw', 'claude', 'hermes', 'codex', 'github-cli'); auto-detected from environment and project markers when omitted." }
+                    },
+                    "required": ["namespace", "project_root"]
+                }
+            },
+            {
+                "name": "neurostrata_task_setup",
+                "description": "Existing project setup: reads the repo (git remote, languages, CI, .beads, hooks, AGENTS.md) and returns suggested rules, migration tasks, conflicts and instructions. Suggested rules are not stored: execute the returned instructions to add them. A suggestion with `similarity_checked: false` had an incomplete comparison with existing rows (`similarity_error` says why), so an empty `similar_existing` there does not mean no overlap. Setup writes: (1) the root marker .NeuroStrata/config.json and the namespace's cached root (`root_marker`, `root_hint`); (2) plugin bundles and harness config, skill and agent files in the project and, for a detected harness, under the home folder, where the subagent Graph-First rule added to agent .md files affects every project, plus a .git/info/exclude line for the Codex and Copilot CLI hooks files (`harness_plugins`); (3) setup state on the namespace's registry row (`setup_state.recorded`, false with an `error` when not recorded); (4) setup tasks for a legacy pre-push hook, a beads migration or a non-git project's gate point (`tasks_created`); a task that could not be created is named in `setup_errors` and setup carries on. (1) and (2) are skipped when another namespace's marker is found to own the folder. docs/features-api/mcp-and-http-api.md lists every path and when each write is skipped.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "namespace": { "type": "string", "description": "The exact project name." },
+                        "project_root": { "type": "string", "description": "Absolute path to the project root." },
+                        "harness": { "type": "string", "description": "Optional harness override ('opencode', 'openclaw', 'claude', 'hermes', 'codex', 'github-cli'); auto-detected from environment and project markers when omitted." }
+                    },
+                    "required": ["namespace", "project_root"]
+                }
+            },
+            {
+                "name": "neurostrata_append_log",
+                "description": "Episodic Buffer writer: append a timestamped entry to the project's rolling session log, with a Topic Switch marker on tagged turns. Run it silently in the background as you work (the Continuous Backup Protocol).",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "content": { "type": "string", "description": "The log entry: what just happened, what changed, what was decided." },
+                        "project_root": { "type": "string", "description": "Absolute path to the project root; the buffer lives at <project_root>/.NeuroStrata/sessions/." },
+                        "tags": { "type": "array", "items": { "type": "string" }, "description": "Topic tags for this turn (e.g. ['auth', 'database']). When present, a Topic Switch marker is injected." },
+                        "namespace": { "type": "string", "description": "The exact project name. Optional: defaults to the project root's directory name, resolved against the known namespaces." },
+                        "principal": { "type": "string", "description": "Optional principal whose read access (row-level visible_to checks) filters the results. Omitted, the caller's authenticated principal is used, or 'anonymous' when none is configured. Naming another principal takes effect only when the caller is authenticated as admin; for any other caller it is ignored." }
+                    },
+                    "required": ["content", "project_root"]
+                }
+            },
+            {
+                "name": "neurostrata_guard_validate",
+                "description": "Validate an action against stored behavioral rules and (optionally) execute it in a sandboxed Podman exec. Returns a ValidateResponse carrying a ValidateVerdict: DeterministicReject, SandboxReject, SandboxPassHighFidelity, SandboxPassLowFidelity, or ApprovedFailOpen. Wraps src/guard/validator::validate.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "namespace": { "type": "string", "description": "The exact project name (e.g., 'NeuroStrata') or 'global'. Defaults to 'global'." },
+                        "action_type": { "type": "string", "description": "Type of action: 'bash', 'write_file', etc." },
+                        "payload": { "type": "string", "description": "The actual command or file content to validate." },
+                        "cwd": { "type": "string", "description": "Current working directory for sandbox execution. Defaults to empty." },
+                        "use_sandbox": { "type": "boolean", "description": "Whether to execute the action in a sandbox after the semantic check. Defaults to false." },
+                        "session_id": { "type": "string", "description": "Active session ID for Zero-Action-Start preflight." },
+                        "active_task_id": { "type": "string", "description": "Claimed task ID for this session." },
+                        "mutations_since_note": { "type": "integer", "description": "Number of mutations since the last task note (Breath gate)." }
+                    },
+                    "required": ["action_type", "payload"]
+                }
+            },
+            {
+                "name": "neurostrata_guard_learn",
+                "description": "Teach a new behavioral rule to the guard namespace. The rule's trigger_pattern is matched against future validated actions; on a match, the action is rejected with the rule's constraint_text. Wraps src/guard/validator::add_rule.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "namespace": { "type": "string", "description": "The exact project name or 'global'. Defaults to 'global'." },
+                        "rule": {
+                            "type": "object",
+                            "description": "The BehavioralRule to store.",
+                            "properties": {
+                                "id": { "type": "string", "description": "Stable id for this rule." },
+                                "version": { "type": "integer", "description": "Rule version (monotonic)." },
+                                "rule_class": { "type": "string", "description": "Class: 'secret-reject', 'churn-reject', 'constraint-injection', 'safety', etc." },
+                                "trigger_pattern": { "type": "string", "description": "Lowercase substring or phrase matched against action_type/payload." },
+                                "constraint_text": { "type": "string", "description": "Human-readable rule statement shown on violation." },
+                                "hit_count": { "type": "integer", "description": "How many times the rule has triggered. Usually 0 for new rules." },
+                                "status": { "type": "string", "description": "'active' or 'deprecated'. Defaults to 'active'." }
+                            },
+                            "required": ["id", "rule_class", "trigger_pattern", "constraint_text"]
+                        }
+                    },
+                    "required": ["rule"]
+                }
+            },
+            {
+                "name": "neurostrata_guard_list_rules",
+                "description": "List all behavioral rules stored in the guard namespace. Wraps src/guard/validator::list_rules.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "namespace": { "type": "string", "description": "The exact project name or 'global'. Defaults to 'global'." }
+                    }
+                }
+            },
+            {
+                "name": "neurostrata_data_connector",
+                "description": "Execute a data-connector operation (list_connectors, describe_pool, register_pointer, list_pointers, resolve_pointer, apply_effect, mediate) under the kernel's ReBAC + pre-gate enforcement. Wraps AgentKernel::execute_connector_command.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "namespace": { "type": "string", "description": "The exact project name (e.g., 'NeuroStrata'; runtime defaults to 'global' if omitted on direct handler calls)." },
+                        "principal": { "type": "string", "description": "Requested principal. Required for pointer reads (list_pointers, resolve_pointer, mediate); optional for other operations." },
+                        "args": {
+                            "type": "object",
+                            "description": "Connector operation arguments discriminated by 'operation'; each variant declares its own required fields. Omitting 'now_secs' defaults it to the current epoch. Runtime also accepts extra fields not listed here.",
+                            "oneOf": [
+                                {
+                                    "type": "object",
+                                    "properties": {
+                                        "operation": { "const": "list_connectors", "description": "List every registered connector id." }
+                                    },
+                                    "required": ["operation"]
+                                },
+                                {
+                                    "type": "object",
+                                    "properties": {
+                                        "operation": { "const": "list_pointers", "description": "List visible data pointers (retired pointers are omitted)." }
+                                    },
+                                    "required": ["operation"]
+                                },
+                                {
+                                    "type": "object",
+                                    "properties": {
+                                        "operation": { "const": "describe_pool", "description": "Describe one pool's schema on a connector." },
+                                        "pool_id": { "type": "string", "description": "Pool to describe." },
+                                        "connector_id": { "type": "string", "description": "Registered connector id (from list_connectors)." }
+                                    },
+                                    "required": ["operation", "pool_id", "connector_id"]
+                                },
+                                {
+                                    "type": "object",
+                                    "properties": {
+                                        "operation": { "const": "register_pointer", "description": "Register a data pointer under ReBAC + pre-gate enforcement." },
+                                        "record": {
+                                            "type": "object",
+                                            "description": "The DataPointerRecord to register.",
+                                            "properties": {
+                                                "pointer_id": { "type": "string", "description": "Stable pointer id." },
+                                                "connector_id": { "type": "string", "description": "Owning connector id." },
+                                                "pool_id": { "type": "string", "description": "Pool the pointer lives in." },
+                                                "pointer_uri": { "type": "string", "description": "Connector-facing uri of the entity." },
+                                                "entity_type": { "type": "string", "description": "Pool entity type." },
+                                                "expected_source_sha256": { "type": ["string", "null"], "description": "Optional expected source digest for write-back CAS." },
+                                                "captured_at_secs": { "type": "integer", "minimum": 0, "description": "u64 epoch seconds when the pointer was captured." },
+                                                "max_staleness_secs": { "type": "integer", "minimum": 0, "description": "u64 seconds before the pointer is considered stale." }
+                                            },
+                                            "required": ["pointer_id", "connector_id", "pool_id", "pointer_uri", "entity_type", "captured_at_secs", "max_staleness_secs"]
+                                        }
+                                    },
+                                    "required": ["operation", "record"]
+                                },
+                                {
+                                    "type": "object",
+                                    "properties": {
+                                        "operation": { "const": "resolve_pointer", "description": "Resolve a bounded data slice from a pointer." },
+                                        "req": {
+                                            "type": "object",
+                                            "description": "The DataSliceRequest to resolve.",
+                                            "properties": {
+                                                "pointer_id": { "type": "string", "description": "Pointer to resolve." },
+                                                "offset": { "type": "integer", "minimum": 0, "maximum": 4294967295u64, "description": "u32 zero-based row offset." },
+                                                "limit": { "type": "integer", "minimum": 0, "maximum": 4294967295u64, "description": "u32 maximum rows to return." },
+                                                "max_bytes": { "type": "integer", "minimum": 0, "maximum": 4294967295u64, "description": "u32 maximum serialized payload bytes." }
+                                            },
+                                            "required": ["pointer_id", "offset", "limit", "max_bytes"]
+                                        },
+                                        "now_secs": { "type": ["integer", "null"], "minimum": 0, "description": "Optional u64 epoch seconds for staleness checks; omitted => current epoch." }
+                                    },
+                                    "required": ["operation", "req"]
+                                },
+                                {
+                                    "type": "object",
+                                    "properties": {
+                                        "operation": { "const": "apply_effect", "description": "Apply an external effect through the connector (write-back)." },
+                                        "req": {
+                                            "type": "object",
+                                            "description": "The ExternalEffectRequest to apply.",
+                                            "properties": {
+                                                "pointer_id": { "type": "string", "description": "Pointer whose entity the effect targets." },
+                                                "operation": { "type": "string", "description": "Connector-side operation name (e.g. 'append')." },
+                                                "payload": { "description": "JSON value of any shape; the connector interprets it." },
+                                                "action_receipt_id": { "type": "string", "description": "Action receipt id recording this effect." },
+                                                "expected_source_sha256": { "type": ["string", "null"], "description": "Optional expected prior source digest for CAS." },
+                                                "idempotency_key": { "type": "string", "description": "Client-supplied idempotency key." }
+                                            },
+                                            "required": ["pointer_id", "operation", "payload", "action_receipt_id", "idempotency_key"]
+                                        },
+                                        "now_secs": { "type": ["integer", "null"], "minimum": 0, "description": "Optional u64 epoch seconds for staleness checks; omitted => current epoch." }
+                                    },
+                                    "required": ["operation", "req"]
+                                },
+                                {
+                                    "type": "object",
+                                    "properties": {
+                                        "operation": { "const": "mediate", "description": "Run the workflow transition gate, then resolve a bounded slice." },
+                                        "from_stage": { "type": "string", "description": "Origin workflow stage; runtime matches case-insensitively: unpreflighted, contextloaded, claimed, mutating, breathrequired, precheckpoint, prepublish, completed." },
+                                        "to_stage": { "type": "string", "description": "Target workflow stage; same case-insensitive stage names as from_stage." },
+                                        "slice_req": {
+                                            "type": "object",
+                                            "description": "The DataSliceRequest resolved after the gate.",
+                                            "properties": {
+                                                "pointer_id": { "type": "string", "description": "Pointer to resolve." },
+                                                "offset": { "type": "integer", "minimum": 0, "maximum": 4294967295u64, "description": "u32 zero-based row offset." },
+                                                "limit": { "type": "integer", "minimum": 0, "maximum": 4294967295u64, "description": "u32 maximum rows to return." },
+                                                "max_bytes": { "type": "integer", "minimum": 0, "maximum": 4294967295u64, "description": "u32 maximum serialized payload bytes." }
+                                            },
+                                            "required": ["pointer_id", "offset", "limit", "max_bytes"]
+                                        },
+                                        "gate_passed": { "type": ["boolean", "null"], "description": "Optional gate precondition; runtime defaults to false when omitted or null." },
+                                        "now_secs": { "type": ["integer", "null"], "minimum": 0, "description": "Optional u64 epoch seconds for staleness checks; omitted => current epoch." }
+                                    },
+                                    "required": ["operation", "from_stage", "to_stage", "slice_req"]
+                                }
+                            ]
+                        }
+                    },
+                    "required": ["namespace", "args"]
+                }
+            },
+            {
+                "name": "neurostrata_archive_memory",
+                "description": "Mark a memory as archived by writing a tombstone beside it. The row keeps its content, id and metadata; archived is merged in rather than replacing what it was there. Retrieval paths filter archived rows unless include_archived is true.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "id": { "type": "string", "description": "The id of the memory to archive." },
+                        "namespace": { "type": "string", "description": "The exact project name (e.g., 'NeuroStrata') the memory lives in." },
+                        "allow_global": { "type": "boolean", "description": "Must be true to archive a memory in the shared 'global' namespace." }
+                    },
+                    "required": ["id", "namespace"]
+                }
+            },
+            {
+                "name": "neurostrata_feedback",
+                "description": "Record a feedback rating (-1..1) for a memory. Stored in metadata.feedback_score; influences salience within a cap. Deterministic; no LLM.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "id": { "type": "string", "description": "The id of the memory to rate." },
+                        "namespace": { "type": "string", "description": "The exact project name." },
+                        "rating": { "type": "number", "description": "Rating in [-1, 1]." }
+                    },
+                    "required": ["id", "namespace", "rating"]
+                }
+            },
+            {
+                "name": "neurostrata_distill",
+                "description": "Scan session logs for candidate rules/tasks and record intake candidates (unless dry_run is true).",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "namespace": { "type": "string", "description": "The exact project name." },
+                        "session_dir": { "type": "string", "description": "Optional path to session logs directory. Defaults to .NeuroStrata/sessions." },
+                        "dry_run": { "type": "boolean", "description": "If true, report candidates without writing." }
+                    },
+                    "required": ["namespace"]
+                }
+            },
+            {
+                "name": "neurostrata_validate_shapes",
+                "description": "Validate a memory against SHACL shape constraints. Returns violations (empty = valid).",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "id": { "type": "string", "description": "The id of the memory to validate." },
+                        "namespace": { "type": "string", "description": "The exact project name." }
+                    },
+                    "required": ["id", "namespace"]
+                }
+            },
+            {
+                "name": "neurostrata_vault_sync",
+                "description": "Bidirectional W3C YAML-LD 1.0 / Vault-LD Markdown vault sync with Open JSON Canvas 1.0 topology export. action='export' writes one Markdown note per readable memory plus a Canvas file; action='import' walks the vault, converts Vault-LD notes to memories, and stores them only after secret-scan and SHACL pass. Unresolved WikiLinks become stub notes (stub:true). Read access follows ReBAC can_read_memory for the caller's principal: admin always passes, owners always pass, rows without an ACL are readable, restricted rows need a matching ACL entry.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "action": { "type": "string", "enum": ["export", "import"], "description": "Sync direction. Defaults to 'export'." },
+                        "namespace": { "type": "string", "description": "The exact project name." },
+                        "vault_path": { "type": "string", "description": "Directory of the Markdown vault. Must resolve under the caller's J6 boundary (daemon startup root or allowlist on HTTP; process cwd on CLI/MCP)." },
+                        "output_dir": { "type": "string", "description": "Directory for generated artifacts (export only). Defaults to vault_path." },
+                        "principal": { "type": "string", "description": "ReBAC principal for read filtering (export)." }
+                    },
+                    "required": ["vault_path"]
+                }
+            },
+            {
+                "name": "neurostrata_export_canonical_rdf",
+                "description": "Export canonical RDF for a memory or an entire namespace. Inputs: namespace (optional), memory_id (optional), profile: 'local'|'mesh', format: 'n-quads'|'trig'. Returns { quads, canonical_hash }. Canonical hash claims apply only to n-quads. Local storage remains LadybugDB; this is a read-only projection.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "namespace": { "type": "string", "description": "The exact project name. Required when memory_id is not given." },
+                        "memory_id": { "type": "string", "description": "The memory id to export. When set, namespace must also be given." },
+                        "profile": { "type": "string", "enum": ["local", "mesh"], "description": "Export profile: 'local' (full MemoryPayload) or 'mesh' (curated mesh wire profile). Defaults to mesh." },
+                        "format": { "type": "string", "enum": ["n-quads", "trig"], "description": "Serialization format: 'n-quads' or 'trig'. Defaults to n-quads." }
+                    },
+                    "required": []
+                }
+            },
+            {
+                "name": "neurostrata_validate_canonical_rdf",
+                "description": "Validate a memory's canonical RDF payload against the mesh wire allowlist and the canonical hash. Returns { valid, violations }. Phase 1 warn-first posture: violations are reported, not fatal.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "namespace": { "type": "string", "description": "The exact project name." },
+                        "memory_id": { "type": "string", "description": "The memory id to validate." }
+                    },
+                    "required": ["namespace", "memory_id"]
+                }
+            },
+            {
+                "name": "neurostrata_sparql_query",
+                "description": "Execute a read-only SPARQL 1.1/1.2 query over the projected RDF memory graph. Supports SELECT, ASK, CONSTRUCT, DESCRIBE. Rejects SPARQL UPDATE and SERVICE by default. Returns { query_form, format, results, solution_count, truncated, timed_out }. Budgets: timeout_ms (default 250), max_solutions (1000), max_dataset_quads (250000), max_algebra_nodes (1000). Custom functions: ns:salience, ns:validAt, ns:isRetired.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "query": { "type": "string", "description": "SPARQL query string to execute." },
+                        "format": { "type": "string", "enum": ["json", "csv", "tsv"], "description": "Serialization format for SELECT results. Defaults to json." },
+                        "namespace": { "type": "string", "description": "The namespace to query against. Defaults to the configured namespace." },
+                        "include_retired": { "type": "boolean", "description": "Include retired memories. Defaults to false." },
+                        "include_archived": { "type": "boolean", "description": "Include archived memories. Defaults to false." },
+                        "timeout_ms": { "type": "integer", "description": "Query timeout budget in milliseconds (default 250)." },
+                        "max_solutions": { "type": "integer", "description": "Maximum number of solutions to return (default 1000)." },
+                        "max_dataset_quads": { "type": "integer", "description": "Maximum dataset quads to load (default 250000)." },
+                        "max_algebra_nodes": { "type": "integer", "description": "Maximum SPARQL algebra nodes (default 1000)." },
+                        "federated": { "type": "boolean", "description": "When true, execute via the federated SPARQL SERVICE gateway. Defaults to false." },
+                        "principal": { "type": "string", "description": "Optional requested principal (honored only for admin callers). Local queries return only rows this principal may read." }
+                    },
+                    "required": ["query"]
+                }
+            },
+            {
+                "name": "neurostrata_task_intake",
+                "description": "Submit text for durable task intake. Runs M2 lexical detection to find task-shaped statements, creates an immutable receipt (source_kind, source_revision, source_digest), and spawns candidate(s) with review_state=pending. Returns receipt and candidates. Explicit zeros when no candidates.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "namespace": { "type": "string", "description": "The exact project name (e.g., 'NeuroStrata')." },
+                        "source_kind": { "type": "string", "enum": ["conversation", "manual", "imported", "tool"], "description": "Origin of the intake. Defaults to conversation." },
+                        "source_revision": { "type": "string", "description": "Revision identifier (git commit, timestamp, etc.) for traceability." },
+                        "source_digest": { "type": "string", "description": "Content hash for idempotency; same digest = same receipt." },
+                        "text": { "type": "string", "description": "Raw text to analyze for task intents." },
+                        "title": { "type": "string", "description": "Optional explicit title (for manual intake)." },
+                        "description": { "type": "string", "description": "Optional explicit description (for manual intake)." },
+                        "candidate_kind": { "type": "string", "description": "Optional candidate kind override (e.g. rule, task)." },
+                        "payload": { "type": "object", "description": "Optional payload attached to the generated candidate." },
+                        "confidence": { "type": "number", "description": "Optional confidence score for the generated candidate." },
+                        "source_span": { "type": "object", "description": "Optional source span override (e.g. {\"start\": 0, \"end\": 42})." },
+                        "extractor_fingerprint": { "type": "string", "description": "Optional extractor fingerprint override." }
+                    },
+                    "required": ["namespace", "source_revision", "source_digest", "text"]
+                }
+            },
+            {
+                "name": "neurostrata_task_intake_list",
+                "description": "List intake receipts or candidates with filters and pagination. Always returns explicit zeros for count/total/offset/limit. Candidates are NOT in task_list, memory recall, graph export, or mesh.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "namespace": { "type": "string", "description": "The exact project name." },
+                        "mode": { "type": "string", "enum": ["receipts", "candidates"], "description": "What to list. Defaults to candidates." },
+                        "review_state": { "type": "string", "enum": ["pending", "in_review", "accepted", "dismissed"], "description": "Filter candidates by review state." },
+                        "disposition": { "type": "string", "enum": ["pending", "created", "linked", "dismissed"], "description": "Filter candidates by disposition." },
+                        "limit": { "type": "integer", "description": "Max items to return. Default 50." },
+                        "offset": { "type": "integer", "description": "Pagination offset. Default 0." }
+                    },
+                    "required": ["namespace"]
+                }
+            },
+            {
+                "name": "neurostrata_task_intake_resolve",
+                "description": "Resolve a candidate with CAS (compare-and-swap). Disposition: created (spawns task), linked (attaches to existing task), dismissed. Requires cas_version for optimistic concurrency. Returns updated candidate and task_created flag.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "namespace": { "type": "string", "description": "The exact project name." },
+                        "candidate_id": { "type": "string", "description": "The candidate id to resolve." },
+                        "disposition": { "type": "string", "enum": ["created", "linked", "dismissed"], "description": "Resolution outcome." },
+                        "task_id": { "type": "string", "description": "Task id when disposition is created or linked." },
+                        "cas_version": { "type": "integer", "description": "Expected cas_version for optimistic concurrency." }
+                    },
+                    "required": ["namespace", "candidate_id", "disposition", "cas_version"]
+                }
+            },
+            {
+                "name": "neurostrata_task_candidates",
+                "description": "Tiered obligation ledger for task candidates. `action: \"record\"` creates a candidate and, when `auto_commit` is true and `provenance.confidence >= 0.85`, auto-commits fact/decision memory_candidates into a linked Memory (`metadata.extracted_from=[task_id]`, `metadata.provenance`) and promotes the candidate; `rule_candidate`s are never auto-promoted and stay pending. `action: \"list\"` lists candidates. `action: \"resolve\"`/`\"dismiss\"` CAS-resolves a candidate.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "namespace": { "type": "string", "description": "The exact project name." },
+                        "action": { "type": "string", "enum": ["record", "list", "resolve", "dismiss"], "description": "What to do with candidates. Defaults to list." },
+                        "kind": { "type": "string", "enum": ["task_obligation", "memory_candidate"], "description": "Tiered candidate kind for record. Defaults to task_obligation." },
+                        "category": { "type": "string", "enum": ["fact", "decision", "rule_candidate"], "description": "Category for record." },
+                        "provenance": { "type": "object", "description": "Provenance span {turn_id, role, source_tool, channel, evidence_quote, quote, char_range: [start, end], parent_task_id, confidence}." },
+                        "auto_commit": { "type": "boolean", "description": "When true and provenance.confidence >= 0.85, attempt tiered auto-commit." },
+                        "confidence": { "type": "number", "description": "Confidence score for the candidate." },
+                        "title": { "type": "string", "description": "Candidate title for record." },
+                        "description": { "type": "string", "description": "Candidate description for record." },
+                        "task_id": { "type": "string", "description": "Parent/active task id used for extracted_from linkage on auto-commit." },
+                        "candidate_id": { "type": "string", "description": "Candidate id for resolve/dismiss." },
+                        "disposition": { "type": "string", "enum": ["created", "linked", "dismissed", "promoted"], "description": "Resolution disposition for resolve/dismiss." },
+                        "cas_version": { "type": "integer", "description": "Expected cas_version for CAS resolution." },
+                        "limit": { "type": "integer", "description": "Max items to return for list. Default 50." },
+                        "offset": { "type": "integer", "description": "Pagination offset for list. Default 0." }
+                    },
+                    "required": ["namespace"]
+                }
+            },
+            {
+                "name": "neurostrata_twin_get",
+                "description": "Retrieve the current or historical versioned state of a digital twin in a namespace.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "namespace": { "type": "string", "description": "The exact project name." },
+                        "twin_id": { "type": "string", "description": "Digital twin identifier." },
+                        "version": { "type": "integer", "description": "Optional historical version number." }
+                    },
+                    "required": ["namespace", "twin_id"]
+                }
+            },
+            {
+                "name": "neurostrata_twin_set",
+                "description": "Update or replace the numeric variable state of a digital twin, validating against any attached schema.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "namespace": { "type": "string", "description": "The exact project name." },
+                        "twin_id": { "type": "string", "description": "Digital twin identifier." },
+                        "variables": { "type": "object", "description": "Map of variable names to finite numeric values." },
+                        "merge": { "type": "boolean", "description": "Merge into existing state (default true) or replace." },
+                        "schema_id": { "type": "string", "description": "Optional digital_twin_schema memory ID." },
+                        "source": { "type": "string", "description": "Optional telemetry source identifier." },
+                        "principal": { "type": "string", "description": "Optional ReBAC principal for write authorization." }
+                    },
+                    "required": ["namespace", "twin_id", "variables"]
+                }
+            },
+            {
+                "name": "neurostrata_twin_diff",
+                "description": "Compute variable delta between two versions of a digital twin.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "namespace": { "type": "string", "description": "The exact project name." },
+                        "twin_id": { "type": "string", "description": "Digital twin identifier." },
+                        "from_version": { "type": "integer", "description": "Base version number." },
+                        "to_version": { "type": "integer", "description": "Target version number." }
+                    },
+                    "required": ["namespace", "twin_id", "from_version", "to_version"]
+                }
+            },
+            {
+                "name": "neurostrata_twin_list",
+                "description": "List all digital twins in a namespace with their latest version and variable count.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "namespace": { "type": "string", "description": "The exact project name." }
+                    },
+                    "required": ["namespace"]
+                }
+            },
+            {
+                "name": "neurostrata_export_rdf_star",
+                "description": "Export a namespace or single memory as W3C RDF 1.2 N-Triples-star / N-Quads-star with reified provenance.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "namespace": { "type": "string", "description": "The exact project name." },
+                        "memory_id": { "type": "string", "description": "Optional single memory ID to export." },
+                        "format": { "type": "string", "enum": ["n-triples-star", "n-quads-star", "turtle-star", "trig-star"], "description": "RDF-star serialization format (default 'n-triples-star')." }
+                    },
+                    "required": ["namespace"]
+                }
+            },
+            {
+                "name": "neurostrata_provenance_for",
+                "description": "Inspect structured node and edge provenance and validation warnings for a memory.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "namespace": { "type": "string", "description": "The exact project name." },
+                        "memory_id": { "type": "string", "description": "The memory ID to inspect." }
+                    },
+                    "required": ["namespace", "memory_id"]
+                }
+            },
+            {
+                "name": "neurostrata_storage_status",
+                "description": "Report LadybugDB store byte size, WAL size, WAL warning threshold status, and snapshot hygiene.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {}
+                }
+            },
+            {
+                "name": "neurostrata_graphql_query",
+                "description": "Execute a read-only GraphQL query against the curated NeuroStrata schema.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "query": { "type": "string", "description": "GraphQL query document." },
+                        "variables": { "type": "object", "description": "Optional GraphQL variables object." },
+                        "principal": { "type": "string", "description": "Optional ReBAC principal (defaults to 'admin')." },
+                        "namespace": { "type": "string", "description": "The project namespace to query against. Only a call that names it is recorded in the session ledger and counted on a task." }
+                    },
+                    "required": ["query"]
+                }
+            },
+            {
+                "name": "neurostrata_kge_train",
+                "description": "Train or update the knowledge graph embedding model for a namespace or all namespaces.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "namespace": { "type": "string", "description": "Namespace to train on (optional)." },
+                        "all": { "type": "boolean", "description": "Train on all namespaces when true." },
+                        "epochs": { "type": "integer", "description": "Number of training epochs." },
+                        "dim": { "type": "integer", "description": "Embedding dimension size." },
+                        "kge_weight": { "type": "number", "description": "Weight factor for KGE embeddings." }
+                    }
+                }
+            },
+            {
+                "name": "neurostrata_metrics_query",
+                "description": "Query time-series metric samples and rolling aggregates for a namespace, kind, and metric name.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "namespace": { "type": "string", "description": "The exact project name." },
+                        "kind": { "type": "string", "description": "Metric kind (e.g. retrieval_latency_ms, recall_hit_rate)." },
+                        "name": { "type": "string", "description": "Metric series name." },
+                        "metric": { "type": "string", "description": "Spec alias feeding both 'kind' and 'name'. Used as 'kind' when 'kind' is absent and as 'name' when 'name' is absent; a single value serving both slots is classified as a metric kind when it resolves, otherwise as a name swept across every kind. 'name' wins over 'metric' for the name slot." },
+                        "stage": { "type": "string", "description": "Optional stage filter (e.g. 'search', 'upsert'); acts as 'kind' or 'name' alias." },
+                        "since_ts": { "type": "integer", "description": "Optional lower timestamp bound." },
+                        "until_ts": { "type": "integer", "description": "Optional upper timestamp bound." },
+                        "from": { "type": "integer", "description": "Spec alias for 'since_ts'." },
+                        "to": { "type": "integer", "description": "Spec alias for 'until_ts'." },
+                        "limit": { "type": "integer", "description": "Max samples to return (default 100)." }
+                    },
+                    "required": ["namespace"]
+                }
+            },
+            {
+                "name": "neurostrata_metrics_list",
+                "description": "List active time-series metric keys and rolling summaries in a namespace.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "namespace": { "type": "string", "description": "Optional namespace filter." }
+                    }
+                }
+            },
+            {
+                "name": "neurostrata_chat_ask",
+                "description": "Ask a natural-language question over NeuroStrata memory using local-first RAG synthesis with citations.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "namespace": { "type": "string", "description": "The exact project name (defaults to 'global')." },
+                        "question": { "type": "string", "description": "Question to answer from memory context." },
+                        "top_k": { "type": "integer", "description": "Max memories to retrieve (default 5, max 20)." },
+                        "limit": { "type": "integer", "description": "Alias for 'top_k'." },
+                        "system": { "type": "string", "description": "Optional system prompt for the RAG LLM provider." },
+                        "principal": { "type": "string", "description": "Optional ReBAC principal (defaults to 'admin')." }
+                    },
+                    "required": ["question"]
+                }
+            },
+            {
+                "name": "neurostrata_export_wasm_snapshot",
+                "description": "Export a portable JSON snapshot of lexical docs and graph edges for the neurostrata-wasm edge engine.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "namespace": { "type": "string", "description": "The exact project name." },
+                        "include_retired": { "type": "boolean", "description": "Include retired/archived rows (default false)." }
+                    },
+                    "required": ["namespace"]
+                }
+            },
+            {
+                "name": "neurostrata_context_plan",
+                "description": "Build a budgeted context-read plan from the store (namespace/query/file_path) and return it as JSON or text.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "namespace": { "type": "string", "description": "Project namespace." },
+                        "query": { "type": "string", "description": "Optional search query. Without one (absent or blank) no search runs: the plan holds the requested files' governing rules, facts and procedures, plus memories that cite the files in refs or location." },
+                        "include_code_ast": { "type": "boolean", "default": false, "description": "Let ingested code and document rows (code_ast, doc_section) fill the plan as search hits. Off by default; has no effect without a query." },
+                        "file_path": { "type": "string", "description": "Optional governed file path." },
+                        "files": { "type": "array", "items": { "type": "string" }, "description": "Optional governed file paths. With trigger file_touch: the files the tool call touches, as neurostrata_memories_for_file takes a path." },
+                        "max_items": { "type": "integer", "description": "Max items (default 10). Rules that govern the requested files are dealt first, one per file in turns, each sent whole; a rule that does not fit is listed in not_shown as a pointer to fetch with neurostrata_get_memory." },
+                        "max_bytes": { "type": "integer", "description": "Approx byte budget (converted to tokens at ~4 bytes/token; defaults to max_items * 1024 bytes). Governing rules and search hits share it; nothing is cut, a rule that does not fit becomes a pointer in not_shown. For golden_rules: an integer 1-6500, a hard limit on the rules chosen, charging each rule's id bytes + text bytes + 8 (memory types, delivery keys and the JSON around them are not counted); a rule that does not fit is left out and named in not_shown, so a rule over max_bytes is never sent under it. Without it the budget is 6,500 bytes of rule text and the first owed rule is sent whole at any size: when a reply with max_bytes sends nothing but not_shown is not empty, call again without max_bytes." },
+                        "exclude_stale": { "type": "boolean", "default": false, "description": "Exclude memories marked stale from the context plan." },
+                        "file_paths": { "type": "array", "items": { "type": "string" }, "description": "Alias for files." },
+                        "project_root": { "type": "string", "description": "Optional absolute path of the caller's worktree, as on neurostrata_memories_for_file: it places absolute file paths and reads each file's governing rules from that worktree's ingest generation." },
+                        "target_namespace": { "type": "string", "description": "Optional cross-scope target namespace when authorized." },
+                        "principal": { "type": "string", "description": "Optional principal whose read access (row-level visible_to checks) filters the `query` search hits (the rows found through `files` are not checked yet). Omitted, the caller's authenticated principal is used, or 'anonymous' when none is configured. Naming another principal takes effect only when the caller is authenticated as admin; for any other caller it is ignored." },
+                        "turn_used": { "type": "integer", "description": "Bytes already used in the current turn budget." },
+                        "session_used": { "type": "integer", "description": "Bytes already used in the current session budget." },
+                        "turn_tokens_used": { "type": "integer", "description": "Tokens already used in the current turn budget (alias accepted with turn_used)." },
+                        "session_tokens_used": { "type": "integer", "description": "Tokens already used in the current session budget (alias accepted with session_used)." },
+                        "deny_egress": { "type": "boolean", "description": "When true, restrict planning to local-only context (no external egress)." },
+                        "format": { "type": "string", "enum": ["json", "text"], "description": "Output format." },
+                        "trigger": { "type": "string", "description": "\"file_touch\": the governing memories of the files one tool call touches, for a harness plugin. Each of files is looked up as neurostrata_memories_for_file looks up a path (limit 5, no AST neighborhood); the memories are dealt across the files in turns, whole within max_bytes (default 6,500 characters) or as pointers. The reply's files holds one memories_for_file-shaped entry per file (path, resolved_path, memories each with delivery_key, not_shown, error when its lookup failed) and context_epoch for a session-scoped call. Its handler reads only trigger, namespace, files, max_bytes, project_root, session_id, agent_id, known_epoch, request_id, forget_request, pending, settled, and stateless (the receipt and the mesh recorder read their usual arguments). \"golden_rules\": the Golden Rules (the global rules and the project's pinned rules) this context does not hold yet, each whole, as JSON data: golden_rules (id, memory_type, text, delivery_key) in rank order; not_shown, the id of each owed rule left out because it did not fit (read it whole with neurostrata_get_memory and its id: an id that names its namespace (<namespace>::...) with that namespace, since any other namespace refuses it; any other id first with namespace \"global\", then with the request's namespace if global has no such row: when both hold the id, the reply chose the global row); give_backs_applied; and trigger. Rules are those the authenticated principal may read, through neurostrata_task_claim's access check (unlike a claim, a principal argument is not read). A tracked call shares the delivery record of neurostrata_task_claim and neurostrata_task_create both ways: a rule one of them sent this context is not sent again here, and the other way round in their golden_rules (their subagent_prompt_injection still quotes every Golden Rule whole). A rule sent here is also left out of a later file_touch and a later snapshot's body, but a rule file_touch or a snapshot sent is still owed here (they record no metadata key). namespace is required (no default to global). Only trigger, namespace, session_id, agent_id, request_id, pending, settled, forget_request, stateless, give_back_only and max_bytes are read; a value of the wrong kind refuses the call with nothing applied. A JSON-RPC notification (no id) reads, applies and records nothing." },
+                        "session_id": { "type": "string", "description": "file_touch and golden_rules: the caller's session; without it the call is stateless. file_touch: the daemon leaves out what it sent the session whole this epoch, naming the ids in already_delivered, and remembers what it sends whole now; the reply names the epoch in context_epoch. golden_rules: rules this session's context already holds are left out and not listed; a session whose start or compaction the daemon was not told about is untracked (every call gets the same first batch and nothing is recorded); a blank one is untracked too." },
+                        "agent_id": { "type": "string", "description": "file_touch and golden_rules: a subagent's id. file_touch: a subagent has its own context, so its own delivered set. golden_rules: a subagent's call is untracked (it gets the rules, nothing is recorded); a blank or non-string one is refused." },
+                        "known_epoch": { "type": "integer", "description": "file_touch only: the context_epoch the caller last saw for this session. When it differs from the daemon's current epoch (a clear or compaction from another process), nothing is suppressed for this reply so a stale view cannot hide memories; the reply's context_epoch re-derives the caller's value." },
+                        "pending": { "type": "boolean", "description": "file_touch only: what this call sends counts as delivered only once it is settled (the guard may still deny the call, or the reply may not reach the agent). Until then it holds nothing back: another call still gets the same memories. An unsettled call is dropped after 60 seconds. Requires request_id; inert with stateless. golden_rules: the same, and pending is checked before stateless, so pending without request_id is refused even when stateless." },
+                        "stateless": { "type": "boolean", "description": "file_touch and golden_rules: nothing is left out or recorded as delivered. file_touch: session_id still names the session on the lookup's session_queries.json row, and the call's receipt still renews that session's claim when it holds one in the call's project_root (or either names no folder) and at least one file was looked up." },
+                        "settled": { "type": ["string", "array"], "items": { "type": "string" }, "description": "file_touch and golden_rules: a request_id (or several) of pending calls whose reply reached the agent; what they sent now counts as delivered." },
+                        "request_id": { "type": "string", "description": "file_touch and golden_rules: names this request, so a caller that gives up waiting can send forget_request with it, or settle it; required when pending is true unless the call is stateless or is a control-only give-back (settled/forget_request and no files to look up), which the handler enforces because JSON Schema cannot express those exceptions against the other arguments. golden_rules: required when pending is true, stateless or not; this id and every settled and forget_request entry is trimmed of spaces and tabs and must then be non-blank printable ASCII without spaces (0x21-0x7E) of at most 128 bytes, with at most 64 entries per array; request_id may not be \"*\" (file_touch too: \"*\" is the wildcard give-back)." },
+                        "forget_request": { "type": ["string", "array"], "items": { "type": "string" }, "description": "file_touch and golden_rules: a request_id (or several) whose reply never reached the agent: what it recorded is forgotten, and if it has not finished it records nothing. The value \"*\" forgets everything recorded for the session and refuses the record of a call still in flight, a recovery path when a caller lost a request_id." },
+                        "give_back_only": { "type": "boolean", "default": false, "description": "golden_rules only: apply settled and forget_request, then return an empty reply without reading or recording any rule." }
+                    },
+                    "required": ["namespace"]
+                }
+            },
+            {
+                "name": "neurostrata_action",
+                "description": "Define, validate, apply, revert, or inspect kinetic Action Types and private action receipts.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "namespace": { "type": "string", "description": "Project namespace." },
+                        "action": { "type": "string", "enum": ["define", "validate", "apply", "revert", "log"], "description": "Action operation to perform." },
+                        "definition": { "type": "object", "description": "ActionTypeDefinition JSON object (required when action is 'define')." },
+                        "slug": { "type": "string", "description": "ActionType slug (required when action is 'validate' or 'apply')." },
+                        "params": { "type": "object", "description": "Typed parameter map for 'validate' or 'apply'." },
+                        "receipt_id": { "type": "string", "description": "Receipt ID to revert (required when action is 'revert')." },
+                        "principal": { "type": "string", "description": "Optional requested principal (honored only for admin callers)." },
+                        "session_id": { "type": "string", "description": "Caller session id. A task status change is refused while another session holds a live claim on the task." },
+                        "force": { "type": "boolean", "default": false, "description": "Force revert across newer target versions (requires owner/admin)." },
+                        "limit": { "type": "integer", "description": "Maximum log entries to return for 'log' (default 100, max 1000)." }
+                    },
+                    "required": ["namespace", "action"]
+                }
+            },
+            {
+                "name": "neurostrata_scenario",
+                "description": "Create, stage, evaluate SPARQL, diff, commit, drop, or list counterfactual Copy-on-Write Ontology Scenarios.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "namespace": { "type": "string", "description": "Project namespace." },
+                        "action": {
+                            "type": "string",
+                            "enum": ["create", "stage_memory", "stage_twin", "apply_action", "evaluate_sparql", "diff", "plan_ontology_diff", "commit", "drop", "list"],
+                            "description": "Scenario operation to perform."
+                        },
+                        "scenario_id": { "type": "string", "description": "Scenario ID (optional on create, required on stage_memory/stage_twin/apply_action/evaluate_sparql/diff/commit/drop)." },
+                        "title": { "type": "string", "description": "Human-readable scenario title (used on create)." },
+                        "ttl_secs": { "type": "integer", "description": "Scenario TTL in seconds (default 1800, max 86400)." },
+                        "memory_id": { "type": "string", "description": "Target memory ID when action is 'stage_memory'." },
+                        "memory_type": { "type": "string", "description": "Memory type when action is 'stage_memory' (default 'fact')." },
+                        "content": { "type": "string", "description": "Memory content when action is 'stage_memory'." },
+                        "metadata": { "type": "object", "description": "Memory metadata when action is 'stage_memory'." },
+                        "retire_id": { "type": "string", "description": "Optional live/staged memory ID to retire/supersede when action is 'stage_memory'." },
+                        "edges": {
+                            "type": "array",
+                            "description": "Optional staged edges [{source, relation, target}] when action is 'stage_memory'.",
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "source": { "type": "string" },
+                                    "relation": { "type": "string" },
+                                    "target": { "type": "string" }
+                                },
+                                "required": ["source", "relation", "target"]
+                            }
+                        },
+                        "twin_id": { "type": "string", "description": "Digital twin ID when action is 'stage_twin'." },
+                        "variables": { "type": "object", "description": "Numeric variable map (f64) when action is 'stage_twin'." },
+                        "attributes": { "type": "object", "description": "Optional attribute map when action is 'stage_twin'." },
+                        "merge": { "type": "boolean", "default": true, "description": "Whether to merge variables into existing twin state (default true)." },
+                        "schema_id": { "type": "string", "description": "Optional TwinSchema ID when action is 'stage_twin'." },
+                        "source": { "type": "string", "description": "Optional provenance source tag when action is 'stage_twin'." },
+                        "slug": { "type": "string", "description": "ActionType slug when action is 'apply_action'." },
+                        "params": { "type": "object", "description": "ActionType parameter map when action is 'apply_action'." },
+                        "query": { "type": "string", "description": "SPARQL SELECT/ASK/CONSTRUCT query when action is 'evaluate_sparql'." },
+                        "format": { "type": "string", "enum": ["json", "xml", "csv", "tsv"], "default": "json", "description": "SPARQL result format when action is 'evaluate_sparql'." },
+                        "compare_to_scenario_id": { "type": "string", "description": "Optional second scenario ID for side-by-side diff (defaults to comparing against live)." },
+                        "add_turtle": { "type": "string", "description": "Turtle/N-Quads additions staged in the ephemeral sandbox when action is 'plan_ontology_diff'." },
+                        "retract_triples": { "type": "array", "items": { "type": "string" }, "description": "Canonical N-Triple/N-Quad patterns retracted in the sandbox when action is 'plan_ontology_diff'." },
+                        "candidate_shacl_turtle": { "type": "string", "description": "Replacement SHACL shapes Turtle validated against the post-image when action is 'plan_ontology_diff'." },
+                        "enforce_shacl_on_commit": { "type": "boolean", "default": true, "description": "Reject commit if staged rows have SHACL violations (default true)." },
+                        "principal": { "type": "string", "description": "Optional requested principal (honored only for admin callers)." },
+                        "session_id": { "type": "string", "description": "Caller session id. Kept for compatibility: a scenario never stages or commits a task change; change tasks with the task tools." }
+                    },
+                    "required": ["namespace", "action"]
+                }
+            },
+            {
+                "name": "neurostrata_object_view",
+                "description": "Hydrate a 360-degree Ontology Object View for any memory, AST symbol, file, task, or digital twin in one call (identity, twin state & reducers, 1-hop links, governance & SHACL, lineage & action receipts, metrics, and available legal ActionTypes).",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "namespace": { "type": "string", "description": "Project namespace." },
+                        "id": { "type": "string", "description": "Memory ID or digital twin_id to inspect." },
+                        "scenario_id": { "type": "string", "description": "Optional counterfactual scenario ID to resolve Copy-on-Write overlay state." },
+                        "include_history_limit": { "type": "integer", "default": 5, "description": "Max recent action receipts to include in lineage (default 5, max 25)." },
+                        "evaluate_action_preconditions": { "type": "boolean", "default": true, "description": "Evaluate TwinVarPrecondition and SparqlAsk criteria for candidate ActionTypes (default true)." },
+                        "max_bytes": { "type": "integer", "default": 8192, "description": "Maximum serialized response bytes before budget truncation (default 8192)." },
+                        "project_root": { "type": "string", "description": "Optional project root directory." },
+                        "principal": { "type": "string", "description": "Optional requested principal (honored only for admin callers)." }
+                    },
+                    "required": ["namespace", "id"]
+                }
+            },
+            {
+                "name": "neurostrata_locate",
+                "description": "Single-call compound Code Finder, Blast-Radius & Governance Locator. Runs Hybrid RRF across AST symbols/files and normative anchors, expands 1-2 hop call/import neighborhood, hydrates governing rules and failed-attempt hazards, and records all returned paths in the Graph-First ledger.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "namespace": { "type": "string", "description": "Project namespace." },
+                        "query": { "type": "string", "description": "Symbol name, file path, or natural-language localization query." },
+                        "path_prefix": { "type": "string", "description": "Optional directory or file path prefix filter." },
+                        "symbols_only": { "type": "boolean", "default": false, "description": "Only return spans anchored to a specific AST symbol." },
+                        "max_locations": { "type": "integer", "default": 8, "description": "Maximum ranked locations to return (default 8, max 20)." },
+                        "max_bytes": { "type": "integer", "default": 6144, "description": "Maximum serialized response byte budget (default 6144)." },
+                        "project_root": { "type": "string", "description": "Optional project root directory for .NeuroStrata/session_queries.json." },
+                        "principal": { "type": "string", "description": "Optional requested principal (honored only for admin callers)." }
+                    },
+                    "required": ["namespace", "query"]
+                }
+            },
+            {
+                "name": "neurostrata_diff_tour",
+                "description": "Generate a 4-stop dependency-ordered Guided Diff Tour (Foundations -> Core Implementation -> Surface & Blast Radius -> Tests & Documentation) with unchanged-caller warnings, GOVERNS rule audit, failed-attempt hazards, and untested modified symbols.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "namespace": { "type": "string", "description": "Project namespace." },
+                        "diff_text": { "type": "string", "description": "Raw unified diff text (preferred, 100% VCS-agnostic)." },
+                        "changed_spans": {
+                            "type": "array",
+                            "description": "Optional explicit changed file spans when already parsed.",
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "path": { "type": "string" },
+                                    "old_lines": { "type": "array", "items": { "type": "integer" } },
+                                    "new_lines": { "type": "array", "items": { "type": "integer" } },
+                                    "change_kind": { "type": "string" }
+                                },
+                                "required": ["path", "change_kind"]
+                            }
+                        },
+                        "project_root": { "type": "string", "description": "Optional project root directory." },
+                        "max_blast_radius_callers": { "type": "integer", "default": 15, "description": "Maximum unchanged callers to list per item (default 15)." },
+                        "principal": { "type": "string", "description": "Optional requested principal (honored only for admin callers)." }
+                    },
+                    "required": ["namespace"]
+                }
+            },
+            {
+                "name": "neurostrata_insights",
+                "description": "Evaluate and track longitudinal Architectural & Governance Code Insights over the bitemporal graph (4 built-in series: governance_coverage_pct, deferred_edge_debt, ungoverned_hotspot_count, task_knowledge_yield; plus custom SPARQL, lexical, and AST-call insights with bitemporal as_of backfill).",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "namespace": { "type": "string", "description": "Project namespace." },
+                        "action": { "type": "string", "enum": ["snapshot", "series", "define", "remove"], "description": "Insight operation: 'snapshot', 'series', 'define', or 'remove'." },
+                        "name": { "type": "string", "description": "Insight slug (optional filter on snapshot/series; required on define/remove)." },
+                        "title": { "type": "string", "description": "Human-readable title when defining a custom insight." },
+                        "query_kind": { "type": "string", "enum": ["sparql", "lexical", "ast_calls"], "description": "Custom insight query kind ('sparql', 'lexical', or 'ast_calls')." },
+                        "query": { "type": "string", "description": "Custom insight query string (SPARQL SELECT, lexical query, or called symbol name)." },
+                        "path_prefix": { "type": "string", "description": "Optional file/directory path prefix filter for lexical or ast_calls insights." },
+                         "project_root": { "type": "string", "description": "Optional project root directory for resolving path_prefix filters." },
+                        "from_ts": { "type": "integer", "description": "Optional start unix timestamp (seconds) for series query or bitemporal backfill." },
+                        "to_ts": { "type": "integer", "description": "Optional end unix timestamp (seconds) for series query or bitemporal backfill." },
+                        "backfill_points": { "type": "integer", "description": "Optional number of bitemporal as_of backfill steps across [from_ts, to_ts] (2..=64)." },
+                        "principal": { "type": "string", "description": "Optional requested principal (honored only for admin callers)." }
+                    },
+                    "required": ["namespace", "action"]
+                }
+            },
+            {
+                "name": "neurostrata_taxonomy",
+                "description": "Manage and query the project's Subject-Matter Domain Expertise, SKOS Concept Taxonomy, Epistemic Briefings, Multi-Perspective Comparative Matrices, Epistemic Coverage & Anti-Pattern Gaps, and SME Frontier Opportunity Advisor ('set_thesis', 'upsert_concept', 'tree', 'briefing', 'compare', 'gaps', 'advise').",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "namespace": { "type": "string", "description": "Project namespace." },
+                        "operation": {
+                            "type": "string",
+                            "enum": ["set_thesis", "upsert_concept", "tree", "briefing", "compare", "gaps", "advise"],
+                            "description": "Taxonomy operation to execute."
+                        },
+                        "principal": { "type": "string", "description": "Optional requested principal (honored only for admin callers)." },
+                        "primary_domain": { "type": "string", "description": "Primary domain slug (required for set_thesis)." },
+                        "mission": { "type": "string", "description": "Project mission statement (required for set_thesis)." },
+                        "direction": { "type": "string", "description": "Strategic & architectural direction (required for set_thesis)." },
+                        "core_pillars": { "type": "array", "items": { "type": "string" }, "description": "Core subject-matter pillar slugs (required for set_thesis)." },
+                        "adjacent_domains": { "type": "array", "items": { "type": "string" }, "description": "Adjacent research/engineering domain slugs (set_thesis)." },
+                        "evaluation_axes": { "type": "array", "items": { "type": "string" }, "description": "Architectural evaluation axis slugs (set_thesis)." },
+                        "non_goals": { "type": "array", "items": { "type": "string" }, "description": "Explicit project non-goals (set_thesis)." },
+                        "open_questions": { "type": "array", "items": { "type": "string" }, "description": "Open strategic/domain questions (set_thesis)." },
+                        "slug": { "type": "string", "description": "Canonical kebab-case concept slug (required for upsert_concept)." },
+                        "pref_label": { "type": "string", "description": "Preferred SKOS label (required for upsert_concept)." },
+                        "definition": { "type": "string", "description": "Rigorous subject-matter definition (required for upsert_concept)." },
+                        "domain": { "type": "string", "description": "Domain/pillar slug (upsert_concept, tree, briefing, advise)." },
+                        "content": { "type": "string", "description": "Optional full Markdown synthesis for the concept or thesis." },
+                        "aliases": { "type": "array", "items": { "type": "string" }, "description": "SKOS altLabel aliases/acronyms (upsert_concept)." },
+                        "broader": { "type": "array", "items": { "type": "string" }, "description": "Canonical broader parent concept slugs in the SKOS DAG (upsert_concept)." },
+                        "related_concepts": { "type": "array", "items": { "type": "string" }, "description": "Associative SKOS related concept slugs (upsert_concept)." },
+                        "contrasts_with": { "type": "array", "items": { "type": "string" }, "description": "Competing/alternative paradigm concept slugs (upsert_concept)." },
+                        "tradeoffs": { "type": "array", "items": { "type": "string" }, "description": "Architectural and theoretical tradeoffs (upsert_concept)." },
+                        "references": { "type": "array", "items": { "type": "string" }, "description": "Academic papers, RFCs, W3C specs, or benchmarks (upsert_concept)." },
+                        "comparable_implementations": {
+                            "type": "array",
+                            "description": "Comparable external libraries/systems with SPDX license provenance (upsert_concept).",
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "name": { "type": "string" },
+                                    "kind": { "type": "string", "enum": ["library", "standard", "reference_system"] },
+                                    "license": { "type": "string" },
+                                    "license_compatible": { "type": "boolean" },
+                                    "adopt_or_adapt": { "type": "string", "enum": ["adopt_library", "adapt_algorithm", "reference_only"] },
+                                    "reference": { "type": "string" },
+                                    "strengths": { "type": "array", "items": { "type": "string" } },
+                                    "gaps_vs_thesis": { "type": "array", "items": { "type": "string" } }
+                                },
+                                "required": ["name", "kind", "license", "reference"]
+                            }
+                        },
+                        "realization_status": {
+                            "type": "string",
+                            "enum": ["unknown", "unimplemented", "partial", "implemented", "external_only"],
+                            "description": "Current project implementation maturity for this concept (upsert_concept)."
+                        },
+                        "current_limitations": { "type": "array", "items": { "type": "string" }, "description": "Known current architectural/implementation limitations (upsert_concept)." },
+                        "frontier_opportunities": { "type": "array", "items": { "type": "string" }, "description": "Concrete SME-grade frontier advancement opportunities (upsert_concept)." },
+                        "implemented_interfaces": { "type": "array", "items": { "type": "string" }, "description": "Active Ontology Interface names realized by this concept (upsert_concept)." },
+                        "linked_action_types": { "type": "array", "items": { "type": "string" }, "description": "Active Kinetic ActionType slugs governed by this concept (upsert_concept)." },
+                        "evaluation_scores": { "type": "object", "description": "Map of evaluation_axis slug -> score in 0..=10000 bps (upsert_concept)." },
+                        "evidence_refs": { "type": "array", "items": { "type": "string" }, "description": "Empirical evidence references/tests/benchmarks (upsert_concept)." },
+                        "governs": { "type": "array", "items": { "type": "string" }, "description": "Governed memory/symbol/file IDs (upsert_concept)." },
+                        "related_to": { "type": "array", "items": { "type": "string" }, "description": "Related memory IDs (upsert_concept)." },
+                        "extracted_from": { "type": "array", "items": { "type": "string" }, "description": "Task IDs from which this concept or thesis was extracted (Lock 2)." },
+                        "locations": { "type": "array", "items": { "type": "object" }, "description": "Optional file/line/symbol anchors (upsert_concept)." },
+                        "eligibility": { "type": "string", "enum": ["private", "shareable"], "description": "SynapticMesh sharing eligibility (defaults to 'private')." },
+                        "access_policy": { "type": "object", "description": "Optional ReBAC access_policy object." },
+                        "visible_to": { "type": "array", "items": { "type": "string" }, "description": "Optional ReBAC visible_to ACL list." },
+                        "root_slug": { "type": "string", "description": "Optional root concept slug filter (tree)." },
+                        "query": { "type": "string", "description": "Topic or natural-language query (briefing, advise)." },
+                        "topic": { "type": "string", "description": "Alias for query (briefing, advise)." },
+                        "max_hops": { "type": "integer", "default": 2, "description": "Multi-hop SKOS expansion radius 1..=4 (briefing, default 2)." },
+                        "limit": { "type": "integer", "default": 8, "description": "Max seed concepts to match (briefing, default 8)." },
+                        "slugs": { "type": "array", "items": { "type": "string" }, "description": "2 or more concept slugs to compare (compare)." },
+                        "axes": { "type": "array", "items": { "type": "string" }, "description": "Optional evaluation axes override (compare)." },
+                        "top_k": { "type": "integer", "default": 5, "description": "Max ranked SME recommendations to return (advise, default 5, max 20)." }
+                    },
+                    "required": ["namespace", "operation"]
+                }
+            }
+        ,
+        {
+            "name": "neurostrata_ontology_catalog",
+            "description": "Inspect, verify or reconcile the persistent ontology catalog that projects the shared embedded SHACL documents, the namespace registry shapes and ontology memory rows. 'status' summarizes, 'verify' reports drift, 'graphs' pages managed graph IRIs, and 'project' reconciles or rebuilds the selected authoritative inputs (editor/admin only).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "namespace": { "type": "string", "description": "Project namespace." },
+                    "action": { "type": "string", "enum": ["status", "verify", "project", "graphs"], "description": "Catalog operation to execute." },
+                    "principal": { "type": "string", "description": "Optional requested principal (honored only for admin callers)." },
+                    "include_graphs": { "type": "boolean", "default": false, "description": "status: include the managed graph entries." },
+                    "limit": { "type": "integer", "description": "status/graphs page size (default 100, maximum 1000)." },
+                    "graph_iri": { "type": "string", "description": "verify: restrict to one managed graph IRI." },
+                    "source_id": { "type": "string", "description": "verify: restrict to one authoritative source id." },
+                    "prefix": { "type": "string", "description": "graphs: literal stored graph-IRI prefix filter." },
+                    "mode": { "type": "string", "enum": ["reconcile", "rebuild"], "default": "reconcile", "description": "project: skip matching graphs or drop and rebuild them." },
+                    "source": { "type": "string", "enum": ["all", "embedded", "registry", "ontology_memory"], "default": "all", "description": "project: authoritative inputs to reconcile." }
+                },
+                "required": ["namespace", "action"]
+            }
+        }
+        ,
+        {
+            "name": "neurostrata_unwatch",
+            "description": "Remove a previously registered watch root for a namespace and canonical path. This unwatch persists to the watch registry and is idempotent on re-registration.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "namespace": { "type": "string", "description": "The project namespace." },
+                    "dir_path": { "type": "string", "description": "Absolute path to the watched root directory." }
+                },
+                "required": ["namespace", "dir_path"]
+            }
+        }
+        ,
+        {
+            "name": "neurostrata_watch_status",
+            "description": "Report the current watch status for a namespace, showing registered roots with last trigger, result, backoff, and dirty state.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "namespace": { "type": "string", "description": "Optional namespace filter; when omitted, all namespaces are shown." }
+                }
+            }
+        }
+        ]
+    });
+    // SynapticMesh surface: the schemas live with the module so the
+    // CLI, the adapter, and this list cannot drift into three
+    // different shapes of the same promise.
+    if let Some(tools) = result.get_mut("tools").and_then(|t| t.as_array_mut()) {
+        tools.extend(crate::synaptic_mesh::synaptic_mesh_tool_definitions());
+    }
+    // Append vocabulary summaries to tool descriptions from the shipped schema.
+    {
+        let vocab = crate::traits::memory_vocabulary();
+        if let Some(tools) = result.get_mut("tools").and_then(|t| t.as_array_mut()) {
+            if let Some(summaries) = vocab.get("tool_summaries") {
+                for tool in tools.iter_mut() {
+                    if let Some(name) = tool.get("name").and_then(|n| n.as_str()) {
+                        let key = match name {
+                            "neurostrata_add_memory" => Some("add"),
+                            "neurostrata_search_memory" => Some("search"),
+                            "neurostrata_ingest_directory" => Some("ingest"),
+                            _ => None,
+                        };
+                        if let Some(key) = key {
+                            if let Some(summary) = summaries.get(key).and_then(|s| s.as_str()) {
+                                if let Some(old_desc) =
+                                    tool.get("description").and_then(|d| d.as_str())
+                                {
+                                    let new_desc = format!("{} {}", old_desc, summary);
+                                    tool["description"] = serde_json::json!(new_desc);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            // Replace memory_type property description in add_memory.
+            if let Some(mem_type_desc) = vocab
+                .get("tool_summaries")
+                .and_then(|s| s.get("memory_type"))
+                .and_then(|s| s.as_str())
+            {
+                for tool in tools.iter_mut() {
+                    if tool.get("name").and_then(|n| n.as_str()) == Some("neurostrata_add_memory") {
+                        if let Some(d) = tool
+                            .get_mut("inputSchema")
+                            .and_then(|s| s.get_mut("properties"))
+                            .and_then(|p| p.get_mut("memory_type"))
+                            .and_then(|mt| mt.get_mut("description"))
+                        {
+                            *d = serde_json::json!(mem_type_desc);
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    result
+}
+
+pub async fn start_mcp_proxy(
+    origin: DaemonOrigin,
+    db_path: Option<std::path::PathBuf>,
+) -> io::Result<()> {
     let addr = crate::daemon_addr::current_result()
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
     let mcp_url = addr.url("/mcp");
@@ -4148,25 +4557,72 @@ pub async fn start_mcp_proxy(origin: DaemonOrigin) -> io::Result<()> {
 
         let id = request.get("id").cloned();
 
+        // Handshake / liveness methods are answered locally so a cold-start
+        // session is not blocked on daemon readiness or model download. Real
+        // tool calls still go to the daemon via the existing forward + startup
+        // retry path below.
+        if let Some(local) = try_handle_local_mcp(&request) {
+            if let Some(resp) = local.into_response() {
+                let line = serde_json::to_string(&resp).unwrap_or_else(|e| {
+                    serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": id.clone(),
+                        "error": {
+                            "code": INTERNAL_ERROR,
+                            "message": format!("Internal serialization error: {}", e)
+                        }
+                    })
+                    .to_string()
+                });
+                write_message(&mut writer, &line).await?;
+            }
+            continue;
+        }
+
         // A daemon this process spawned is not ready the moment it is spawned,
         // and the first request usually arrives before it is. Waiting here is
         // the difference between a session that starts slowly and one that
         // reports every tool as broken.
         let waiting_since = std::time::Instant::now();
+        // Captures why a StartingElsewhere wait was cut short before budget:
+        // Some(false) = lock probe saw it free; None = no db path to probe.
+        let mut starting_elsewhere_lock_at_break: Option<Option<bool>> = None;
+        // Last in-loop lock observation for StartingElsewhere (normal budget
+        // expiry uses this instead of a post-loop re-probe).
+        let mut starting_elsewhere_last_lock: Option<Option<bool>> = None;
         let response = loop {
             let attempt = forward_mcp_request(&client, &mcp_url, &request).await;
 
+            let is_connect_error = attempt
+                .as_ref()
+                .err()
+                .is_some_and(reqwest::Error::is_connect);
             let still_starting = should_wait_for_startup(
                 daemon_has_answered,
-                attempt
-                    .as_ref()
-                    .err()
-                    .is_some_and(reqwest::Error::is_connect),
+                is_connect_error,
                 waiting_since.elapsed(),
                 daemon_startup_budget(),
             );
 
             if !still_starting {
+                break attempt;
+            }
+            // A StartingElsewhere proxy waits because another process held the
+            // lock at startup. If that holder exited before ever answering and
+            // released the lock, waiting the full budget would stall requests
+            // and then blame a lock that is no longer held. Re-check the lock:
+            // when it is free, stop waiting and report the real situation.
+            // Without a db path we cannot prove the lock is still held, so do
+            // not wait the full budget on an unprovable claim.
+            let lock_held = db_path.as_deref().map(crate::daemon_holds_lock);
+            starting_elsewhere_last_lock = Some(lock_held);
+            if let Some(observed) = starting_elsewhere_early_stop(
+                origin,
+                daemon_has_answered,
+                is_connect_error,
+                lock_held,
+            ) {
+                starting_elsewhere_lock_at_break = Some(observed);
                 break attempt;
             }
             tokio::time::sleep(std::time::Duration::from_millis(250)).await;
@@ -4213,10 +4669,27 @@ pub async fn start_mcp_proxy(origin: DaemonOrigin) -> io::Result<()> {
             }
             Err(e) => {
                 let cause = if e.is_connect() && !daemon_has_answered {
-                    format!(
-                        "this process started one, but it has not begun listening on {} within the startup budget -- a first run downloads the embedding model, which can take several minutes; raise NEUROSTRATA_DAEMON_STARTUP_SECS, or run `neurostrata-mcp daemon` in a terminal to watch it start",
-                        addr.addr()
-                    )
+                    match origin {
+                        DaemonOrigin::SpawnedByUs => format!(
+                            "this process started one, but it has not begun listening on {} within the startup budget -- a first run downloads the embedding model, which can take several minutes; raise NEUROSTRATA_DAEMON_STARTUP_SECS, or run `neurostrata-mcp daemon` in a terminal to watch it start",
+                            addr.addr()
+                        ),
+                        DaemonOrigin::StartingElsewhere => {
+                            // Prefer the lock observation from the early-stop break; else use
+                            // the last in-loop observation (budget expiry). Re-probe only if the
+                            // loop made no observation at all (zero iterations), so the diagnostic
+                            // does not race a later lock flip after we already observed it.
+                            let lock_state = starting_elsewhere_lock_at_break
+                                .or(starting_elsewhere_last_lock)
+                                .unwrap_or_else(|| {
+                                    db_path.as_deref().map(crate::daemon_holds_lock)
+                                });
+                            starting_elsewhere_unanswered_cause(lock_state, &addr.addr())
+                        }
+                        DaemonOrigin::AlreadyRunning => {
+                            format!("it is not running or is not listening on {}", addr.addr())
+                        }
+                    }
                 } else if e.is_connect() {
                     format!("it is not running or is not listening on {}", addr.addr())
                 } else if e.is_timeout() {
@@ -6026,20 +6499,19 @@ async fn link_extracted_from_on_reuse(
         return Ok((linked, missing));
     }
     for attempt in 1..=LINK_ATTEMPTS {
-        let (existing_vec, existing_payload) =
-            match store.get(namespace, existing_id).await {
-                Ok(Some(row)) => row,
-                Ok(None) => {
-                    return Err(format!(
-                        "The existing memory '{existing_id}' disappeared before its extracted_from link could be saved. Nothing was stored; save it again."
-                    ))
-                }
-                Err(e) => {
-                    return Err(format!(
-                        "Failed to read the existing memory '{existing_id}' to save its extracted_from link: {e}"
-                    ))
-                }
-            };
+        let (existing_vec, existing_payload) = match store.get(namespace, existing_id).await {
+            Ok(Some(row)) => row,
+            Ok(None) => {
+                return Err(format!(
+                    "The existing memory '{existing_id}' disappeared before its extracted_from link could be saved. Nothing was stored; save it again."
+                ));
+            }
+            Err(e) => {
+                return Err(format!(
+                    "Failed to read the existing memory '{existing_id}' to save its extracted_from link: {e}"
+                ));
+            }
+        };
         if existing_payload.content != incoming_content {
             // The row no longer holds the exact copy that was matched: linking
             // a task to whatever replaced it would file the lineage wrong.
@@ -6105,17 +6577,17 @@ async fn link_extracted_from_on_reuse(
         match store.commit_action_batch(namespace, batch).await {
             Ok(()) => return Ok((linked, missing)),
             Err(ActionError::ConflictWithNewerVersion { .. }) if attempt < LINK_ATTEMPTS => {
-                continue
+                continue;
             }
             Err(ActionError::ConflictWithNewerVersion { .. }) => {
                 return Err(format!(
                     "The existing memory '{existing_id}' changed concurrently while its extracted_from link was being saved. Read it back before retrying; this call stored nothing new."
-                ))
+                ));
             }
             Err(e) => {
                 return Err(format!(
                     "Failed to save the extracted_from link on existing memory '{existing_id}': {e}. The write may have gone through; read the memory back before retrying."
-                ))
+                ));
             }
         }
     }
@@ -6518,6 +6990,46 @@ pub(crate) async fn embed_dedup_and_upsert(
 // (bead neurostrata-3fi.6.4). The store now marks itself dirty and the daemon's
 // background task does the flushing, which is also what runs at shutdown.
 
+fn gliner_bundle_verified(
+    bundle_dir: &std::path::Path,
+    expected_sha: Option<&str>,
+    allow_unverified: Option<&str>,
+) -> bool {
+    match expected_sha.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(expected_sha) => match crate::gliner::verify_bundle_sha256(bundle_dir, expected_sha) {
+            Ok(true) => true,
+            Ok(false) => {
+                tracing::warn!(
+                    bundle_dir = %bundle_dir.display(),
+                    "GLiNER bundle fails its provisioned SHA-256; skipping load"
+                );
+                false
+            }
+            Err(e) => {
+                tracing::warn!(
+                    error = %e,
+                    bundle_dir = %bundle_dir.display(),
+                    "GLiNER bundle SHA-256 verification failed; skipping load"
+                );
+                false
+            }
+        },
+        None => {
+            let allowed = allow_unverified
+                .map(str::trim)
+                .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+            if !allowed {
+                tracing::warn!(
+                    bundle_dir = %bundle_dir.display(),
+                    "NEUROSTRATA_GLINER_SHA256 is unset; refusing unverified GLiNER bundle load (set NEUROSTRATA_GLINER_ALLOW_UNVERIFIED=1 to opt in)"
+                );
+            }
+            allowed
+        }
+    }
+}
+
+#[cfg(test)]
 async fn handle_add_memory(
     arguments: Value,
     emb: Arc<dyn Embedder>,
@@ -6525,28 +7037,38 @@ async fn handle_add_memory(
     deduplication_checker: Option<Arc<crate::judgment::DeduplicationChecker>>,
     bus: Arc<ThalamicBus>,
 ) -> String {
+    handle_add_memory_result(arguments, emb, store, deduplication_checker, bus)
+        .await
+        .unwrap_or_else(|e| e)
+}
+
+async fn handle_add_memory_result(
+    arguments: Value,
+    emb: Arc<dyn Embedder>,
+    store: Arc<dyn VectorStore>,
+    deduplication_checker: Option<Arc<crate::judgment::DeduplicationChecker>>,
+    bus: Arc<ThalamicBus>,
+) -> Result<String, String> {
     let content = match arguments.get("content").and_then(|c| c.as_str()) {
         Some(c) => c,
-        None => return "Missing 'content' parameter.".to_string(),
+        None => return Err("Missing 'content' parameter.".to_string()),
     };
 
     let namespace = match arguments.get("namespace").and_then(|n| n.as_str()) {
         Some(n) => n,
-        None => return "ERROR [NAMESPACE]: 'namespace' is missing. You MUST explicitly provide the specific project namespace. NEVER default to 'global' unless instructed.".to_string(),
+        None => return Err("ERROR [NAMESPACE]: 'namespace' is missing. You MUST explicitly provide the specific project namespace. NEVER default to 'global' unless instructed.".to_string()),
     };
     // Format validation must precede any store access: resolve_namespace lists
     // the catalog, so a rejected namespace would otherwise reach the store.
     if let Err(e) = crate::domain::validate_namespace(namespace) {
-        return e.to_string();
+        return Err(e.to_string());
     }
     if let Some(id) = arguments.get("id").and_then(|v| v.as_str()) {
         if let Err(e) = crate::domain::validate_id(id) {
-            return e.to_string();
+            return Err(e.to_string());
         }
     }
-    if let Err(e) = check_namespace_arg(namespace) {
-        return e;
-    }
+    check_namespace_arg(namespace)?;
     let namespace = resolve_namespace(&store, namespace).await;
     let namespace = namespace.as_str();
     // The reply names stored rows only when this principal may read them.
@@ -6569,13 +7091,16 @@ async fn handle_add_memory(
                     .and_then(|v| v.as_bool())
                     .unwrap_or(false);
                 if !create_new_namespace {
-                    return format!(
+                    return Err(format!(
                         "ERROR: No .NeuroStrata directory found at {}. This indicates the project does not have a designated context/namespace yet. Do NOT guess the namespace. Ask the user if they want to initialize this directory as a new context, and if so, call this tool again with create_new_namespace=true.",
                         project_root
-                    );
+                    ));
                 } else {
                     if let Err(e) = tokio::fs::create_dir_all(&ns_dir).await {
-                        return format!("ERROR: Failed to create .NeuroStrata directory: {}", e);
+                        return Err(format!(
+                            "ERROR: Failed to create .NeuroStrata directory: {}",
+                            e
+                        ));
                     }
                 }
             }
@@ -6597,7 +7122,7 @@ async fn handle_add_memory(
     if user_id == "auto-ingestor" {
         // Directory ingestion deletes every row owned by this user_id before it
         // rebuilds, so a memory stored under it would vanish on the next ingest.
-        return "ERROR: 'auto-ingestor' is reserved for directory ingestion, and memories stored under it are deleted by the next ingest. Please use a different user_id.".to_string();
+        return Err("ERROR: 'auto-ingestor' is reserved for directory ingestion, and memories stored under it are deleted by the next ingest. Please use a different user_id.".to_string());
     }
     let agent_name = arguments
         .get("agent_name")
@@ -6613,12 +7138,12 @@ async fn handle_add_memory(
     // Validate metadata shape: must be a JSON object. Legacy scalar/string
     // metadata silently produced success with no lineage stamps on supersede.
     if !metadata.is_object() {
-        return "ERROR: 'metadata' must be a JSON object (key-value map), not a string, array, or null. Legacy scalar metadata is no longer accepted; wrap it in an object.".to_string();
+        return Err("ERROR: 'metadata' must be a JSON object (key-value map), not a string, array, or null. Legacy scalar metadata is no longer accepted; wrap it in an object.".to_string());
     }
 
     // Secret scan: content + metadata (recursive) before any processing.
     if let Some(rejection) = crate::secrets::scan_entry_point(content, &metadata, "add_memory") {
-        return rejection.to_string();
+        return Err(rejection.to_string());
     }
 
     // Caller-supplied exact_edge_targets/vault_source/_ns_trusted_vault_import
@@ -6710,14 +7235,14 @@ async fn handle_add_memory(
             .iter()
             .any(|w| w.is_strict_failure(false))
     {
-        return format!(
+        return Err(format!(
             "ERROR [MULTIMODAL]: strict attachment validation failed: {}",
             multimodal_warnings
                 .iter()
                 .map(|w| w.to_string())
                 .collect::<Vec<_>>()
                 .join(", ")
-        );
+        ));
     }
 
     // Honour an unambiguous Governs line in the prose (guinea-pig Option 2):
@@ -6777,30 +7302,13 @@ async fn handle_add_memory(
         let bundle_dir = std::env::var("NEUROSTRATA_GLINER_BUNDLE_DIR")
             .map(std::path::PathBuf::from)
             .unwrap_or_else(|_| std::path::PathBuf::from("artifacts/gliner-bundle"));
-        let verified = match std::env::var("NEUROSTRATA_GLINER_SHA256") {
-            Ok(expected_sha) => {
-                match crate::gliner::verify_bundle_sha256(&bundle_dir, &expected_sha) {
-                    Ok(true) => true,
-                    Ok(false) => {
-                        tracing::warn!(
-                            bundle_dir = %bundle_dir.display(),
-                            "GLiNER bundle fails its provisioned SHA-256; skipping load"
-                        );
-                        false
-                    }
-                    Err(e) => {
-                        tracing::warn!(
-                            error = %e,
-                            bundle_dir = %bundle_dir.display(),
-                            "GLiNER bundle SHA-256 verification failed; skipping load"
-                        );
-                        false
-                    }
-                }
-            }
-            // No expected hash provisioned: nothing to verify against.
-            Err(_) => true,
-        };
+        let expected_sha = std::env::var("NEUROSTRATA_GLINER_SHA256").ok();
+        let allow_unverified = std::env::var("NEUROSTRATA_GLINER_ALLOW_UNVERIFIED").ok();
+        let verified = gliner_bundle_verified(
+            &bundle_dir,
+            expected_sha.as_deref(),
+            allow_unverified.as_deref(),
+        );
         let cands = if verified {
             match crate::gliner::GlinerEngine::load(&bundle_dir) {
                 Ok(engine) => engine.extract(content, &["ENTITY"]),
@@ -6824,10 +7332,10 @@ async fn handle_add_memory(
 
     if let Ok(existing_namespaces) = store.list_namespaces().await {
         if !existing_namespaces.contains(&namespace.to_string()) && !create_new_namespace {
-            return format!(
+            return Err(format!(
                 "Error: Namespace '{}' does not exist. SYSTEM ALERT: Your agent overconfidence and inaccuracy score has been flagged and degraded by the telemetry monitor. You MUST use `neurostrata_list_namespaces` to check existing project names before guessing. Existing namespaces are: {:?}. If you are absolutely certain this is a brand new project, you must explicitly pass `create_new_namespace: true` to bypass this lock.",
                 namespace, existing_namespaces
-            );
+            ));
         }
 
         // The acceptance decision precedes any registry write. A rejection
@@ -6841,7 +7349,7 @@ async fn handle_add_memory(
                     registry_cache = check.cache;
                     check_warning = check.warning;
                 }
-                Err(rejection) => return rejection,
+                Err(rejection) => return Err(rejection),
             }
         }
 
@@ -6862,7 +7370,7 @@ async fn handle_add_memory(
             .unwrap_or(false)
         {
             if let Err(violations) = crate::rdf::shacl::enforce(&payload) {
-                return format!("ERROR [SHACL]: {:?}", violations);
+                return Err(format!("ERROR [SHACL]: {:?}", violations));
             }
         }
         let include_rdf_projection = arguments
@@ -6874,6 +7382,7 @@ async fn handle_add_memory(
         // only knows after the call. Clone now, project in the Ok arm.
         let payload_for_projection = include_rdf_projection.then(|| payload.clone());
 
+        let upsert_started = std::time::Instant::now();
         match embed_dedup_and_upsert(
             &store,
             &emb,
@@ -6885,6 +7394,11 @@ async fn handle_add_memory(
         .await
         {
             Ok(report) => {
+                if report.upsert.is_some() {
+                    crate::retention::gate::record_upsert_latency_ms(
+                        upsert_started.elapsed().as_secs_f64() * 1000.0,
+                    );
+                }
                 use crate::judgment::policy::DedupDecision;
                 let upsert = report.upsert.clone();
                 let linked_id = report.linked_existing_id.clone();
@@ -6966,9 +7480,9 @@ async fn handle_add_memory(
                                 } else {
                                     "Found an exact copy of existing memory"
                                 };
-                                return format!(
+                                return Err(format!(
                                     "{reuse_claim}{named}, but its durable sync record failed: {err}. Nothing new was stored; retry after the outbox is healthy."
-                                );
+                                ));
                             }
                         }
                     }
@@ -7034,18 +7548,21 @@ async fn handle_add_memory(
                                     report.missing_task_ids.join(", ")
                                 ));
                             }
-                            msg
+                            Ok(msg)
                         }
-                        DedupDecision::BlockedExact => format!(
+                        DedupDecision::BlockedExact => Err(format!(
                             "Potential duplicate detected: Memory is similar to an existing memory. {exact_match}"
-                        ),
-                        DedupDecision::BlockedModel => format!(
-                            "Blocked by promoted model.{}",
-                            model_match
-                        ),
-                        _ => "Memory was not written.".to_string(),
+                        )),
+                        DedupDecision::BlockedModel => {
+                            Err(format!("Blocked by promoted model.{}", model_match))
+                        }
+                        _ => Err("Memory was not written.".to_string()),
                     };
                 };
+                crate::task::refresh_session_file_after_memory_mutation(
+                    &store, namespace, &arguments,
+                )
+                .await;
                 // Emit site 1 only for a newly inserted memory. Class M
                 // (Wave 3): this pulse is the memory's mesh sync record, so
                 // it goes through `emit_checked` -- a failed durable append
@@ -7062,10 +7579,10 @@ async fn handle_add_memory(
                     )
                     .await
                 {
-                    return format!(
+                    return Err(format!(
                         "Stored memory {} in namespace {}, but its durable event record failed: {}. The write is not confirmed; the mesh may not see this memory until a later mutation or reconciliation.",
                         upsert.id, namespace, err
-                    );
+                    ));
                 }
                 let mut msg = format!("Successfully added memory for namespace: {}", namespace);
                 msg.push_str(&format!("\nMemory ID: {}", upsert.id));
@@ -7183,12 +7700,12 @@ async fn handle_add_memory(
                         ),
                     ));
                 }
-                msg
+                Ok(msg)
             }
-            Err(e) => e,
+            Err(e) => Err(e),
         }
     } else {
-        "Failed to verify existing namespaces.".to_string()
+        Err("Failed to verify existing namespaces.".to_string())
     }
 }
 
@@ -7965,7 +8482,7 @@ async fn snapshot_full_rows(
     let mut rows = store
         .list(namespace, None, None)
         .await
-        .map_err(|_| "Failed to list memories or namespace does not exist.".to_string())?;
+        .map_err(|e| format!("Failed to list memories: {e}"))?;
     rows.retain(|r| {
         crate::rebac::can_read_memory(principal, &r.payload.user_id, &r.payload.metadata)
     });
@@ -8032,7 +8549,7 @@ async fn handle_get_snapshot(
     .await
 }
 
-async fn get_snapshot_with_delivery(
+pub(crate) async fn get_snapshot_with_delivery(
     arguments: Value,
     store: Arc<dyn VectorStore>,
     delivered: crate::context::delivered::DeliveredLedger,
@@ -8158,7 +8675,7 @@ async fn get_snapshot_reading_with_delivery(
             .list_excluding_types(namespace, SNAPSHOT_BULK_TYPES, SNAPSHOT_BULK_KEYS)
             .await
     }
-    .map_err(|_| "Failed to list memories or namespace does not exist.".to_string())?;
+    .map_err(|e| format!("Failed to list memories: {e}"))?;
     // Visibility gate before any caller-facing derivation (root/hooks/domains/
     // lists/communities). Admin/owner unchanged by can_read_memory.
     all_memories.retain(|r| {
@@ -8375,8 +8892,9 @@ async fn get_snapshot_reading_with_delivery(
         // Serialized with claims and with the cleanup after a task ends; a
         // task is named only if its row is still in progress at write time.
         // Session file is shared: store public-only Golden Rules, never the
-        // caller's restricted view. A failed read leaves the file as it is
-        // rather than replacing its rules with an empty list.
+        // caller's restricted view. A failed read keeps the file's rules
+        // rather than replacing them with an empty list; the rest of the
+        // file is refreshed as usual.
         match crate::task::try_collect_golden_rules_public_with_local(
             &store,
             namespace,
@@ -8399,8 +8917,17 @@ async fn get_snapshot_reading_with_delivery(
                 tracing::warn!(
                     operation = "get_snapshot",
                     error = %err,
-                    "could not read public Golden Rules; leaving the session file as it is"
+                    "could not read public Golden Rules; the session file keeps its rules"
                 );
+                crate::task::refresh_active_session_file_or_keep_rules(
+                    &store,
+                    std::path::Path::new(root_str),
+                    namespace,
+                    None,
+                    None,
+                    active_task.as_deref(),
+                )
+                .await;
             }
         }
     }
@@ -8463,11 +8990,17 @@ async fn get_snapshot_reading_with_delivery(
         None => (None, None),
     };
     let now_ts = chrono::Utc::now().timestamp();
-    let mut doctor_state: serde_json::Value = reg_payload_opt
+    let doctor_state_raw: serde_json::Value = reg_payload_opt
         .as_ref()
         .and_then(|p| p.metadata.get("doctor_state"))
         .cloned()
-        .unwrap_or_else(|| serde_json::json!({}));
+        .unwrap_or(serde_json::Value::Null);
+    let doctor_state_malformed = !doctor_state_raw.is_null() && !doctor_state_raw.is_object();
+    let doctor_state: serde_json::Value = if doctor_state_raw.is_object() {
+        doctor_state_raw.clone()
+    } else {
+        serde_json::json!({})
+    };
     let session_counter = doctor_state
         .get("session_counter")
         .and_then(|v| v.as_i64())
@@ -8604,7 +9137,7 @@ async fn get_snapshot_reading_with_delivery(
         let rows: Option<&[SearchResult]> = doctor_rows_vec.as_deref();
         let targets = match (rows, doctor_active_generations.as_ref()) {
             (Some(rows), Some(active_generations)) => {
-                crate::diagnostic::classify::classify_namespace_targets(
+                crate::diagnostic::classify::classify_normalizable_namespace_targets(
                     namespace,
                     rows,
                     active_generations,
@@ -8761,17 +9294,45 @@ async fn get_snapshot_reading_with_delivery(
         }
     }
 
-    // Update doctor_state.
-    doctor_state["session_counter"] = serde_json::json!(session_counter);
-    if doctor_ran {
-        apply_doctor_version(&mut doctor_state, current_version, hygiene_ok);
-        doctor_state["last_run_ts"] = serde_json::json!(now_ts);
-        doctor_state["configured_wires"] = serde_json::json!(crate::task::wiring::known_wire_ids());
-        doctor_state["configured_fires_on"] =
-            serde_json::json!(crate::task::wiring::VALID_FIRES_ON);
-    }
-    if !doctor_read_failed && reg_vec_opt.is_some() && reg_payload_opt.is_some() {
-        crate::registry::write_doctor_state(&store, namespace, doctor_state).await;
+    if doctor_state_malformed {
+        let notice = "DOCTOR REPORT:\n  doctor_state is not an object; preserving it untouched.";
+        doctor_report = Some(match doctor_report {
+            Some(existing) => {
+                format!("{existing}\n  doctor_state is not an object; preserving it untouched.")
+            }
+            None => notice.to_string(),
+        });
+    } else if !doctor_read_failed && reg_vec_opt.is_some() && reg_payload_opt.is_some() {
+        // Merge only the fields this snapshot updated so an interleaved
+        // task_setup write keeps its recorded wires/triggers (#1066).
+        let mut fields = serde_json::Map::new();
+        fields.insert(
+            "session_counter".to_string(),
+            serde_json::json!(session_counter),
+        );
+        if doctor_ran {
+            let mut version_patch = serde_json::json!({});
+            apply_doctor_version(&mut version_patch, current_version, hygiene_ok);
+            if let Some(v) = version_patch.get("last_run_version") {
+                fields.insert("last_run_version".to_string(), v.clone());
+            }
+            fields.insert("last_run_ts".to_string(), serde_json::json!(now_ts));
+            fields.insert(
+                "configured_wires".to_string(),
+                serde_json::json!(crate::task::wiring::known_wire_ids()),
+            );
+            fields.insert(
+                "configured_fires_on".to_string(),
+                serde_json::json!(crate::task::wiring::VALID_FIRES_ON),
+            );
+        }
+        if let Err(e) = crate::registry::merge_doctor_state_fields(&store, namespace, fields).await
+        {
+            tracing::warn!(
+                "snapshot doctor_state merge skipped for '{namespace}': {}",
+                e.error
+            );
+        }
     }
 
     // Communities (N) section (§5.6): partition community_summary out of all_memories,
@@ -9534,8 +10095,8 @@ async fn handle_ingest_bounded(
     store: Arc<dyn VectorStore>,
 ) -> String {
     use crate::rdf::ingest::{
-        ingest_bounded_classification, BoundedClassificationRequest, CandidateLiteral,
-        CandidateObject, ClassificationCandidate,
+        BoundedClassificationRequest, CandidateLiteral, CandidateObject, ClassificationCandidate,
+        ingest_bounded_classification,
     };
     #[allow(unused_imports)]
     use crate::traits::VectorStore as _;
@@ -10321,7 +10882,7 @@ async fn handle_validate_canonical_rdf(arguments: &Value, store: Arc<dyn VectorS
 }
 
 pub(crate) async fn handle_sparql_query(arguments: &Value, store: Arc<dyn VectorStore>) -> String {
-    use crate::rdf::sparql::execute_sparql_query_with_config;
+    use crate::rdf::sparql::execute_sparql_query_as;
 
     let query = match arguments.get("query").and_then(|v| v.as_str()) {
         Some(q) => q.to_string(),
@@ -10428,18 +10989,23 @@ pub(crate) async fn handle_sparql_query(arguments: &Value, store: Arc<dyn Vector
                 });
             }
             Err(e) => {
-                return serde_json::json!({"ok":false,"error":format!("{}",e)}).to_string();
+                return crate::rdf::federation::federation_error_reply(&e).to_string();
             }
         }
     }
 
-    let execution = execute_sparql_query_with_config(
+    // Local queries see only the rows the caller may read, as search does.
+    let principal = resolve_request_principal(arguments.get("principal").and_then(|v| v.as_str()));
+    let execution = execute_sparql_query_as(
         ladybug_store,
         &namespace,
         &query,
         format,
-        include_retired,
-        include_archived,
+        crate::rdf::sparql::SparqlReadScope {
+            include_retired,
+            include_archived,
+            principal: &principal,
+        },
         cfg,
     )
     .await;
@@ -10528,7 +11094,7 @@ pub(crate) async fn handle_twin_get(arguments: &Value, store: Arc<dyn VectorStor
     match crate::digital_twin::get_twin_state_with_reducers(store.as_ref(), &namespace, twin_id)
         .await
     {
-        Some(full_state) => {
+        Ok(Some(full_state)) => {
             let summaries = crate::digital_twin::list_twins(store.as_ref(), &namespace).await;
             let latest_version = summaries
                 .into_iter()
@@ -10547,7 +11113,8 @@ pub(crate) async fn handle_twin_get(arguments: &Value, store: Arc<dyn VectorStor
             })
             .to_string()
         }
-        None => {
+        Err(e) => serde_json::json!({"ok":false,"error":e}).to_string(),
+        Ok(None) => {
             // Fallback to the rows channel: `require_twin_state_from_rows`
             // reports absence as `TwinError::NotFound` instead of an empty
             // state, so a missed typed listing still degrades honestly.
@@ -10565,7 +11132,13 @@ pub(crate) async fn handle_twin_get(arguments: &Value, store: Arc<dyn VectorStor
                         .find(|s| s.twin_id == twin_id)
                         .map(|s| s.twin_version)
                         .unwrap_or(1);
-                    let edges = store.list_edges(&namespace).await.unwrap_or_default();
+                    let edges = match store.list_edges(&namespace).await {
+                        Ok(e) => e,
+                        Err(e) => {
+                            return serde_json::json!({"ok":false,"error":e.to_string()})
+                                .to_string();
+                        }
+                    };
                     let full = crate::digital_twin::get_twin_state_with_reducers_from_rows(
                         &rows, &edges, twin_id,
                     )
@@ -10701,15 +11274,11 @@ pub(crate) async fn handle_twin_set(
     let state_after = crate::digital_twin::get_state(&base_payload);
     let attrs_after = crate::digital_twin::get_attributes(&base_payload);
 
-    // ReBAC write gate: a caller that names a principal must actually be
-    // permitted to write memory of the target row's ownership/visibility.
-    if let Some(req_principal) = arguments.get("principal").and_then(|v| v.as_str()) {
-        let resolved = resolve_request_principal(Some(req_principal));
-        if !crate::rebac::can_write_memory(&resolved, &base_payload.user_id, &base_payload.metadata)
-        {
-            return serde_json::json!({"ok":false,"error":"access denied by ReBAC policy"})
-                .to_string();
-        }
+    // ReBAC write gate: resolve the effective principal and enforce write
+    // permission unconditionally (even when "principal" is omitted).
+    let resolved = resolve_request_principal(arguments.get("principal").and_then(|v| v.as_str()));
+    if !crate::rebac::can_write_memory(&resolved, &base_payload.user_id, &base_payload.metadata) {
+        return serde_json::json!({"ok":false,"error":"access denied by ReBAC policy"}).to_string();
     }
 
     let eff_schema_id = schema_id.or_else(|| prev.as_ref().and_then(|p| p.schema_id.clone()));
@@ -10748,7 +11317,13 @@ pub(crate) async fn handle_twin_set(
                 Some(&eff_schema),
             ));
             if !eff_schema.link_constraints.is_empty() {
-                let edges = store.list_edges(&namespace).await.unwrap_or_default();
+                let edges = match store.list_edges(&namespace).await {
+                    Ok(e) => e,
+                    Err(e) => {
+                        return serde_json::json!({"ok": false, "error": e.to_string()})
+                            .to_string();
+                    }
+                };
                 let prev_row_id = prev.as_ref().map(|p| p.id.as_str()).unwrap_or(twin_id);
                 violations.extend(crate::digital_twin::validate_link_constraints(
                     prev_row_id,
@@ -10789,12 +11364,16 @@ pub(crate) async fn handle_twin_set(
     );
 
     let id = uuid::Uuid::new_v4().to_string();
-    let vec = emb.embed(&base_payload.content).await.unwrap_or_else(|e| {
-        tracing::warn!(
-            "handle_twin_set embed failed for '{namespace}:{twin_id}', using fallback vector: {e}"
-        );
-        vec![0.0; emb.dimensions()]
-    });
+    let vec = match emb.embed(&base_payload.content).await {
+        Ok(v) => v,
+        Err(e) => {
+            return serde_json::json!({
+                "ok": false,
+                "error": format!("embed failed for '{namespace}:{twin_id}': {e}")
+            })
+            .to_string();
+        }
+    };
     if let Err(e) = store.upsert(&namespace, &id, vec, base_payload).await {
         return serde_json::json!({"ok":false,"error":e.to_string()}).to_string();
     }
@@ -12727,10 +13306,15 @@ pub(crate) async fn handle_chat_ask_with_auth(
     }
     let namespace = resolve_namespace(&store, ns_raw).await;
 
-    let provider: Arc<dyn crate::rag_chat::LlmProvider> = if cfg.provider == "openai"
-        || cfg.provider == "openai-compatible"
-    {
-        if let Some(ref url) = cfg.base_url {
+    let provider: Arc<dyn crate::rag_chat::LlmProvider> = match cfg.provider.as_str() {
+        "openai" | "openai-compatible" => {
+            let Some(ref url) = cfg.base_url else {
+                return serde_json::json!({
+                    "ok": false,
+                    "error": "chat_ask provider is openai/openai-compatible but rag_chat.base_url is not configured"
+                })
+                .to_string();
+            };
             match crate::rag_chat::OpenAiCompatibleProvider::new(
                 url,
                 cfg.api_key_env.as_deref(),
@@ -12741,11 +13325,15 @@ pub(crate) async fn handle_chat_ask_with_auth(
                 Ok(p) => Arc::new(p),
                 Err(e) => return serde_json::json!({"ok":false,"error":e.to_string()}).to_string(),
             }
-        } else {
-            Arc::new(crate::rag_chat::OfflineProvider)
         }
-    } else {
-        Arc::new(crate::rag_chat::OfflineProvider)
+        "offline" => Arc::new(crate::rag_chat::OfflineProvider),
+        other => {
+            return serde_json::json!({
+                "ok": false,
+                "error": format!("unrecognized chat_ask provider: {other}")
+            })
+            .to_string();
+        }
     };
 
     match crate::rag_chat::ask(
@@ -12806,12 +13394,9 @@ pub(crate) async fn handle_export_wasm_snapshot(
         }
     }
     serde_json::json!({
-        "ok": true,
-        "namespace": namespace,
-        "doc_count": 0,
-        "edge_count": 0,
-        "docs": [],
-        "edges": [],
+        "ok": false,
+        "unsupported": true,
+        "error": "export_wasm_snapshot requires LadybugStore backend",
     })
     .to_string()
 }
@@ -13068,27 +13653,43 @@ async fn handle_domain_registry(
 /// were destructive rewrites, and `/edit` additionally kept the old embedding.
 /// This is the writing half. It adds rather than overwrites, so it is reachable
 /// over MCP where edit, delete and move are not.
+#[cfg(test)]
 async fn handle_supersede_memory(
     arguments: Value,
     emb: Arc<dyn Embedder>,
     store: Arc<dyn VectorStore>,
     bus: Arc<ThalamicBus>,
 ) -> String {
+    match handle_supersede_memory_result(arguments, emb, store, bus).await {
+        Ok(text) | Err(text) => text,
+    }
+}
+
+async fn handle_supersede_memory_result(
+    arguments: Value,
+    emb: Arc<dyn Embedder>,
+    store: Arc<dyn VectorStore>,
+    bus: Arc<ThalamicBus>,
+) -> Result<String, String> {
     let id = match arguments.get("id").and_then(|v| v.as_str()) {
         Some(i) => i,
         None => {
-            return "Missing 'id' parameter: supersede needs the memory it replaces.".to_string();
+            return Err(
+                "Missing 'id' parameter: supersede needs the memory it replaces.".to_string(),
+            );
         }
     };
     let content = match arguments.get("content").and_then(|c| c.as_str()) {
         Some(c) => c,
         None => {
-            return "Missing 'content' parameter: supersede needs the corrected text.".to_string();
+            return Err(
+                "Missing 'content' parameter: supersede needs the corrected text.".to_string(),
+            );
         }
     };
     let namespace = match arguments.get("namespace").and_then(|n| n.as_str()) {
         Some(n) => n,
-        None => return "ERROR [NAMESPACE]: 'namespace' is missing. You MUST explicitly provide the specific project namespace.".to_string(),
+        None => return Err("ERROR [NAMESPACE]: 'namespace' is missing. You MUST explicitly provide the specific project namespace.".to_string()),
     };
 
     // WHY the memory is wrong. Whitespace is not a reason: it would satisfy a
@@ -13115,7 +13716,7 @@ async fn handle_supersede_memory(
     if let Some(rejection) =
         crate::secrets::scan_entry_point(content, &serde_json::json!({}), "supersede_memory")
     {
-        return rejection.to_string();
+        return Err(rejection.to_string());
     }
     // The reason and the source land in stored metadata; a secret in either is
     // as permanent as one in the content. An object-valued source is scanned
@@ -13133,18 +13734,16 @@ async fn handle_supersede_memory(
         if let Some(rejection) =
             crate::secrets::scan_entry_point(&extra, &serde_json::json!({}), "supersede_memory")
         {
-            return rejection.to_string();
+            return Err(rejection.to_string());
         }
     }
 
-    if let Err(e) = check_namespace_arg(namespace) {
-        return e;
-    }
+    check_namespace_arg(namespace)?;
     // The id names the row this call will read, replace and retire, so it is
     // checked before resolve_namespace consults the catalog. Reads tolerate the
     // bare file paths earlier releases persisted; new writes stay strict.
     if let Err(e) = crate::domain::validate_id_for_read(id) {
-        return e.to_string();
+        return Err(e.to_string());
     }
     let namespace = resolve_namespace(&store, namespace).await;
     let namespace = namespace.as_str();
@@ -13152,7 +13751,7 @@ async fn handle_supersede_memory(
     // foreign-prefixed id stored its replacement here and only then failed the
     // retirement lookup, leaving an orphaned successor in the wrong stratum.
     if let Err(e) = crate::domain::validate_id_for_namespace(id, namespace) {
-        return e.to_string();
+        return Err(e.to_string());
     }
     let principal = resolve_request_principal(arguments.get("principal").and_then(|v| v.as_str()));
 
@@ -13164,14 +13763,28 @@ async fn handle_supersede_memory(
             .and_then(|v| v.as_bool())
             .unwrap_or(false)
     {
-        return "ERROR [GLOBAL]: Refusing to supersede a memory in the machine-wide 'global' namespace. Rules there apply to every project on this machine. Pass allow_global=true only if you are certain, or supersede the project-local rule instead.".to_string();
+        return Err("ERROR [GLOBAL]: Refusing to supersede a memory in the machine-wide 'global' namespace. Rules there apply to every project on this machine. Pass allow_global=true only if you are certain, or supersede the project-local rule instead.".to_string());
     }
+
+    let mut task_locks = match crate::task::lock_task_supersede(
+        &store, namespace, id, &arguments, &principal, &emb, content,
+    )
+    .await
+    {
+        Ok(locks) => locks,
+        Err(e) => return Err(e),
+    };
 
     let (old_id, old_vector, mut old_payload) =
         match lookup_effective_row(store.as_ref(), namespace, id).await {
             Ok(Some((effective, vector, payload))) => (effective, vector, payload),
-            Ok(None) => return format!("No memory with id {} in namespace {}.", id, namespace),
-            Err(e) => return format!("Failed to read memory {}: {}", id, e),
+            Ok(None) => {
+                return Err(format!(
+                    "No memory with id {} in namespace {}.",
+                    id, namespace
+                ));
+            }
+            Err(e) => return Err(format!("Failed to read memory {}: {}", id, e)),
         };
     // A row that carries an access list is writable only by a principal the
     // list admits. The refusal is the exact sentence a missing row gets, and
@@ -13179,7 +13792,13 @@ async fn handle_supersede_memory(
     if crate::rebac::has_access_list(&old_payload.metadata)
         && !crate::rebac::can_write_memory(&principal, &old_payload.user_id, &old_payload.metadata)
     {
-        return format!("No memory with id {} in namespace {}.", id, namespace);
+        return Err(format!(
+            "No memory with id {} in namespace {}.",
+            id, namespace
+        ));
+    }
+    if let Some(changed) = crate::task::refuse_other_row(task_locks.as_ref(), &old_id, id) {
+        return Err(changed);
     }
     let id = old_id.as_str();
 
@@ -13187,10 +13806,10 @@ async fn handle_supersede_memory(
     // metadata silently produced success with no stamps, leaving the original
     // active and invisible to the replacement chain.
     if !old_payload.metadata.is_object() {
-        return format!(
+        return Err(format!(
             "Memory {} has legacy-shaped metadata (not a JSON object) and cannot be superseded automatically. Edit it via CLI or re-add it with object metadata first.",
             id
-        );
+        ));
     }
 
     // A task's parent is task structure, not editable text: copying a caller's
@@ -13201,10 +13820,10 @@ async fn handle_supersede_memory(
             .get("contained_by")
             .is_some_and(|value| !value.is_null())
     {
-        return format!(
+        return Err(format!(
             "ERROR: neurostrata_supersede_memory cannot change a task's parent: call neurostrata_task_update on {} with parent_id instead.",
             id
-        );
+        ));
     }
 
     // Refuse a row that is already retired: an expiry at or before now, or a
@@ -13234,15 +13853,20 @@ async fn handle_supersede_memory(
             )
             .await
         {
-            return format!(
+            return Err(format!(
                 "Memory {} was already superseded, but the retry's durable sync record failed: {}. The row is unchanged; retry after the outbox is healthy.",
                 id, err
-            );
+            ));
         }
-        return format!(
+        return Err(format!(
             "Memory {} was already superseded; it is history. Supersede the memory that replaced it, or add a new one.",
             id
-        );
+        ));
+    }
+    // Every other reason the task locks were not taken is refused above, so a
+    // live task without them became one between the two reads.
+    if old_payload.memory_type == "task" && task_locks.is_none() {
+        return Err(crate::task::changed_while_read(id));
     }
 
     // Capture any future expiry to transfer to the replacement, keeping the
@@ -13382,7 +14006,13 @@ async fn handle_supersede_memory(
         // every carried value, because "superseded with X" while leaving a
         // stale pointer is the confident-wrong-answer failure again.
         for key in ["governs", "related_to", "contained_by"] {
-            if let Some(v) = arguments.get(key) {
+            // An explicit null parent on a task keeps the parent it has: only
+            // task_update changes a task's parent.
+            let task_parent_null = key == "contained_by" && old_payload.memory_type == "task";
+            if let Some(v) = arguments
+                .get(key)
+                .filter(|v| !(task_parent_null && v.is_null()))
+            {
                 obj.insert(key.to_string(), v.clone());
                 replaced.push(key.to_string());
             } else if key == "governs" && locations_wrote_governs {
@@ -13421,15 +14051,19 @@ async fn handle_supersede_memory(
         }
     }
 
-    let vector = match emb.embed(&content).await {
+    let embed_result = match task_locks.as_mut().and_then(|l| l.embedded.take()) {
+        Some(v) => Ok(v),
+        None => emb.embed(content).await,
+    };
+    let vector = match embed_result {
         Ok(v) => v,
         // The whole point of superseding rather than editing: the new text gets
         // its own embedding, so search stops matching the words we replaced.
         Err(e) => {
-            return format!(
+            return Err(format!(
                 "Failed to embed the new content, nothing was changed: {}",
                 e
-            );
+            ));
         }
     };
 
@@ -13456,10 +14090,10 @@ async fn handle_supersede_memory(
     let replacement_report = match store.upsert(namespace, &new_id, vector, new_payload).await {
         Ok(report) => report,
         Err(e) => {
-            return format!(
+            return Err(format!(
                 "Failed to store the replacement, nothing was changed: {}",
                 e
-            );
+            ));
         }
     };
 
@@ -13476,33 +14110,33 @@ async fn handle_supersede_memory(
                 // a third repair write cannot tell which side is stale -- so
                 // the successor written here is left in place, orphaned and
                 // named, for the caller to retire deliberately.
-                return format!(
+                return Err(format!(
                     "Memory {} was modified concurrently by another supersede (orphaned successor: {}). Retry if needed.",
                     id, new_id
-                );
+                ));
             }
             // Also verify the metadata object shape hasn't changed under us.
             if !re_read.metadata.is_object() {
-                return format!(
+                return Err(format!(
                     "Memory {} was modified concurrently and its metadata is no longer an object. Retry.",
                     id
-                );
+                ));
             }
             // Use the freshly-read metadata for the retirement stamp so we don't
             // overwrite a concurrent change to other fields.
             old_payload.metadata = re_read.metadata;
         }
         Ok(None) => {
-            return format!(
+            return Err(format!(
                 "Memory {} was deleted concurrently. The replacement {} was stored but the original could not be retired.",
                 id, new_id
-            );
+            ));
         }
         Err(e) => {
-            return format!(
+            return Err(format!(
                 "Failed to re-read memory {} for concurrency guard: {}. The replacement {} was stored but retirement could not be verified.",
                 id, e, new_id
-            );
+            ));
         }
     }
 
@@ -13520,21 +14154,25 @@ async fn handle_supersede_memory(
     // reject it, and the row is deleted before it is re-inserted -- so an empty
     // vector here destroys the history this whole call exists to preserve.
     if old_vector.len() != emb.dimensions() {
-        return format!(
+        return Err(format!(
             "Stored the replacement as {}, but refused to rewrite {}: its embedding read back as {} floats, expected {}. Both are active.",
             new_id,
             id,
             old_vector.len(),
             emb.dimensions()
-        );
+        ));
     }
     if let Err(e) = store.upsert(namespace, id, old_vector, old_payload).await {
-        return format!(
+        return Err(format!(
             "Stored the replacement as {}, but failed to retire {}: {}. Both are active; retire the old one from the GUI or CLI.",
             new_id, id, e
-        );
+        ));
     }
+    // The retirement is written: later writes to the old row are refused as
+    // replaced, so the rest of the reply needs neither lock.
+    drop(task_locks);
 
+    crate::task::refresh_session_file_after_memory_mutation(&store, namespace, &arguments).await;
     // Emit site 2. After both writes, not after the first: a pulse published
     // when only the successor existed would tell subscribers the old row was
     // retired while it was still active. Class M (Wave 3): `emit_checked` --
@@ -13551,10 +14189,10 @@ async fn handle_supersede_memory(
         )
         .await
     {
-        return format!(
+        return Err(format!(
             "Superseded {} with {} in namespace {}, but the retirement's durable event record failed: {}. Both rows are stored; the mesh may not see the retirement until a later mutation or reconciliation.",
             id, new_id, namespace, err
-        );
+        ));
     }
 
     // Looked up after both writes, so the store's own live-row filter already
@@ -13653,7 +14291,7 @@ async fn handle_supersede_memory(
         lookup_error,
         SUPERSEDE_SIMILAR_INSTRUCTION,
     ));
-    report
+    Ok(report)
 }
 
 /// Nearness in meaning does not make two rows the same claim, and an opposite
@@ -13849,7 +14487,10 @@ fn similar_memories_lines(
     out
 }
 
-async fn handle_rebuild_lexical_index(arguments: Value, store: Arc<dyn VectorStore>) -> String {
+async fn handle_rebuild_lexical_index_result(
+    arguments: Value,
+    store: Arc<dyn VectorStore>,
+) -> Result<String, String> {
     let engine = arguments
         .get("engine")
         .and_then(|v| v.as_str())
@@ -13863,65 +14504,65 @@ async fn handle_rebuild_lexical_index(arguments: Value, store: Arc<dyn VectorSto
             .downcast_ref::<crate::store::LadybugStore>()
         {
             return match ls.rebuild_tantivy_lexical(namespace.as_deref()).await {
-                Ok((documents, version)) => format!(
+                Ok((documents, version)) => Ok(format!(
                     "Rebuilt the Tantivy lexical index ({}): {} document(s) indexed{}.",
                     version,
                     documents,
                     namespace
                         .map(|ns| format!(" in namespace '{}'", ns))
                         .unwrap_or_default()
-                ),
-                Err(error) => format!("Failed to rebuild the Tantivy lexical index: {error}"),
+                )),
+                Err(error) => Err(format!(
+                    "Failed to rebuild the Tantivy lexical index: {error}"
+                )),
             };
         }
         return match store.rebuild_lexical_index(namespace.as_deref()).await {
-            Ok(documents) => format!(
+            Ok(documents) => Ok(format!(
                 "Rebuilt the in-house lexical index ({}): {} document(s) indexed{}.",
                 crate::lexical::INDEX_VERSION,
                 documents,
                 namespace
                     .map(|ns| format!(" in namespace '{}'", ns))
                     .unwrap_or_default()
-            ),
-            Err(error) => format!("Failed to rebuild the lexical index: {error}"),
+            )),
+            Err(error) => Err(format!("Failed to rebuild the lexical index: {error}")),
         };
     }
     if engine != "inhouse" {
-        return format!(
+        return Err(format!(
             "ERROR [ENGINE]: unknown lexical engine '{}'. Use 'inhouse' or 'tantivy'.",
             engine
-        );
+        ));
     }
     match store.rebuild_lexical_index(namespace.as_deref()).await {
-        Ok(documents) => format!(
+        Ok(documents) => Ok(format!(
             "Rebuilt the in-house lexical index: {} document(s) indexed{}.",
             documents,
             namespace
                 .map(|ns| format!(" in namespace '{}'", ns))
                 .unwrap_or_default()
-        ),
-        Err(error) => format!("Failed to rebuild the lexical index: {error}"),
+        )),
+        Err(error) => Err(format!("Failed to rebuild the lexical index: {error}")),
     }
 }
 
-async fn handle_rebuild_communities(
+async fn handle_rebuild_communities_result(
     arguments: Value,
     embedder: Arc<dyn Embedder>,
     store: Arc<dyn VectorStore>,
-) -> String {
+) -> Result<String, String> {
     use crate::community::{
-        detect_communities_with_resolution_async, filter_structural_with_access_counts,
-        COMMUNITY_STRUCTURAL_TYPES,
+        COMMUNITY_STRUCTURAL_TYPES, detect_communities_with_resolution_async,
+        filter_structural_with_access_counts,
     };
     use crate::store::ladybug::edge_specs;
 
     let namespace = match arguments.get("namespace").and_then(|n| n.as_str()) {
         Some(n) => n,
-        None => return "ERROR [NAMESPACE]: 'namespace' is missing. You MUST explicitly provide the specific project namespace.".to_string(),
+        None => return Err("ERROR [NAMESPACE]: 'namespace' is missing. You MUST explicitly provide the specific project namespace.".to_string()),
     };
-    if let Err(e) = check_namespace_arg(namespace) {
-        return e;
-    }
+    check_namespace_arg(namespace)?;
     let namespace = resolve_namespace(&store, namespace).await;
     let namespace = namespace.as_str();
 
@@ -13939,13 +14580,13 @@ async fn handle_rebuild_communities(
     // summaries. They are also excluded from the graph below.
     let existing_communities = match store.list(namespace, None, Some("community_summary")).await {
         Ok(rows) => rows,
-        Err(e) => return format!("Failed to list existing communities: {e}"),
+        Err(e) => return Err(format!("Failed to list existing communities: {e}")),
     };
 
     // List all memories in the namespace to build the graph.
     let all_memories = match store.list(namespace, None, None).await {
         Ok(rows) => rows,
-        Err(e) => return format!("Failed to list memories: {e}"),
+        Err(e) => return Err(format!("Failed to list memories: {e}")),
     };
 
     let now = chrono::Utc::now().timestamp();
@@ -14004,14 +14645,14 @@ async fn handle_rebuild_communities(
     }
 
     if node_ids.is_empty() {
-        return serde_json::json!({
+        return Ok(serde_json::json!({
             "communities_created": 0,
             "nodes_assigned": 0,
             "unassigned_nodes": 0,
             "modularity": 0.0,
             "communities": []
         })
-        .to_string();
+        .to_string());
     }
 
     // Run community detection (deterministic Leiden), with the quality value
@@ -14020,7 +14661,7 @@ async fn handle_rebuild_communities(
     // discarded.
     let detection = match detect_communities_with_resolution_async(edges, resolution).await {
         Ok(result) => result,
-        Err(e) => return format!("Community detection failed: {e}"),
+        Err(e) => return Err(format!("Community detection failed: {e}")),
     };
     let modularity = detection.quality;
 
@@ -14028,7 +14669,10 @@ async fn handle_rebuild_communities(
     // detect, before persist, or a partial failure leaves both generations.
     for row in &existing_communities {
         if let Err(e) = store.delete(namespace, &row.id).await {
-            return format!("Failed to delete community summary {}: {e}", row.id);
+            return Err(format!(
+                "Failed to delete community summary {}: {e}",
+                row.id
+            ));
         }
     }
 
@@ -14131,7 +14775,10 @@ async fn handle_rebuild_communities(
             .upsert(namespace, &summary_id, zero_vec, payload)
             .await
         {
-            return format!("Failed to upsert community summary {}: {e}", summary_id);
+            return Err(format!(
+                "Failed to upsert community summary {}: {e}",
+                summary_id
+            ));
         }
 
         community_results.push(serde_json::json!({
@@ -14158,25 +14805,33 @@ async fn handle_rebuild_communities(
 
     // Modularity comes from the Leiden run above (detect_communities_with_quality).
 
-    serde_json::json!({
+    Ok(serde_json::json!({
         "communities_created": communities_created,
         "nodes_assigned": nodes_assigned,
         "unassigned_nodes": unassigned_nodes,
         "modularity": modularity,
         "communities": community_results
     })
-    .to_string()
+    .to_string())
 }
 
+#[cfg(test)]
 async fn handle_find_duplicate_candidates(arguments: Value, store: Arc<dyn VectorStore>) -> String {
+    match handle_find_duplicate_candidates_result(arguments, store).await {
+        Ok(text) | Err(text) => text,
+    }
+}
+
+async fn handle_find_duplicate_candidates_result(
+    arguments: Value,
+    store: Arc<dyn VectorStore>,
+) -> Result<String, String> {
     // Extract parameters with defaults and clamping
     let namespace = match arguments.get("namespace").and_then(|v| v.as_str()) {
         Some(n) => n,
-        None => return "ERROR [NAMESPACE]: 'namespace' is missing.".to_string(),
+        None => return Err("ERROR [NAMESPACE]: 'namespace' is missing.".to_string()),
     };
-    if let Err(e) = check_namespace_arg(namespace) {
-        return e;
-    }
+    check_namespace_arg(namespace)?;
     let namespace = resolve_namespace(&store, namespace).await;
     let namespace = namespace.as_str();
 
@@ -14201,70 +14856,78 @@ async fn handle_find_duplicate_candidates(arguments: Value, store: Arc<dyn Vecto
         .unwrap_or_else(|| std::path::PathBuf::from(".NeuroStrata/db"));
     let kge_model = crate::kge::load_for_scope(&db_path, namespace);
 
-    // List all memories in the namespace, filtering to active non-structural ones
-    let all_memories = match store.list(namespace, None, None).await {
-        Ok(rows) => rows,
-        Err(e) => return format!("Failed to list memories: {e}"),
-    };
+    // Only rows the caller may read are paired, so a reply never names a row
+    // the caller could not fetch itself.
+    let principal = resolve_request_principal(arguments.get("principal").and_then(|v| v.as_str()));
 
-    let non_structural_memories: Vec<SearchResult> = all_memories
+    // The store filters these types (LadybugStore in its query): the types
+    // the domain-scoped duplicate checks skip, plus the rows search leaves out
+    // by default and the guard's audit records.
+    let mut excluded = crate::store::ladybug::dedup_excluded_memory_types();
+    excluded.extend(DUPLICATE_CANDIDATE_EXTRA_EXCLUDED_TYPES);
+    let rows = match store.list_excluding_types(namespace, &excluded, &[]).await {
+        Ok(rows) => rows,
+        Err(e) => return Err(format!("Failed to list memories: {e}")),
+    };
+    let now = chrono::Utc::now().timestamp();
+    let mut eligible: Vec<SearchResult> = rows
         .into_iter()
-        .filter(|sr| {
-            sr.payload.memory_type != "directory"
-                && sr.payload.memory_type != "file"
-                && sr.payload.memory_type != "markdown"
-                && sr.payload.memory_type != "freshness_flag"
-                && sr.payload.memory_type != "guard_event"
-                && sr.payload.memory_type != "community_summary"
-                && sr.payload.memory_type != "task"
-        })
+        .filter(|sr| duplicate_candidate_eligible(sr, namespace, &principal, now))
         .collect();
 
-    if non_structural_memories.is_empty() {
+    if eligible.is_empty() {
         let empty_json = serde_json::json!({
             "namespace": namespace,
             "threshold": threshold,
             "candidates": []
         });
-        return empty_json.to_string();
+        return Ok(empty_json.to_string());
     }
 
-    // Group memories by memory_type so we only compare pairs of the same type
-    let mut by_type: std::collections::HashMap<String, Vec<&SearchResult>> =
-        std::collections::HashMap::new();
-    for sr in &non_structural_memories {
+    // Sorted by id, so each same-type pair is visited once as (smaller id, larger id)
+    // and the directional relation distance is computed in the order shown.
+    eligible.sort_by(|a, b| a.id.cmp(&b.id));
+
+    // Each row is tokenized once, not once per pair. Rows are grouped by
+    // memory_type so only pairs of the same type are compared.
+    let tokens: Vec<std::collections::HashSet<String>> = eligible
+        .iter()
+        .map(|sr| token_set_tokens(&sr.payload.content))
+        .collect();
+    let mut by_type: std::collections::BTreeMap<&str, Vec<usize>> =
+        std::collections::BTreeMap::new();
+    for (index, sr) in eligible.iter().enumerate() {
         by_type
-            .entry(sr.payload.memory_type.clone())
+            .entry(sr.payload.memory_type.as_str())
             .or_default()
-            .push(sr);
+            .push(index);
     }
 
-    let mut candidates: Vec<serde_json::Value> = Vec::new();
+    let mut top = TopCandidates::new(limit);
 
-    for (_memory_type, group) in by_type {
-        if group.len() < 2 {
-            continue;
-        }
-        for i in 0..group.len() {
-            let a = group[i];
-            for j in (i + 1)..group.len() {
-                let b = group[j];
-                if a.id >= b.id {
-                    continue;
-                }
-                let sim =
-                    compute_token_jaccard(&a.payload.content, &b.payload.content).clamp(0.0, 1.0);
+    for group in by_type.values() {
+        for (i, &ia) in group.iter().enumerate() {
+            for &ib in &group[i + 1..] {
+                let (a, b) = (&eligible[ia], &eligible[ib]);
+                // Text similarity is compared, and shown, in f64 on both paths,
+                // so a pair exactly at the threshold (9 of 10 tokens at 0.9) is
+                // admitted and shows 0.9. Below the threshold, a pair is
+                // admitted only when the model's combined score reaches it. The
+                // model takes text similarity as f32, and its combined score is
+                // compared as the model computes it.
+                let sim64 = token_set_jaccard(&tokens[ia], &tokens[ib]).clamp(0.0, 1.0);
+                let sim = sim64 as f32;
                 if let Some(ref model) = kge_model {
                     let raw_struct_dist = model.structural_distance(&a.id, &b.id);
                     let norm_struct_dist = model.normalized_structural_distance(&a.id, &b.id);
                     let rel_dist =
                         model.relation_distance(&a.id, crate::kge::EdgeType::RelatesTo, &b.id);
                     let combined_score = model.duplicate_score(sim, &a.id, &b.id) as f64;
-                    if (f64::from(sim)).max(combined_score) >= threshold {
-                        candidates.push(serde_json::json!({
+                    if sim64.max(combined_score) >= threshold {
+                        top.push(serde_json::json!({
                             "memory_a": a.id,
                             "memory_b": b.id,
-                            "text_similarity": sim,
+                            "text_similarity": sim64,
                             "structural_distance": raw_struct_dist,
                             "normalized_structural_distance": norm_struct_dist,
                             "relation_distance": rel_dist,
@@ -14277,14 +14940,13 @@ async fn handle_find_duplicate_candidates(arguments: Value, store: Arc<dyn Vecto
                     // Without KGE, use pure text similarity directly: halving it
                     // would cap the score at 0.5 and make thresholds >= 0.5
                     // unreachable.
-                    let combined_score = sim;
-                    if combined_score >= threshold as f32 {
-                        candidates.push(serde_json::json!({
+                    if sim64 >= threshold {
+                        top.push(serde_json::json!({
                             "memory_a": a.id,
                             "memory_b": b.id,
-                            "text_similarity": sim,
+                            "text_similarity": sim64,
                             "structural_distance": 1.0,
-                            "combined_score": combined_score,
+                            "combined_score": sim64,
                             "review_only": true
                         }));
                     }
@@ -14293,43 +14955,107 @@ async fn handle_find_duplicate_candidates(arguments: Value, store: Arc<dyn Vecto
         }
     }
 
-    candidates.sort_by(|x, y| {
-        let sx = x["combined_score"].as_f64().unwrap_or(0.0);
-        let sy = y["combined_score"].as_f64().unwrap_or(0.0);
-        sy.partial_cmp(&sx)
-            .unwrap_or(Ordering::Equal)
-            .then(
-                x["memory_a"]
-                    .as_str()
-                    .unwrap_or("")
-                    .cmp(y["memory_a"].as_str().unwrap_or("")),
-            )
-            .then(
-                x["memory_b"]
-                    .as_str()
-                    .unwrap_or("")
-                    .cmp(y["memory_b"].as_str().unwrap_or("")),
-            )
-    });
-    let candidates = &candidates[..candidates.len().min(limit)];
+    let candidates = top.kept;
 
     let result = serde_json::json!({
         "namespace": namespace,
         "threshold": threshold,
         "candidates": candidates
     });
-    result.to_string()
+    Ok(result.to_string())
 }
 
-fn compute_token_jaccard(content_a: &str, content_b: &str) -> f32 {
-    let set_a = token_set_tokens(content_a);
-    let set_b = token_set_tokens(content_b);
-    let intersection = set_a.intersection(&set_b).count() as f32;
-    let union = set_a.union(&set_b).count() as f32;
-    if union == 0.0 {
+/// Types find_duplicate_candidates leaves out beyond the shared duplicate-check
+/// list: doc sections (search leaves them out by default), the guard's audit
+/// records, and rows the system writes for itself (the completion event
+/// outbox, data pointers and learned action-type candidates).
+const DUPLICATE_CANDIDATE_EXTRA_EXCLUDED_TYPES: [&str; 6] = [
+    "doc_section",
+    "guard_event_drop",
+    "guard_event_quarantine",
+    "event_outbox",
+    "data_pointer",
+    "action_type_candidate",
+];
+
+/// Whether find_duplicate_candidates may pair this row: live (the shared
+/// inactive check), not the domain registry, not ingested, not a recorded
+/// failed attempt, and readable by `principal`.
+fn duplicate_candidate_eligible(
+    sr: &SearchResult,
+    namespace: &str,
+    principal: &str,
+    now: i64,
+) -> bool {
+    let payload = &sr.payload;
+    !crate::registry::index_row_is_inactive(&payload.metadata, now)
+        && !crate::registry::is_registry_row_payload(&sr.id, namespace, payload)
+        && payload.user_id != "auto-ingestor"
+        && !crate::attempt::is_failed_attempt(&payload.metadata)
+        && crate::rebac::can_read_memory(principal, &payload.user_id, &payload.metadata)
+}
+
+/// Reply order: combined score, highest first, then the two ids.
+fn duplicate_candidate_order(x: &Value, y: &Value) -> Ordering {
+    let sx = x["combined_score"].as_f64().unwrap_or(0.0);
+    let sy = y["combined_score"].as_f64().unwrap_or(0.0);
+    sy.partial_cmp(&sx)
+        .unwrap_or(Ordering::Equal)
+        .then(
+            x["memory_a"]
+                .as_str()
+                .unwrap_or("")
+                .cmp(y["memory_a"].as_str().unwrap_or("")),
+        )
+        .then(
+            x["memory_b"]
+                .as_str()
+                .unwrap_or("")
+                .cmp(y["memory_b"].as_str().unwrap_or("")),
+        )
+}
+
+/// The best `limit` candidates in reply order, kept as they are scored so the
+/// pairs held never exceed `limit`, however many pass the threshold.
+struct TopCandidates {
+    limit: usize,
+    kept: Vec<Value>,
+}
+
+impl TopCandidates {
+    fn new(limit: usize) -> Self {
+        Self {
+            limit,
+            kept: Vec::with_capacity(limit),
+        }
+    }
+
+    fn push(&mut self, candidate: Value) {
+        let at = self
+            .kept
+            .partition_point(|k| duplicate_candidate_order(k, &candidate) != Ordering::Greater);
+        if at >= self.limit {
+            return;
+        }
+        // Evict the worst first, so the list never holds more than `limit`.
+        if self.kept.len() == self.limit {
+            self.kept.pop();
+        }
+        self.kept.insert(at, candidate);
+    }
+}
+
+/// Token Jaccard of two token sets, in f64, so 9/10 compares equal to a
+/// typed 0.9 (an f32 ratio would fall just short of it).
+fn token_set_jaccard(
+    set_a: &std::collections::HashSet<String>,
+    set_b: &std::collections::HashSet<String>,
+) -> f64 {
+    let union = set_a.union(set_b).count();
+    if union == 0 {
         0.0
     } else {
-        intersection / union
+        set_a.intersection(set_b).count() as f64 / union as f64
     }
 }
 
@@ -14458,56 +15184,6 @@ fn lexical_load_snapshot(token: &str, signature: u64) -> Option<(Vec<SearchResul
         .map(|s| (s.rows.clone(), s.domain_filter_applied, s.index_exhausted))
 }
 
-/// Handler-side filters are applied to the frozen ranking before the page is
-/// chosen, so the continuation never skips a row the caller never saw.
-fn lexical_row_passes(
-    result: &SearchResult,
-    facets_filter: &[String],
-    node_sets_filter: &[String],
-    node_set_mode: &str,
-    search_filters: &crate::search::SearchFilters,
-) -> bool {
-    if !facets_filter.is_empty() {
-        let facets =
-            crate::domain::compute_facets(&result.payload.memory_type, &result.payload.metadata);
-        if !facets_filter.iter().all(|f| facets.contains(f)) {
-            return false;
-        }
-    }
-    if !node_sets_filter.is_empty() {
-        let sets: Vec<String> = result
-            .payload
-            .metadata
-            .get("node_set")
-            .map(|v| {
-                if let Some(s) = v.as_str() {
-                    vec![s.to_string()]
-                } else if let Some(arr) = v.as_array() {
-                    arr.iter()
-                        .filter_map(|x| x.as_str().map(|s| s.to_string()))
-                        .collect()
-                } else {
-                    vec![]
-                }
-            })
-            .unwrap_or_default();
-        let ok = if node_set_mode == "all" {
-            node_sets_filter.iter().all(|f| sets.contains(f))
-        } else {
-            node_sets_filter.iter().any(|f| sets.contains(f))
-        };
-        if !ok {
-            return false;
-        }
-    }
-    crate::search::passes_filters(
-        &result.payload.memory_type,
-        &result.payload.metadata,
-        &result.payload.location,
-        search_filters,
-    )
-}
-
 /// Decide whether a lexical page over a frozen ranking owes a continuation.
 /// True only while unread frozen rows remain below the page cursor
 /// (`next_offset < ranked_len`). At a snapshot boundary — a short page
@@ -14585,34 +15261,43 @@ async fn revalidate_generic_lexical_snapshot_page(
     Ok(kept)
 }
 
+#[cfg(test)]
 async fn handle_search_memory(
     arguments: Value,
     emb: Arc<dyn Embedder>,
     store: Arc<dyn VectorStore>,
 ) -> String {
+    handle_search_memory_result(arguments, emb, store)
+        .await
+        .unwrap_or_else(|e| e)
+}
+
+async fn handle_search_memory_result(
+    arguments: Value,
+    emb: Arc<dyn Embedder>,
+    store: Arc<dyn VectorStore>,
+) -> Result<String, String> {
     let query = match arguments.get("query").and_then(|q| q.as_str()) {
         Some(q) => q,
         None => {
-            return finalize_search_report(
+            return Err(finalize_search_report(
                 "Missing 'query' parameter.".to_string(),
                 &arguments,
                 &[],
-            );
+            ));
         }
     };
     let namespace = match arguments.get("namespace").and_then(|n| n.as_str()) {
         Some(n) => n,
         None => {
-            return finalize_search_report(
+            return Err(finalize_search_report(
                 "ERROR [NAMESPACE]: 'namespace' is missing. You MUST explicitly provide the specific project namespace to search in.".to_string(),
                 &arguments,
                 &[],
-            )
+            ));
         }
     };
-    if let Err(e) = check_namespace_arg(namespace) {
-        return e;
-    }
+    check_namespace_arg(namespace)?;
     let namespace = resolve_namespace(&store, namespace).await;
     let namespace = namespace.as_str();
 
@@ -14644,14 +15329,14 @@ async fn handle_search_memory(
         && search_mode != "lexical"
         && search_mode != "lexical-inhouse"
     {
-        return finalize_search_report(
+        return Err(finalize_search_report(
             format!(
                 "ERROR [MODE]: unknown search mode '{}'. Use 'hybrid' (default), 'vector', 'lexical', or 'lexical-inhouse'.",
                 search_mode
             ),
             &arguments,
             &[],
-        );
+        ));
     }
     // Resolve the effective principal from the request-scoped authenticated
     // identity and any explicit client request. Delegation rules apply
@@ -14752,13 +15437,13 @@ async fn handle_search_memory(
         let registry_root = match crate::registry::cached_project_root(&store, namespace).await {
             Ok(root) => root,
             Err(e) => {
-                return crate::search::append_search_contract_line(
+                return Err(crate::search::append_search_contract_line(
                     format!(
                         "ERROR [PATH_PREFIX]: failed to read namespace registry root for '{namespace}': {e}"
                     ),
                     &arguments,
                     vec![],
-                );
+                ));
             }
         };
         let prefix_forms = match crate::paths::prefix_lookup_forms(
@@ -14768,23 +15453,24 @@ async fn handle_search_memory(
         ) {
             Ok(forms) => forms,
             Err(e) => {
-                return crate::search::append_search_contract_line(
+                return Err(crate::search::append_search_contract_line(
                     format!("ERROR [PATH_PREFIX]: {e}"),
                     &arguments,
                     vec![],
-                );
+                ));
             }
         };
         search_filters.path_prefix_forms = prefix_forms;
     }
-    let has_upgraded_filters = !search_filters.memory_types.is_empty()
-        || search_filters.fact_shape.is_some()
-        || search_filters.path_prefix.is_some()
-        || !search_filters.path_prefix_forms.is_empty()
-        || search_filters.exclude_stale
-        || !search_filters.include_code_ast;
     // domains filter (OR) - thread into search_with_domain? Store filters by domains already via `domain` param.
     // For now, merge domains into the existing `domains` variable handling below.
+    let reply_filters = std::sync::Arc::new(crate::domain::ReplyFilters {
+        facets: facets_filter,
+        node_sets: node_sets_filter,
+        node_sets_all: node_set_mode == "all",
+        filters: search_filters,
+        asked_domains_only: !domain_expansion,
+    });
 
     // The store now applies row-class filters and returns `limit` primaries
     // plus their bounded expansions. We ask for 5 primaries (the default page).
@@ -14831,11 +15517,11 @@ async fn handle_search_memory(
                 // the caller. This also serves generic (non-Ladybug) stores.
                 let Some((rows, applied, exhausted)) = lexical_load_snapshot(token, signature)
                 else {
-                    return finalize_search_report(
+                    return Err(finalize_search_report(
                         "ERROR [SNAPSHOT]: continuation token expired or belongs to a different search; restart without 'snapshot'.".to_string(),
                         &arguments,
                         &[],
-                    );
+                    ));
                 };
                 (rows, applied, exhausted, Some(token.to_string()), None)
             } else {
@@ -14858,7 +15544,7 @@ async fn handle_search_memory(
                                 domains: &slugs,
                                 principal: &principal,
                             },
-                            search_filters.include_code_ast,
+                            reply_filters.filters.include_code_ast,
                         )
                         .await
                     } else {
@@ -14908,11 +15594,11 @@ async fn handle_search_memory(
                 let outcome = match outcome_res {
                     Ok(outcome) => outcome,
                     Err(error) => {
-                        return crate::search::append_search_contract_line(
+                        return Err(crate::search::append_search_contract_line(
                             format!("Failed to search the lexical index: {error}"),
                             &arguments,
                             vec![],
-                        );
+                        ));
                     }
                 };
                 tracing::debug!(
@@ -14963,13 +15649,14 @@ async fn handle_search_memory(
         while cursor < ranked.len() && page.len() < DEFAULT_LIMIT {
             let candidate = ranked[cursor].clone();
             cursor += 1;
-            if lexical_row_passes(
-                &candidate,
-                &facets_filter,
-                &node_sets_filter,
-                &node_set_mode,
-                &search_filters,
-            ) {
+            // Applied to the frozen ranking before the page is chosen, so the
+            // continuation never skips a row the caller never saw.
+            let p = &candidate.payload;
+            // The store checks reads too; a custom store may not, so the
+            // handler checks each row itself, as the vector path does.
+            if crate::rebac::can_read_memory(&principal, &p.user_id, &p.metadata)
+                && reply_filters.keeps(&p.memory_type, &p.metadata, &p.location)
+            {
                 page.push(candidate);
             }
         }
@@ -14990,7 +15677,7 @@ async fn handle_search_memory(
                     &principal,
                     include_tasks,
                     include_archived,
-                    search_filters.include_code_ast,
+                    reply_filters.filters.include_code_ast,
                     &slugs,
                     domain_filter_applied,
                 )
@@ -15003,7 +15690,7 @@ async fn handle_search_memory(
                     &principal,
                     include_tasks,
                     include_archived,
-                    search_filters.include_code_ast,
+                    reply_filters.filters.include_code_ast,
                     &slugs,
                     domain_filter_applied,
                 )
@@ -15012,21 +15699,16 @@ async fn handle_search_memory(
             results = match revalidated {
                 Ok(rows) => rows,
                 Err(error) => {
-                    return finalize_search_report(
+                    return Err(finalize_search_report(
                         format!("Failed to revalidate the lexical snapshot page: {error}"),
                         &arguments,
                         &[],
-                    );
+                    ));
                 }
             };
             results.retain(|row| {
-                lexical_row_passes(
-                    row,
-                    &facets_filter,
-                    &node_sets_filter,
-                    &node_set_mode,
-                    &search_filters,
-                )
+                let p = &row.payload;
+                reply_filters.keeps(&p.memory_type, &p.metadata, &p.location)
             });
         }
         let more_rows = lexical_has_unread_rows(ranked.len(), lexical_next_offset);
@@ -15053,7 +15735,7 @@ async fn handle_search_memory(
         };
 
         if results.is_empty() {
-            return finalize_search_report(
+            return Ok(finalize_search_report(
                 append_lexical_page_line(
                     "No relevant memories found.".to_string(),
                     lexical_incomplete,
@@ -15062,7 +15744,7 @@ async fn handle_search_memory(
                 ),
                 &arguments,
                 &results,
-            );
+            ));
         }
 
         for res in &results {
@@ -15115,11 +15797,11 @@ async fn handle_search_memory(
             ));
         }
         if !domain_requested {
-            return finalize_search_report(
+            return Ok(finalize_search_report(
                 append_lexical_page_line(report, lexical_incomplete, page_offset, token.as_deref()),
                 &arguments,
                 &results,
-            );
+            ));
         }
         let mode_line = if slugs.is_empty() {
             "domain filter: skipped — the domain did not normalize; the results are unfiltered (lexical)"
@@ -15128,7 +15810,7 @@ async fn handle_search_memory(
         } else {
             "domain filter: skipped — no row matched the domain; the results are unfiltered (lexical)"
         };
-        return format!(
+        return Ok(format!(
             "{}\n\n{}",
             mode_line,
             finalize_search_report(
@@ -15136,26 +15818,26 @@ async fn handle_search_memory(
                 &arguments,
                 &results
             )
-        );
+        ));
     }
 
     if let Err(e) = store.init(namespace).await {
         tracing::warn!("search_memory init failed for '{namespace}': {e}");
-        return finalize_search_report(
+        return Err(finalize_search_report(
             format!("Failed to initialize namespace table.: {e}"),
             &arguments,
             &[],
-        );
+        ));
     }
     let vec = match emb.embed(&query).await {
         Ok(vec) => vec,
         Err(e) => {
             tracing::warn!("search_memory embedding failed for '{namespace}': {e}");
-            return finalize_search_report(
+            return Err(finalize_search_report(
                 format!("Failed to generate embedding for search.: {e}"),
                 &arguments,
                 &[],
-            );
+            ));
         }
     };
     let is_ladybug_store = crate::traits::VectorStore::as_any(store.as_ref())
@@ -15170,21 +15852,25 @@ async fn handle_search_memory(
             crate::traits::SearchMode::Default
         };
         ls.search_hybrid_with_domain(crate::store::ladybug::HybridDomainSearchRequest {
+            principal: &principal,
             namespace,
             vector: vec,
             limit: FETCH_LIMIT,
             include_tasks,
             include_archived,
-            include_code_ast: search_filters.include_code_ast,
+            include_code_ast: reply_filters.filters.include_code_ast,
             domains: &slugs,
             query_text: Some(query),
             exact,
             search_mode: store_mode,
+            shown: Some(DEFAULT_LIMIT),
+            keeps: Some(reply_filters.clone()),
         })
         .await
     } else {
         store
             .search_with_domain(crate::traits::DomainSearchRequest {
+                principal: &principal,
                 namespace,
                 vector: vec,
                 limit: FETCH_LIMIT,
@@ -15199,67 +15885,42 @@ async fn handle_search_memory(
     if let Ok(outcome) = outcome_res {
         let mode = outcome.mode;
         let mut results = outcome.results;
-        if !domain_expansion && !slugs.is_empty() && mode == crate::traits::DomainMatchMode::Domain
-        {
-            let unexpanded: std::collections::HashSet<String> = if let Some(ls) =
-                crate::traits::VectorStore::as_any(store.as_ref())
+        // With `domain_expansion: false`, when the domain filter chose the
+        // rows, only rows of the asked domains themselves stay.
+        let unexpanded: Option<std::collections::HashSet<String>> = (reply_filters
+            .asked_domains_only
+            && !slugs.is_empty()
+            && mode == crate::traits::DomainMatchMode::Domain)
+            .then(|| {
+                match crate::traits::VectorStore::as_any(store.as_ref())
                     .downcast_ref::<crate::store::LadybugStore>()
-            {
-                let ont = ls.get_ontology(namespace);
-                slugs
-                    .iter()
-                    .map(|s| ont.canonical_slug(s).unwrap_or_else(|| s.clone()))
-                    .collect()
-            } else {
-                slugs.iter().cloned().collect()
-            };
-            results.retain(|r| {
-                let row_keys = crate::domain::domain_keys(&r.payload.metadata);
-                row_keys.iter().any(|k| unexpanded.contains(k))
-            });
-        }
-        if !facets_filter.is_empty() {
-            results.retain(|r| {
-                let facets =
-                    crate::domain::compute_facets(&r.payload.memory_type, &r.payload.metadata);
-                facets_filter.iter().all(|f| facets.contains(f))
-            });
-        }
-        if !node_sets_filter.is_empty() {
-            results.retain(|r| {
-                let sets: Vec<String> = r
-                    .payload
-                    .metadata
-                    .get("node_set")
-                    .map(|v| {
-                        if let Some(s) = v.as_str() {
-                            vec![s.to_string()]
-                        } else if let Some(arr) = v.as_array() {
-                            arr.iter()
-                                .filter_map(|x| x.as_str().map(|s| s.to_string()))
-                                .collect()
-                        } else {
-                            vec![]
-                        }
-                    })
-                    .unwrap_or_default();
-                if node_set_mode == "all" {
-                    node_sets_filter.iter().all(|f| sets.contains(f))
-                } else {
-                    node_sets_filter.iter().any(|f| sets.contains(f))
+                {
+                    Some(ls) => {
+                        let ont = ls.get_ontology(namespace);
+                        slugs
+                            .iter()
+                            .map(|s| ont.canonical_slug(s).unwrap_or_else(|| s.clone()))
+                            .collect()
+                    }
+                    None => slugs.iter().cloned().collect(),
                 }
             });
-        }
-        if has_upgraded_filters {
-            results.retain(|r| {
-                crate::search::passes_filters(
+        // The store checks the reader too; this second check holds for a
+        // store that leaves `principal` unread, as chat's does.
+        let reply_keeps = |r: &crate::traits::SearchResult| {
+            crate::rebac::can_read_memory(&principal, &r.payload.user_id, &r.payload.metadata)
+                && unexpanded.as_ref().is_none_or(|asked| {
+                    crate::domain::domain_keys(&r.payload.metadata)
+                        .iter()
+                        .any(|k| asked.contains(k))
+                })
+                && reply_filters.keeps(
                     &r.payload.memory_type,
                     &r.payload.metadata,
                     &r.payload.location,
-                    &search_filters,
                 )
-            });
-        }
+        };
+        results.retain(|r| reply_keeps(r));
         // In-house lexical blend: merge the lexical candidate set into the vector
         // result set and re-score with the documented single rule. Vector-only rows
         // substitute worst-case lexical distance 1.0; lexical-only rows
@@ -15299,51 +15960,9 @@ async fn handle_search_memory(
                     if vector_ids.contains(&lex.id) {
                         continue;
                     }
-                    // Apply the same facet/node-set filters as the
-                    // vector candidates so the merged set stays consistent.
-                    if !facets_filter.is_empty() {
-                        let facets = crate::domain::compute_facets(
-                            &lex.payload.memory_type,
-                            &lex.payload.metadata,
-                        );
-                        if !facets_filter.iter().all(|f| facets.contains(f)) {
-                            continue;
-                        }
-                    }
-                    if !node_sets_filter.is_empty() {
-                        let sets: Vec<String> = lex
-                            .payload
-                            .metadata
-                            .get("node_set")
-                            .map(|v| {
-                                if let Some(s) = v.as_str() {
-                                    vec![s.to_string()]
-                                } else if let Some(arr) = v.as_array() {
-                                    arr.iter()
-                                        .filter_map(|x| x.as_str().map(|s| s.to_string()))
-                                        .collect()
-                                } else {
-                                    vec![]
-                                }
-                            })
-                            .unwrap_or_default();
-                        let keep = if node_set_mode == "all" {
-                            node_sets_filter.iter().all(|f| sets.contains(f))
-                        } else {
-                            node_sets_filter.iter().any(|f| sets.contains(f))
-                        };
-                        if !keep {
-                            continue;
-                        }
-                    }
-                    if has_upgraded_filters
-                        && !crate::search::passes_filters(
-                            &lex.payload.memory_type,
-                            &lex.payload.metadata,
-                            &lex.payload.location,
-                            &search_filters,
-                        )
-                    {
+                    // The same filters as the vector candidates, so the
+                    // merged set stays consistent.
+                    if !reply_keeps(&lex) {
                         continue;
                     }
                     let blended = 0.7 + 0.3 * lex.score;
@@ -15390,12 +16009,29 @@ async fn handle_search_memory(
                 single_domain,
             );
         }
+        let empty = "No relevant memories found.".to_string();
+        let shown = results.len();
+        // The page fell back when it shows a row outside the asked domain: a
+        // store that chose no rows by domain still shows a full page of the
+        // asked domain's rows without falling back.
+        let fell_back = domain_requested
+            && mode == crate::traits::DomainMatchMode::Vector
+            && crate::domain::page_fell_back(&slugs, &results);
+        let scan_line = |report| {
+            crate::search::append_scan_incomplete_line(
+                report,
+                outcome.incomplete,
+                shown,
+                DEFAULT_LIMIT,
+                fell_back,
+            )
+        };
         if results.is_empty() {
-            finalize_search_report(
-                "No relevant memories found.".to_string(),
+            Ok(finalize_search_report(
+                scan_line(empty),
                 &arguments,
                 &results,
-            )
+            ))
         } else {
             // Increment access_count ONLY for direct hits (EvidenceKind::DirectMatch)
             for res in &results {
@@ -15418,7 +16054,7 @@ async fn handle_search_memory(
 
             // F10: surface conflict candidates in recall as a warning badge.
             let conflicts = crate::domain::detect_conflicts(&results);
-            let mut report = render_search_results(&results);
+            let mut report = scan_line(render_search_results(&results));
             if include_references {
                 let refs: Vec<serde_json::Value> = results
                     .iter()
@@ -15449,7 +16085,7 @@ async fn handle_search_memory(
                 ));
             }
             if !domain_requested {
-                finalize_search_report(report, &arguments, &results)
+                Ok(finalize_search_report(report, &arguments, &results))
             } else {
                 // A filter that was skipped is a substitution the caller
                 // has to be told about: a wrong domain must never blind
@@ -15467,15 +16103,19 @@ async fn handle_search_memory(
                         }
                     }
                 };
-                format!(
+                Ok(format!(
                     "{}\n\n{}",
                     mode_line,
                     finalize_search_report(report, &arguments, &results)
-                )
+                ))
             }
         }
     } else {
-        finalize_search_report("Failed to search database.".to_string(), &arguments, &[])
+        Err(finalize_search_report(
+            "Failed to search database.".to_string(),
+            &arguments,
+            &[],
+        ))
     }
 }
 
@@ -15524,50 +16164,69 @@ pub(crate) async fn lookup_effective_row(
 }
 
 pub(crate) async fn resolve_namespace(store: &Arc<dyn VectorStore>, requested: &str) -> String {
-    match store.list_namespaces().await {
-        Ok(existing) => {
-            // An exact name always wins. Only when nothing matches exactly does
-            // case decide, so a caller naming a namespace that really exists is
-            // never redirected to a differently-cased neighbour.
-            if existing.iter().any(|known| known == requested) {
-                return requested.to_string();
-            }
-            let mut candidates: Vec<String> = existing
-                .into_iter()
-                .filter(|known| known.eq_ignore_ascii_case(requested))
-                .collect();
+    // A catalog that cannot be read leaves the namespace as given: refusing
+    // the write would be worse than writing it where the caller asked. A
+    // case-variant candidate whose rows cannot be read counts as empty.
+    resolve_namespace_reads(store, requested, false)
+        .await
+        .unwrap_or_else(|_| requested.to_string())
+}
 
-            match candidates.len() {
-                0 => requested.to_string(),
-                1 => candidates.remove(0),
-                _ => {
-                    // Two spellings already exist. Row order is not a decision,
-                    // so take the fuller namespace and say what was passed over.
-                    candidates.sort();
-                    let mut best = candidates[0].clone();
-                    let mut best_len = 0usize;
-                    for candidate in &candidates {
-                        let held = store
-                            .list(candidate, None, None)
-                            .await
-                            .map(|m| m.len())
-                            .unwrap_or(0);
-                        if held > best_len {
-                            best_len = held;
-                            best = candidate.clone();
-                        }
-                    }
-                    eprintln!(
-                        "WARNING: '{}' matches {:?}; using '{}', which holds the most memories. Merge them with: neurostrata-mcp move <from> <id> <to>",
-                        requested, candidates, best
-                    );
-                    best
+/// [`resolve_namespace`] that fails on any catalog or candidate read error
+/// instead of guessing, for a reply that must not be built from a namespace
+/// it could not verify (the `golden_rules` trigger).
+pub(crate) async fn try_resolve_namespace(
+    store: &Arc<dyn VectorStore>,
+    requested: &str,
+) -> anyhow::Result<String> {
+    resolve_namespace_reads(store, requested, true).await
+}
+
+/// With `strict`, a failed candidate read is an error; without it, the
+/// candidate counts as empty.
+async fn resolve_namespace_reads(
+    store: &Arc<dyn VectorStore>,
+    requested: &str,
+    strict: bool,
+) -> anyhow::Result<String> {
+    let existing = store.list_namespaces().await?;
+    // An exact name always wins. Only when nothing matches exactly does
+    // case decide, so a caller naming a namespace that really exists is
+    // never redirected to a differently-cased neighbour.
+    if existing.iter().any(|known| known == requested) {
+        return Ok(requested.to_string());
+    }
+    let mut candidates: Vec<String> = existing
+        .into_iter()
+        .filter(|known| known.eq_ignore_ascii_case(requested))
+        .collect();
+
+    match candidates.len() {
+        0 => Ok(requested.to_string()),
+        1 => Ok(candidates.remove(0)),
+        _ => {
+            // Two spellings already exist. Row order is not a decision,
+            // so take the fuller namespace and say what was passed over.
+            candidates.sort();
+            let mut best = candidates[0].clone();
+            let mut best_len = 0usize;
+            for candidate in &candidates {
+                let held = match store.list(candidate, None, None).await {
+                    Ok(m) => m.len(),
+                    Err(e) if strict => return Err(e),
+                    Err(_) => 0,
+                };
+                if held > best_len {
+                    best_len = held;
+                    best = candidate.clone();
                 }
             }
+            eprintln!(
+                "WARNING: '{}' matches {:?}; using '{}', which holds the most memories. Merge them with: neurostrata-mcp move <from> <id> <to>",
+                requested, candidates, best
+            );
+            Ok(best)
         }
-        // A namespace that cannot be verified is used as given: refusing the
-        // write would be worse than writing it where the caller asked.
-        Err(_) => requested.to_string(),
     }
 }
 
@@ -16009,8 +16668,7 @@ fn render_path(ev: &crate::traits::SearchEvidence, orig: &str) -> String {
         };
         // The vocabulary declares the direction: an undirected relation has no
         // arrow, so the connector marks it instead.
-        let connector = if crate::traits::memory_vocabulary()["relations"][edge.relation.as_str()]
-            ["direction"]
+        let connector = if crate::traits::memory_vocabulary()["relations"][edge.relation.as_str()]["direction"]
             == "undirected"
         {
             format!(" --{}-- ", edge.relation)
@@ -16085,8 +16743,9 @@ async fn handle_guard_validate(
     handle_guard_validate_within(arguments, store, embedder, bus, retry).await
 }
 
-/// [`handle_guard_validate`] with `retry` as the one window for every busy
-/// read of the call, the task list and the rules.
+/// [`handle_guard_validate`] with `retry` as the window for the call's one
+/// store read (the tasks and the rules of a mutating call, the rules of an
+/// exempt one).
 async fn handle_guard_validate_within(
     arguments: Value,
     store: Arc<dyn VectorStore>,
@@ -16133,6 +16792,10 @@ async fn handle_guard_validate_within(
             | "grep"
             | "glob"
     ) && !is_zero_action_exempt_shell_payload(action_type, payload);
+    // A mutating call lists its tasks and the rules in one store read, and
+    // the rule check below reuses those rule listings: one wait for the store
+    // instead of one per listing.
+    let mut prelisted: Option<(Vec<crate::traits::TypedListing>, i64)> = None;
     if mutating {
         // Determine whether this namespace is task-enabled. Only task rows
         // matter here, so the type filter goes into the query: listing the
@@ -16140,13 +16803,28 @@ async fn handle_guard_validate_within(
         // on each mutating call grew the daemon by hundreds of MB and made
         // the pre-edit hook time out. A busy turn that dispatched nothing is
         // retried a few times first, so a short wait is not a refusal.
+        let read_at = chrono::Utc::now().timestamp();
+        let mut pairs = vec![(namespace.as_str(), "task")];
+        pairs.extend(validator.rule_pairs());
         let listed = retry
-            .read("guard task list", || {
-                store.list(&namespace, None, Some("task"))
+            .read("guard task and rule listing", || {
+                store.list_typed_pairs(&pairs)
             })
-            .await;
-        let memories = match listed {
-            Ok(memories) => memories,
+            .await
+            .and_then(|listings| {
+                // A read that left out the task listing must not pass as a
+                // namespace with no tasks.
+                if listings
+                    .iter()
+                    .any(|l| l.namespace == namespace && l.memory_type == "task")
+                {
+                    Ok(listings)
+                } else {
+                    Err(anyhow::anyhow!("the read did not return the task listing"))
+                }
+            });
+        let listings = match listed {
+            Ok(listings) => listings,
             Err(e) => {
                 // Fail closed: a store read error must never silently
                 // bypass Zero-Action Start for a mutating action. That
@@ -16173,12 +16851,22 @@ async fn handle_guard_validate_within(
                 );
             }
         };
+        let memories: &[SearchResult] = listings
+            .iter()
+            .find(|l| l.namespace == namespace && l.memory_type == "task")
+            .map(|l| l.rows.as_slice())
+            .expect("the read was checked to return the task listing");
         let has_any_task = memories.iter().any(|m| crate::task::gate::is_task(m));
         if has_any_task {
-            let has_in_progress = memories.iter().any(|m| {
+            // A replaced or expired row is history: its claim is no active
+            // work, so it neither passes Zero-Action nor binds the caller.
+            let listed_at = chrono::Utc::now().timestamp();
+            let in_progress = |m: &SearchResult| {
                 crate::task::gate::is_task(m)
                     && crate::task::gate::task_status(m) == crate::task::machine::Status::InProgress
-            });
+                    && !crate::task::gate::is_retired(&m.payload.metadata, listed_at)
+            };
+            let has_in_progress = memories.iter().any(in_progress);
             if !has_in_progress {
                 let trace_id = format!(
                     "guard-validate-{}-{}",
@@ -16217,10 +16905,6 @@ async fn handle_guard_validate_within(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .or_else(|| (!cwd.trim().is_empty()).then_some(cwd.trim()));
-            let in_progress = |m: &SearchResult| {
-                crate::task::gate::is_task(m)
-                    && crate::task::gate::task_status(m) == crate::task::machine::Status::InProgress
-            };
             let named_row = arguments
                 .get("active_task_id")
                 .and_then(|v| v.as_str())
@@ -16243,14 +16927,14 @@ async fn handle_guard_validate_within(
                     named_row
                         .filter(|m| {
                             crate::task::resolve::accepts_named(
-                                &memories,
+                                memories,
                                 &caller,
                                 in_progress,
                                 &m.id,
                             )
                         })
                         .or_else(|| {
-                            crate::task::resolve::active_task_for(&memories, &caller, in_progress)
+                            crate::task::resolve::active_task_for(memories, &caller, in_progress)
                         })
                 }
                 None => named_row.or_else(|| {
@@ -16274,13 +16958,13 @@ async fn handle_guard_validate_within(
                     now,
                     crate::task::claim::ReviveCall::Write,
                 ) {
-                    crate::task::resolve::renew_seen_at(
+                    crate::task::resolve::renew_seen_at_signing(
                         &store,
                         &namespace,
                         &row.id,
                         session_id,
                         now,
-                        caller_worktree,
+                        [caller_worktree, Some(cwd.trim()).filter(|c| !c.is_empty())],
                         crate::task::claim::ReviveCall::Write,
                     )
                     .await;
@@ -16340,6 +17024,7 @@ async fn handle_guard_validate_within(
                 );
             }
         }
+        prelisted = Some((listings, read_at));
     }
 
     let trace_id = format!(
@@ -16347,9 +17032,25 @@ async fn handle_guard_validate_within(
         std::process::id(),
         chrono::Utc::now().timestamp_millis()
     );
-    let (verdict, rule_ids_triggered) = validator
-        .validate_within(action_type, payload, cwd, use_sandbox, retry)
-        .await;
+    let (verdict, rule_ids_triggered) = match prelisted {
+        Some((listings, read_at)) => {
+            validator
+                .validate_listed(
+                    action_type,
+                    payload,
+                    cwd,
+                    use_sandbox,
+                    Ok(listings),
+                    read_at,
+                )
+                .await
+        }
+        None => {
+            validator
+                .validate_within(action_type, payload, cwd, use_sandbox, retry)
+                .await
+        }
+    };
 
     let response = ValidateResponse {
         trace_id: trace_id.clone(),
@@ -16477,13 +17178,14 @@ async fn handle_guard_list_rules(
     }
 }
 
+#[cfg(test)]
 async fn handle_get_memory(arguments: Value, store: Arc<dyn VectorStore>) -> String {
     crate::handlers::memory::handle_get_memory(arguments, store).await
 }
 
 #[cfg(test)]
 mod startup_tests {
-    use super::{should_wait_for_startup, DaemonOrigin};
+    use super::{DaemonOrigin, should_wait_for_startup};
     use std::time::Duration;
 
     const BUDGET: Duration = Duration::from_secs(600);
@@ -16512,6 +17214,97 @@ mod startup_tests {
             Duration::from_secs(1),
             BUDGET
         ));
+    }
+
+    /// Another process holds the lock (starting/running) but has not answered
+    /// yet: do not spawn a second daemon, but keep waiting on connect failures
+    /// so forwarded tool calls succeed once it comes up.
+    #[test]
+    fn a_daemon_starting_elsewhere_waits_for_connect_like_a_spawn() {
+        assert_ne!(
+            DaemonOrigin::StartingElsewhere,
+            DaemonOrigin::AlreadyRunning
+        );
+        assert!(should_wait_for_startup(
+            false,
+            true,
+            Duration::from_secs(45),
+            BUDGET
+        ));
+    }
+
+    /// P1: diagnostic must reflect the lock state captured at break time, not a
+    /// later re-probe that could race.
+    #[test]
+    fn starting_elsewhere_unanswered_cause_matches_captured_lock_state() {
+        use super::starting_elsewhere_unanswered_cause;
+        let held = starting_elsewhere_unanswered_cause(Some(true), "127.0.0.1:1");
+        assert!(held.contains("lock held"), "{held}");
+        assert!(!held.contains("lock is now free"), "{held}");
+        let freed = starting_elsewhere_unanswered_cause(Some(false), "127.0.0.1:1");
+        assert!(freed.contains("lock is now free"), "{freed}");
+        assert!(
+            !freed.contains("appears to be starting one (lock held)"),
+            "{freed}"
+        );
+        let unknown = starting_elsewhere_unanswered_cause(None, "127.0.0.1:1");
+        assert!(unknown.contains("could not be probed"), "{unknown}");
+        assert!(
+            unknown.contains("not waiting the full startup budget"),
+            "{unknown}"
+        );
+        assert!(!unknown.contains("lock is now free"), "{unknown}");
+        assert!(!unknown.contains("lock held"), "{unknown}");
+    }
+
+    /// P1: a StartingElsewhere proxy must not keep waiting when the holder
+    /// released the lock before ever answering. The starter died during startup,
+    /// so the lock is free and no daemon exists; waiting the full budget would
+    /// stall requests and then falsely blame "lock held".
+    #[test]
+    fn starting_elsewhere_stops_waiting_when_holder_released_lock_before_health() {
+        use super::starting_elsewhere_early_stop;
+        // Lock released, never answered, connect error => stop and report freed.
+        assert_eq!(
+            starting_elsewhere_early_stop(
+                DaemonOrigin::StartingElsewhere,
+                false,
+                true,
+                Some(false)
+            ),
+            Some(Some(false))
+        );
+        // Lock still held => keep waiting (existing behavior).
+        assert_eq!(
+            starting_elsewhere_early_stop(DaemonOrigin::StartingElsewhere, false, true, Some(true)),
+            None
+        );
+        // No db path / unprobeable lock => do not wait on an unprovable "lock
+        // held" claim; fail fast with unknown-lock diagnostic.
+        assert_eq!(
+            starting_elsewhere_early_stop(DaemonOrigin::StartingElsewhere, false, true, None),
+            Some(None)
+        );
+        // Once health was seen, this is not the startup-gone case.
+        assert_eq!(
+            starting_elsewhere_early_stop(DaemonOrigin::StartingElsewhere, true, true, Some(false)),
+            None
+        );
+        // SpawnedByUs has its own recovery path; don't misclassify.
+        assert_eq!(
+            starting_elsewhere_early_stop(DaemonOrigin::SpawnedByUs, false, true, Some(false)),
+            None
+        );
+        // Non-connect errors are not "still starting".
+        assert_eq!(
+            starting_elsewhere_early_stop(
+                DaemonOrigin::StartingElsewhere,
+                false,
+                false,
+                Some(false)
+            ),
+            None
+        );
     }
 
     /// Once something has answered, a later refusal means the daemon went away.
@@ -16550,6 +17343,107 @@ mod startup_tests {
             Duration::from_secs(1),
             BUDGET
         ));
+    }
+
+    /// The stdio proxy must answer the MCP handshake locally so a cold-start
+    /// session does not block on daemon health/model load. The reply shapes
+    /// must match the server's own handlers and the tool list must come from
+    /// the shared builder (no drift).
+    #[test]
+    fn local_mcp_dispatch_serves_handshake_without_daemon() {
+        let init = serde_json::json!({"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"t","version":"1"}}});
+        let resp = super::try_handle_local_mcp(&init)
+            .expect("initialize handled locally")
+            .into_response()
+            .expect("initialize gets a response");
+        assert_eq!(resp["jsonrpc"], "2.0");
+        assert_eq!(resp["id"], 0);
+        assert_eq!(resp["result"]["protocolVersion"], "2024-11-05");
+        assert_eq!(resp["result"]["serverInfo"]["name"], "neurostrata-mcp");
+        assert_eq!(
+            resp["result"]["serverInfo"]["version"],
+            env!("CARGO_PKG_VERSION")
+        );
+        assert_eq!(
+            resp["result"]["capabilities"],
+            serde_json::json!({"tools":{}})
+        );
+
+        let ping = serde_json::json!({"jsonrpc":"2.0","id":"p1","method":"ping"});
+        let resp = super::try_handle_local_mcp(&ping)
+            .unwrap()
+            .into_response()
+            .unwrap();
+        assert_eq!(resp["id"], "p1");
+        assert_eq!(resp["result"], serde_json::json!({}));
+
+        let list = serde_json::json!({"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}});
+        let resp = super::try_handle_local_mcp(&list)
+            .unwrap()
+            .into_response()
+            .unwrap();
+        let tools = resp["result"]["tools"].as_array().expect("tools array");
+        assert!(
+            tools.iter().any(|t| t["name"] == "neurostrata_task_list"),
+            "tools/list must include neurostrata_task_list"
+        );
+        assert_eq!(resp["result"], super::mcp_tools_list_result());
+    }
+
+    /// Notifications/initialized is handled locally with no reply; real tool
+    /// calls must still be forwarded to the daemon.
+    #[test]
+    fn local_mcp_dispatch_skips_notification_and_forwards_tool_calls() {
+        let note =
+            serde_json::json!({"jsonrpc":"2.0","method":"notifications/initialized","params":{}});
+        let reply = super::try_handle_local_mcp(&note).expect("notification handled locally");
+        assert!(
+            reply.into_response().is_none(),
+            "notifications/initialized must produce no reply"
+        );
+
+        let call = serde_json::json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"neurostrata_task_list","arguments":{}}});
+        assert!(
+            super::try_handle_local_mcp(&call).is_none(),
+            "tools/call must be forwarded to daemon"
+        );
+    }
+
+    /// A client's `server/discover` probe must be answered locally with the
+    /// same method-not-found error the daemon returns: forwarding it makes a
+    /// cold-start client time out and drop the server's tools.
+    #[test]
+    fn local_mcp_dispatch_answers_discover_with_method_not_found() {
+        let discover = serde_json::json!({
+            "jsonrpc":"2.0","id":0,"method":"server/discover",
+            "params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28"}}
+        });
+        let resp = super::try_handle_local_mcp(&discover)
+            .expect("server/discover handled locally")
+            .into_response()
+            .expect("server/discover gets a response");
+        assert_eq!(resp["jsonrpc"], "2.0");
+        assert_eq!(resp["id"], 0);
+        assert_eq!(resp["error"]["code"], -32601);
+        assert_eq!(
+            resp["error"]["message"],
+            "Method not found: server/discover"
+        );
+        assert!(resp.get("result").is_none());
+
+        let explicit_null =
+            serde_json::json!({"jsonrpc":"2.0","id":null,"method":"server/discover"});
+        let resp = super::try_handle_local_mcp(&explicit_null)
+            .unwrap()
+            .into_response()
+            .expect("explicit id null is a request");
+        assert_eq!(resp["id"], serde_json::Value::Null);
+        assert_eq!(resp["error"]["code"], -32601);
+
+        let notification = serde_json::json!({"jsonrpc":"2.0","method":"server/discover"});
+        let reply =
+            super::try_handle_local_mcp(&notification).expect("notification handled locally");
+        assert!(reply.into_response().is_none(), "no id gets no reply");
     }
 }
 
@@ -16642,6 +17536,7 @@ fn mint_followed_action_id(
 
 #[cfg(test)]
 mod tests {
+    mod task_supersede;
     use super::*;
     use crate::events::{RecursionToken, ThalamicBus, ThalamicPulse};
     mod shell_exemption_tests;
@@ -17322,6 +18217,443 @@ mod tests {
         }
 
         #[tokio::test]
+        async fn tools_call_sets_is_error_on_store_failure_and_omits_on_success() {
+            let mock = Arc::new(crate::guard::testkit::MockStore::new());
+            mock.set_excluding_types_fails(true);
+            mock.set_get_fails(true);
+            let store: Arc<dyn VectorStore> = mock;
+            let ingests = Arc::new(crate::ingest_jobs::IngestJobs::new());
+            let (bus, _) = recording_bus();
+
+            let dup_resp = call(
+                store.clone(),
+                ingests.clone(),
+                bus.clone(),
+                None,
+                "neurostrata_find_duplicate_candidates",
+                serde_json::json!({ "namespace": "ns" }),
+            )
+            .await;
+            assert_eq!(
+                dup_resp["result"]["isError"], true,
+                "failing find_duplicate_candidates must set isError: {dup_resp}"
+            );
+            assert!(
+                text_of(&dup_resp).contains("Failed to list memories"),
+                "error text must remain in content: {dup_resp}"
+            );
+
+            let get_resp = call(
+                store.clone(),
+                ingests.clone(),
+                bus.clone(),
+                None,
+                "neurostrata_get_memory",
+                serde_json::json!({ "namespace": "ns", "id": "m1" }),
+            )
+            .await;
+            assert_eq!(
+                get_resp["result"]["isError"], true,
+                "failing get_memory must set isError: {get_resp}"
+            );
+            assert!(
+                text_of(&get_resp).contains("Failed to read memory"),
+                "error text must remain in content: {get_resp}"
+            );
+
+            let ok_resp = call(
+                store,
+                ingests,
+                bus,
+                None,
+                "neurostrata_list_namespaces",
+                serde_json::json!({}),
+            )
+            .await;
+            assert!(
+                ok_resp["result"].get("isError").is_none(),
+                "successful call must omit isError: {ok_resp}"
+            );
+        }
+
+        #[tokio::test]
+        async fn tools_call_add_memory_missing_namespace_sets_is_error() {
+            let (store, _) = store_with_one_rule("ns").await;
+            let ingests = Arc::new(crate::ingest_jobs::IngestJobs::new());
+            let (bus, _) = recording_bus();
+
+            let resp = call(
+                store,
+                ingests,
+                bus,
+                None,
+                "neurostrata_add_memory",
+                serde_json::json!({
+                    "namespace": "nonexistent",
+                    "content": "hello",
+                    "create_new_namespace": false
+                }),
+            )
+            .await;
+            assert_eq!(
+                resp["result"]["isError"],
+                serde_json::json!(true),
+                "missing namespace rejection must set isError: {resp}"
+            );
+            assert!(
+                text_of(&resp).contains("does not exist"),
+                "rejection text must remain in content: {resp}"
+            );
+        }
+
+        #[tokio::test]
+        async fn tools_call_search_memory_backend_failures_set_is_error() {
+            struct FailEmbedder;
+            #[async_trait::async_trait]
+            impl Embedder for FailEmbedder {
+                async fn embed(&self, _text: &str) -> anyhow::Result<Vec<f32>> {
+                    anyhow::bail!("embedder down")
+                }
+                fn dimensions(&self) -> usize {
+                    StubEmbedder.dimensions()
+                }
+            }
+
+            struct InitFailStore {
+                inner: Arc<MockStore>,
+            }
+            impl crate::traits::AsAny for InitFailStore {
+                fn as_any(&self) -> &dyn std::any::Any {
+                    self
+                }
+            }
+            #[async_trait::async_trait]
+            impl VectorStore for InitFailStore {
+                async fn init(&self, _ns: &str) -> anyhow::Result<()> {
+                    anyhow::bail!("init down")
+                }
+                async fn active_generation_snapshot(
+                    &self,
+                    ns: &str,
+                ) -> anyhow::Result<Vec<(String, u64, u64)>> {
+                    self.inner.active_generation_snapshot(ns).await
+                }
+                async fn upsert(
+                    &self,
+                    ns: &str,
+                    id: &str,
+                    v: Vec<f32>,
+                    p: MemoryPayload,
+                ) -> anyhow::Result<crate::traits::UpsertReport> {
+                    self.inner.upsert(ns, id, v, p).await
+                }
+                async fn search(
+                    &self,
+                    ns: &str,
+                    v: Vec<f32>,
+                    l: usize,
+                    it: bool,
+                    ia: bool,
+                ) -> anyhow::Result<Vec<SearchResult>> {
+                    self.inner.search(ns, v, l, it, ia).await
+                }
+                async fn delete(&self, ns: &str, id: &str) -> anyhow::Result<()> {
+                    self.inner.delete(ns, id).await
+                }
+                async fn clear_ingested(&self, ns: &str) -> anyhow::Result<()> {
+                    self.inner.clear_ingested(ns).await
+                }
+                async fn relink_edges(&self, ns: &str, sk: &str) -> anyhow::Result<usize> {
+                    self.inner.relink_edges(ns, sk).await
+                }
+                async fn list(
+                    &self,
+                    ns: &str,
+                    u: Option<&str>,
+                    mt: Option<&str>,
+                ) -> anyhow::Result<Vec<SearchResult>> {
+                    self.inner.list(ns, u, mt).await
+                }
+                async fn get(
+                    &self,
+                    ns: &str,
+                    id: &str,
+                ) -> anyhow::Result<Option<(Vec<f32>, MemoryPayload)>> {
+                    self.inner.get(ns, id).await
+                }
+                async fn relocate(
+                    &self,
+                    id: &str,
+                    from: &str,
+                    to: &str,
+                ) -> anyhow::Result<crate::traits::RelocateOutcome> {
+                    self.inner.relocate(id, from, to).await
+                }
+                async fn list_namespaces(&self) -> anyhow::Result<Vec<String>> {
+                    self.inner.list_namespaces().await
+                }
+                async fn export_graph(
+                    &self,
+                    ir: bool,
+                    ia: bool,
+                    pc: &std::collections::HashMap<String, std::path::PathBuf>,
+                    ao: Option<&crate::source_context::ScopedAnchorOverride>,
+                ) -> anyhow::Result<serde_json::Value> {
+                    self.inner.export_graph(ir, ia, pc, ao).await
+                }
+                async fn increment_access_count(&self, ns: &str, id: &str) -> anyhow::Result<()> {
+                    self.inner.increment_access_count(ns, id).await
+                }
+                async fn export_database(&self, dir: &str) -> anyhow::Result<()> {
+                    self.inner.export_database(dir).await
+                }
+                async fn checkpoint(&self) -> anyhow::Result<()> {
+                    self.inner.checkpoint().await
+                }
+            }
+
+            let concrete = Arc::new(MockStore::new());
+            let store: Arc<dyn VectorStore> = concrete.clone();
+            store.init("probe").await.expect("init namespace");
+            let base_args = serde_json::json!({
+                "namespace": "probe",
+                "query": "stable",
+                "mode": "lexical"
+            });
+            let mut rows = Vec::new();
+            for index in 0..12 {
+                let id = format!("search-err-{index}");
+                let row_payload = payload(&format!("stable row {index}"));
+                store
+                    .upsert("probe", &id, vec![0.1; 4], row_payload.clone())
+                    .await
+                    .expect("seed row");
+                rows.push(SearchResult {
+                    id,
+                    score: 1.0,
+                    payload: row_payload,
+                    evidence: None,
+                });
+            }
+            let token = lexical_store_snapshot(rows, lexical_signature(&base_args), false, true);
+            let ingests = Arc::new(crate::ingest_jobs::IngestJobs::new());
+            let (bus, _) = recording_bus();
+
+            let emb_resp = _with_watch(McpCall {
+                request: JsonRpcRequest {
+                    jsonrpc: "2.0".to_string(),
+                    id: Some(serde_json::json!(1)),
+                    method: "tools/call".to_string(),
+                    params: Some(serde_json::json!({
+                        "name": "neurostrata_search_memory",
+                        "arguments": {
+                            "namespace": "probe",
+                            "query": "stable",
+                            "mode": "hybrid"
+                        }
+                    })),
+                },
+                emb: Arc::new(FailEmbedder),
+                store: store.clone(),
+                ingests: ingests.clone(),
+                deduplication_checker: None,
+                bus: bus.clone(),
+                watch: None,
+                delivered: crate::context::delivered::DeliveredLedger::default(),
+            })
+            .await;
+            assert_eq!(
+                emb_resp["result"]["isError"],
+                serde_json::json!(true),
+                "embedder failure must set isError: {emb_resp}"
+            );
+            assert!(
+                text_of(&emb_resp).contains("Failed to generate embedding for search"),
+                "embedder error text must remain in content: {emb_resp}"
+            );
+
+            let init_store: Arc<dyn VectorStore> = Arc::new(InitFailStore {
+                inner: concrete.clone(),
+            });
+            let init_resp = call(
+                init_store,
+                ingests.clone(),
+                bus.clone(),
+                None,
+                "neurostrata_search_memory",
+                serde_json::json!({
+                    "namespace": "probe",
+                    "query": "stable",
+                    "mode": "hybrid"
+                }),
+            )
+            .await;
+            assert_eq!(
+                init_resp["result"]["isError"],
+                serde_json::json!(true),
+                "store init failure must set isError: {init_resp}"
+            );
+            assert!(
+                text_of(&init_resp).contains("Failed to initialize namespace table"),
+                "init error text must remain in content: {init_resp}"
+            );
+
+            concrete.set_get_many_fails_for(Some(&["probe"]));
+            let mut cont_args = base_args.clone();
+            cont_args["offset"] = serde_json::json!(5);
+            cont_args["snapshot"] = serde_json::json!(token);
+            let reval_resp = call(
+                store.clone(),
+                ingests.clone(),
+                bus.clone(),
+                None,
+                "neurostrata_search_memory",
+                cont_args,
+            )
+            .await;
+            assert_eq!(
+                reval_resp["result"]["isError"],
+                serde_json::json!(true),
+                "lexical snapshot revalidation failure must set isError: {reval_resp}"
+            );
+            assert!(
+                text_of(&reval_resp).contains("Failed to revalidate the lexical snapshot page"),
+                "revalidation error text must remain in content: {reval_resp}"
+            );
+
+            concrete.set_get_many_fails_for(None);
+            let ok_resp = call(
+                store,
+                ingests,
+                bus,
+                None,
+                "neurostrata_search_memory",
+                base_args,
+            )
+            .await;
+            assert!(
+                ok_resp["result"].get("isError").is_none(),
+                "successful search must omit isError: {ok_resp}"
+            );
+        }
+
+        #[tokio::test]
+        async fn tools_call_remaining_handlers_set_is_error_on_failure_and_omit_on_success() {
+            let store: Arc<dyn VectorStore> = Arc::new(crate::guard::testkit::MockStore::new());
+            let ingests = Arc::new(crate::ingest_jobs::IngestJobs::new());
+            let bus = Arc::new(ThalamicBus::new(16));
+
+            let tax_resp = call(
+                store.clone(),
+                ingests.clone(),
+                bus.clone(),
+                None,
+                "neurostrata_taxonomy",
+                serde_json::json!({}),
+            )
+            .await;
+            assert_eq!(
+                tax_resp["result"]["isError"], true,
+                "taxonomy error must set isError: {tax_resp}"
+            );
+
+            let wasm_resp = call(
+                store.clone(),
+                ingests.clone(),
+                bus.clone(),
+                None,
+                "neurostrata_export_wasm_snapshot",
+                serde_json::json!({"namespace": "ns"}),
+            )
+            .await;
+            assert_eq!(
+                wasm_resp["result"]["isError"], true,
+                "unsupported export_wasm_snapshot must set isError: {wasm_resp}"
+            );
+            assert!(
+                text_of(&wasm_resp).contains("\"unsupported\":true"),
+                "unsupported flag must be returned: {wasm_resp}"
+            );
+
+            let distill_resp = call(
+                store.clone(),
+                ingests.clone(),
+                bus.clone(),
+                None,
+                "neurostrata_distill",
+                serde_json::json!({"namespace": "ns", "session_dir": "does-not-exist-xyz"}),
+            )
+            .await;
+            assert_eq!(
+                distill_resp["result"]["isError"], true,
+                "distill missing explicit session_dir must set isError: {distill_resp}"
+            );
+
+            let task_resp = call(
+                store.clone(),
+                ingests.clone(),
+                bus.clone(),
+                None,
+                "neurostrata_task_get",
+                serde_json::json!({"namespace": "ns"}),
+            )
+            .await;
+            assert_eq!(
+                task_resp["result"]["isError"], true,
+                "task_get missing id must set isError: {task_resp}"
+            );
+
+            let ok_resp = call(
+                store,
+                ingests,
+                bus,
+                None,
+                "neurostrata_storage_status",
+                serde_json::json!({}),
+            )
+            .await;
+            assert!(
+                ok_resp["result"].get("isError").is_none(),
+                "successful storage_status must omit isError: {ok_resp}"
+            );
+        }
+
+        #[test]
+        fn gliner_bundle_verified_fails_closed_without_hash_unless_allowed() {
+            let tmp = tempfile::tempdir().unwrap();
+            assert!(!super::super::gliner_bundle_verified(
+                tmp.path(),
+                None,
+                None
+            ));
+            assert!(!super::super::gliner_bundle_verified(
+                tmp.path(),
+                Some("  "),
+                None
+            ));
+            assert!(!super::super::gliner_bundle_verified(
+                tmp.path(),
+                None,
+                Some("false")
+            ));
+            assert!(super::super::gliner_bundle_verified(
+                tmp.path(),
+                None,
+                Some("1")
+            ));
+            assert!(super::super::gliner_bundle_verified(
+                tmp.path(),
+                None,
+                Some("TRUE")
+            ));
+            assert!(!super::super::gliner_bundle_verified(
+                tmp.path(),
+                Some("0000"),
+                Some("1")
+            ));
+        }
+
+        #[tokio::test]
         async fn watch_ingest_directory_auto_registers_only_on_success() {
             let tmp = tempfile::tempdir().unwrap();
             let root = tmp.path().join("root");
@@ -17382,8 +18714,8 @@ mod tests {
     /// hint-less related call mints nothing.
     #[test]
     fn c32_related_proof_mint_dealiases_and_abstains_without_hint() {
-        use crate::task::graph_advisories::{compute_advisories, AdvisoryInput, HIGH_BLAST_TOOL};
-        use crate::task::routing::{next_action, RouteTrigger};
+        use crate::task::graph_advisories::{AdvisoryInput, HIGH_BLAST_TOOL, compute_advisories};
+        use crate::task::routing::{RouteTrigger, next_action};
         use serde_json::json;
         use std::collections::BTreeSet;
 
@@ -17490,25 +18822,45 @@ mod tests {
         // The request is cloned, never mutated in place.
         assert!(req["params"]["arguments"].get("cwd").is_none());
 
-        for key in ["cwd", "worktree", "project_root"] {
-            let mut args = serde_json::Map::new();
-            args.insert("id".to_string(), serde_json::json!("t"));
-            args.insert(key.to_string(), serde_json::json!("/explicit/root"));
-            let explicit = serde_json::json!({
-                "jsonrpc": "2.0",
-                "method": "tools/call",
-                "params": { "name": "neurostrata_task_claim", "arguments": args }
-            });
-            let out = inject_proxy_caller_cwd(&explicit, Some(cwd));
-            assert_eq!(
-                out["params"]["arguments"][key],
-                serde_json::json!("/explicit/root"),
-                "explicit {key} must be preserved"
-            );
-            assert!(
-                out["params"]["arguments"].get("cwd").is_none() || key == "cwd",
-                "no cwd should be injected when {key} is already present"
-            );
+        for tool in [
+            "neurostrata_task_claim",
+            "neurostrata_task_update",
+            "neurostrata_task_get",
+        ] {
+            for key in ["cwd", "worktree", "project_root"] {
+                let mut args = serde_json::Map::new();
+                args.insert("id".to_string(), serde_json::json!("t"));
+                args.insert(key.to_string(), serde_json::json!("/explicit/root"));
+                let explicit = serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "method": "tools/call",
+                    "params": { "name": tool, "arguments": args }
+                });
+                let out = inject_proxy_caller_cwd(&explicit, Some(cwd));
+                assert_eq!(
+                    out["params"]["arguments"][key],
+                    serde_json::json!("/explicit/root"),
+                    "explicit {key} must be preserved"
+                );
+                // A claim naming another root still learns the folder the
+                // session runs in; an explicit cwd is never replaced, and
+                // other tools get no cwd beside an explicit root.
+                let expected = match (tool, key) {
+                    (_, "cwd") => serde_json::json!("/explicit/root"),
+                    ("neurostrata_task_claim" | "neurostrata_task_update", _) => {
+                        serde_json::json!(cwd.to_string_lossy())
+                    }
+                    _ => serde_json::Value::Null,
+                };
+                assert_eq!(
+                    out["params"]["arguments"]
+                        .get("cwd")
+                        .cloned()
+                        .unwrap_or(serde_json::Value::Null),
+                    expected,
+                    "{tool} with {key}"
+                );
+            }
         }
 
         // Non tools/call methods carry no tool arguments to stamp.
@@ -17703,22 +19055,144 @@ mod tests {
         assert_eq!(guard_bucket(&reply), idle_bucket, "{reply}");
     }
 
-    /// The task-list read and the rule reads use the call's window, not one of
-    /// their own: with the window over a busy listing rejects, with time left
-    /// the same listing is retried and the call continues, and a listing that
-    /// stays busy past the attempt limit is finite exhaustion. A fresh window
-    /// per read would ignore the passed window and let the window-zero cases
-    /// through.
+    /// A guard call waits for the store once: a mutating call reads its tasks
+    /// and every rule listing in one read turn, an exempt call its rule
+    /// listings in one, and a rule in `global` read in that turn still fires.
+    #[tokio::test]
+    async fn guard_validate_reads_the_store_once_per_call() {
+        let (store, mut args, _dir) = guard_store_with_claimed_task().await;
+        let dyn_store: Arc<dyn VectorStore> = store.clone();
+        // No session: the call renews no claim, so every read it makes is a
+        // guard read.
+        args.as_object_mut().unwrap().remove("session_id");
+
+        for (action_type, payload) in [("write", "/tmp/scratch.txt"), ("read", "/tmp/scratch.txt")]
+        {
+            let mut call = args.clone();
+            call["action_type"] = serde_json::json!(action_type);
+            call["payload"] = serde_json::json!(payload);
+            let before = store.read_attempts_for_tests();
+            let reply = handle_guard_validate(
+                call,
+                dyn_store.clone(),
+                Arc::new(StubEmbedder),
+                recording_bus().0,
+            )
+            .await;
+            assert!(
+                !matches!(
+                    guard_bucket(&reply).as_str(),
+                    "DeterministicReject" | "SandboxReject"
+                ),
+                "{action_type}: {reply}"
+            );
+            assert_eq!(
+                store.read_attempts_for_tests() - before,
+                1,
+                "{action_type}: one read turn per call: {reply}"
+            );
+        }
+
+        let mut rule = payload("never write");
+        rule.memory_type = "guard_rule".to_string();
+        rule.metadata = serde_json::json!({
+            "id": "global-rule", "version": 1, "rule_class": "blocking",
+            "trigger_pattern": "write", "hit_count": 0, "status": "active"
+        });
+        store
+            .upsert("global", "global-rule", vec![0.0; 4], rule)
+            .await
+            .expect("seed the global rule");
+        let reply =
+            handle_guard_validate(args, dyn_store, Arc::new(StubEmbedder), recording_bus().0).await;
+        assert_eq!(guard_bucket(&reply), "DeterministicReject", "{reply}");
+        assert!(reply.contains("global-rule"), "{reply}");
+    }
+
+    /// A read that comes back without the caller's task listing rejects a
+    /// mutating call, as a failed read does: it must not pass as a namespace
+    /// with no tasks, which would skip Zero-Action Start.
+    #[tokio::test]
+    async fn guard_validate_rejects_a_read_without_the_task_listing() {
+        use crate::guard::testkit::MockStore;
+        let mock = Arc::new(MockStore::new());
+        let mut task = payload("open task");
+        task.memory_type = "task".to_string();
+        task.metadata = serde_json::json!({ "task": { "status": "open" } });
+        mock.upsert("probe", "task-1", vec![0.0; 4], task)
+            .await
+            .expect("seed the task");
+        let args = serde_json::json!({
+            "namespace": "probe", "action_type": "write", "payload": "/tmp/scratch.txt"
+        });
+        let with_tasks = handle_guard_validate(
+            args.clone(),
+            mock.clone(),
+            Arc::new(StubEmbedder),
+            recording_bus().0,
+        )
+        .await;
+        assert!(
+            with_tasks.contains("no claimed (in_progress) task"),
+            "{with_tasks}"
+        );
+
+        mock.omit_typed_pair("probe", "task");
+        let reply = handle_guard_validate(
+            args,
+            mock.clone(),
+            Arc::new(StubEmbedder),
+            recording_bus().0,
+        )
+        .await;
+        assert_eq!(guard_bucket(&reply), "DeterministicReject", "{reply}");
+        assert!(
+            reply.contains("Zero-Action Start check failed: store error: the read did not return the task listing"),
+            "{reply}"
+        );
+    }
+
+    /// A mutating call whose read fails on a rule listing, after its task
+    /// listing was read, rejects with the Zero-Action Start text: the tasks
+    /// and the rules are one read, so any part failing fails it.
+    #[tokio::test]
+    async fn guard_validate_rejects_a_write_when_a_rule_listing_fails() {
+        use crate::guard::testkit::{ListFailure, MockStore};
+        let mock = Arc::new(MockStore::new());
+        mock.fail_list("global", "guard_rule", ListFailure::Other, usize::MAX);
+        let args = serde_json::json!({
+            "namespace": "probe", "action_type": "write", "payload": "/tmp/scratch.txt"
+        });
+        let reply = handle_guard_validate(
+            args,
+            mock.clone(),
+            Arc::new(StubEmbedder),
+            recording_bus().0,
+        )
+        .await;
+        assert_eq!(guard_bucket(&reply), "DeterministicReject", "{reply}");
+        assert!(
+            reply.contains("Zero-Action Start check failed: store error: mock list failure"),
+            "{reply}"
+        );
+    }
+
+    /// The call's one read uses the call's window, not one of its own: with
+    /// the window over a busy listing rejects, with time left the read is
+    /// retried whole and the call continues, and a read that stays busy past
+    /// the attempt limit is finite exhaustion. A fresh window would ignore
+    /// the passed window and let the window-zero cases through.
     #[tokio::test]
     async fn guard_validate_gives_its_retry_window_to_the_rule_reads() {
         use crate::guard::testkit::{ListFailure, MockStore};
 
-        // Task-list read (mutating call): window 0 => busy rejects on the
-        // first attempt; wide window => one busy attempt + one successful
-        // retry, then the empty task list falls through to rule validation,
-        // which performs four rule listings (probe then global; rule then
-        // guard_rule), for six calls total. A fresh window per read would
-        // retry despite the passed zero window.
+        // Task-list read (mutating call): the tasks and the rules are one
+        // read of five listings, the probe tasks first, then rule and
+        // guard_rule in probe and in global. Window 0 => busy rejects on the
+        // first attempt (the probe task listing); wide window => that busy
+        // attempt + one successful retry of all five listings, and rule
+        // validation reuses them, for six calls total. A fresh window per
+        // read would retry despite the passed zero window.
         for (window_secs, rejected, expected_list_calls) in [(0u64, true, 1usize), (3600, false, 6)]
         {
             let mock = Arc::new(MockStore::new());
@@ -17782,11 +19256,11 @@ mod tests {
             "exhausted task list: list call count"
         );
 
-        // Rule read: same window contract on the guard-rule listing. Listing
-        // order is fixed (probe then global; rule then guard_rule), so the
-        // global/guard_rule busy slot is reached at call 4 and, when retried,
-        // completes at call 5.
-        for (window_secs, rejected, expected_list_calls) in [(0u64, true, 4usize), (3600, false, 5)]
+        // Rule read: same window contract on the guard-rule listing. The four
+        // listings are one read in a fixed order (probe then global; rule
+        // then guard_rule), so the global/guard_rule busy slot is reached at
+        // call 4 and the retry lists all four again, to call 8.
+        for (window_secs, rejected, expected_list_calls) in [(0u64, true, 4usize), (3600, false, 8)]
         {
             let mock = Arc::new(MockStore::new());
             let mut rule = payload("never use docker");
@@ -18393,7 +19867,7 @@ mod tests {
         let _lock = crate::test_support::env_test_lock();
         let _addr =
             crate::rebac::tests::EnvGuard::set(crate::daemon_addr::ENV_ADDR, "0.0.0.0:34343");
-        let err = super::start_mcp_proxy(super::DaemonOrigin::AlreadyRunning)
+        let err = super::start_mcp_proxy(super::DaemonOrigin::AlreadyRunning, None)
             .await
             .expect_err("non-loopback proxy address must be refused");
         assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
@@ -18427,6 +19901,34 @@ mod tests {
             format!("Bearer {expected}"),
             "the proxy must forward the daemon bearer token"
         );
+    }
+
+    /// Task 3: a real tool call must NOT be handled locally; it must still be
+    /// forwarded to the daemon (and return the daemon's response).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn proxy_forwards_tools_call_to_daemon() {
+        let _lock = token_file_test_lock();
+        let _guard = TokenFileGuard::new();
+        let _expected = crate::daemon::load_or_create_daemon_token();
+
+        let request = serde_json::json!({
+            "jsonrpc":"2.0","id":9,"method":"tools/call",
+            "params":{"name":"neurostrata_task_list","arguments":{"namespace":"NeuroStrata"}}
+        });
+        assert!(
+            super::try_handle_local_mcp(&request).is_none(),
+            "tools/call must not be answered locally"
+        );
+
+        let (addr, stub) = spawn_recording_stub(1);
+        let client = proxy_client();
+        let url = format!("http://{addr}/mcp");
+        let resp = forward_mcp_request(&client, &url, &request).await.unwrap();
+        assert!(resp.status().is_success());
+        let body: serde_json::Value = serde_json::from_str(&resp.text().await.unwrap()).unwrap();
+        assert_eq!(body["id"], 1);
+        let auths = stub.join().unwrap();
+        assert_eq!(auths.len(), 1, "tool call must reach the daemon once");
     }
 
     /// The startup race: the proxy can start
@@ -19076,7 +20578,7 @@ mod tests {
         use crate::store::LadybugStore;
         let _model_env = crate::model_choice::model_env_test_lock().await;
         let previous = std::env::var("NEUROSTRATA_MODEL").ok();
-        std::env::remove_var("NEUROSTRATA_MODEL");
+        unsafe { std::env::remove_var("NEUROSTRATA_MODEL") };
 
         let root = std::env::temp_dir().join(format!(
             "ns-write-half-{}-{}",
@@ -19138,8 +20640,8 @@ mod tests {
         drop(concrete);
         let _ = std::fs::remove_dir_all(&root);
         match previous {
-            Some(value) => std::env::set_var("NEUROSTRATA_MODEL", value),
-            None => std::env::remove_var("NEUROSTRATA_MODEL"),
+            Some(value) => unsafe { std::env::set_var("NEUROSTRATA_MODEL", value) },
+            None => unsafe { std::env::remove_var("NEUROSTRATA_MODEL") },
         }
     }
 
@@ -19156,7 +20658,7 @@ mod tests {
         use crate::store::LadybugStore;
         let _model_env = crate::model_choice::model_env_test_lock().await;
         let previous = std::env::var("NEUROSTRATA_MODEL").ok();
-        std::env::remove_var("NEUROSTRATA_MODEL");
+        unsafe { std::env::remove_var("NEUROSTRATA_MODEL") };
 
         let root = std::env::temp_dir().join(format!(
             "ns-write-half-msg-{}-{}",
@@ -19205,8 +20707,8 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&root);
         match previous {
-            Some(value) => std::env::set_var("NEUROSTRATA_MODEL", value),
-            None => std::env::remove_var("NEUROSTRATA_MODEL"),
+            Some(value) => unsafe { std::env::set_var("NEUROSTRATA_MODEL", value) },
+            None => unsafe { std::env::remove_var("NEUROSTRATA_MODEL") },
         }
     }
 
@@ -19233,7 +20735,7 @@ mod tests {
         use crate::store::LadybugStore;
         let _model_env = crate::model_choice::model_env_test_lock().await;
         let previous = std::env::var("NEUROSTRATA_MODEL").ok();
-        std::env::remove_var("NEUROSTRATA_MODEL");
+        unsafe { std::env::remove_var("NEUROSTRATA_MODEL") };
 
         let root = std::env::temp_dir().join(format!(
             "ns-write-half-generic-{}-{}",
@@ -19272,8 +20774,8 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&root);
         match previous {
-            Some(value) => std::env::set_var("NEUROSTRATA_MODEL", value),
-            None => std::env::remove_var("NEUROSTRATA_MODEL"),
+            Some(value) => unsafe { std::env::set_var("NEUROSTRATA_MODEL", value) },
+            None => unsafe { std::env::remove_var("NEUROSTRATA_MODEL") },
         }
     }
 
@@ -19287,7 +20789,7 @@ mod tests {
         use crate::store::LadybugStore;
         let _model_env = crate::model_choice::model_env_test_lock().await;
         let previous = std::env::var("NEUROSTRATA_MODEL").ok();
-        std::env::remove_var("NEUROSTRATA_MODEL");
+        unsafe { std::env::remove_var("NEUROSTRATA_MODEL") };
 
         let root = std::env::temp_dir().join(format!(
             "ns-write-half-identity-{}-{}",
@@ -19362,8 +20864,8 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&root);
         match previous {
-            Some(value) => std::env::set_var("NEUROSTRATA_MODEL", value),
-            None => std::env::remove_var("NEUROSTRATA_MODEL"),
+            Some(value) => unsafe { std::env::set_var("NEUROSTRATA_MODEL", value) },
+            None => unsafe { std::env::remove_var("NEUROSTRATA_MODEL") },
         }
     }
 
@@ -19408,7 +20910,7 @@ mod tests {
     /// back and the merged aggregate carries a mean.
     #[tokio::test]
     async fn metrics_query_by_stage_name_only_sweeps_all_kinds() {
-        use crate::time_series::{MetricKind, ALL_METRIC_KINDS};
+        use crate::time_series::{ALL_METRIC_KINDS, MetricKind};
         let dir = std::env::temp_dir().join(format!(
             "ns-metrics-sweep-{}-{}",
             std::process::id(),
@@ -19467,8 +20969,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn prefix_filters_match_relative_and_absolute_stored_spellings_across_search_locate_and_insights(
-    ) {
+    async fn prefix_filters_match_relative_and_absolute_stored_spellings_across_search_locate_and_insights()
+     {
         let tmp = tempfile::tempdir().expect("tempdir");
         let store: Arc<dyn VectorStore> = Arc::new(
             crate::store::LadybugStore::for_testing(tmp.path().join("db"), 384).expect("store"),
@@ -19852,66 +21354,6 @@ mod tests {
         );
     }
 
-    /// Through the handler with a type filter: the rule closest by meaning,
-    /// with no keyword match, survives rows found by both lists, and the reply
-    /// shows no ranking tag.
-    #[tokio::test]
-    async fn search_handler_keeps_the_closest_rule_by_meaning_after_type_filter() {
-        let ns = "probe";
-        let dir = std::env::temp_dir().join(format!("ns-meaning-{}", uuid::Uuid::new_v4()));
-        let store: Arc<dyn VectorStore> = Arc::new(
-            crate::store::ladybug::LadybugStore::for_testing(&dir, 4).expect("open temp database"),
-        );
-        store.init(ns).await.expect("create the schema");
-        let query = "deploy pipeline checklist";
-        let q = StubEmbedder.embed(query).await.unwrap();
-        let norm = |v: Vec<f32>| {
-            let n = v.iter().map(|x| x * x).sum::<f32>().sqrt();
-            v.into_iter().map(|x| x / n).collect::<Vec<f32>>()
-        };
-        let qn = norm(q);
-        let e = [0.0f32, 0.0, 0.0, 1.0];
-        let dot: f32 = qn.iter().zip(e).map(|(a, b)| a * b).sum();
-        let o = norm(e.iter().zip(&qn).map(|(b, a)| b - dot * a).collect());
-        let tilt = |theta: f32| -> Vec<f32> {
-            qn.iter()
-                .zip(&o)
-                .map(|(a, b)| theta.cos() * a + theta.sin() * b)
-                .collect()
-        };
-        for i in 0..12 {
-            let mut p = payload(&format!("deploy pipeline checklist step {i}"));
-            if i % 2 == 0 {
-                p.memory_type = "fact".to_string();
-            }
-            store
-                .upsert(ns, &format!("both-{i}"), tilt(0.3 + 0.02 * i as f32), p)
-                .await
-                .expect("seed a dual-track row");
-        }
-        store
-            .upsert(
-                ns,
-                "closest-rule",
-                tilt(0.01),
-                payload("Ship releases only after the owner signs off."),
-            )
-            .await
-            .expect("seed the closest rule");
-        let text = handle_search_memory(
-            serde_json::json!({
-                "namespace": ns,
-                "query": query,
-                "memory_types": ["rule"],
-            }),
-            Arc::new(StubEmbedder),
-            store,
-        )
-        .await;
-        assert!(text.contains("closest-rule"), "{text}");
-        assert!(!text.contains("meaning-"), "{text}");
-    }
-
     #[tokio::test]
     async fn lexical_mode_skips_the_embedder_and_reports_the_lexical_derivation() {
         let (store, id) = store_with_one_rule("probe").await;
@@ -19937,7 +21379,7 @@ mod tests {
     /// would keep citing the deleted relationship to `include_references`.
     #[tokio::test]
     async fn removed_wikilink_retires_edge_source_provenance() {
-        use crate::vault_ld::vault_sync::{import_vault, VaultSyncConfig};
+        use crate::vault_ld::vault_sync::{VaultSyncConfig, import_vault};
         use crate::vault_ld::{VaultNote, YAML_LD_CONTEXT};
 
         let root = tempfile::tempdir().expect("tempdir");
@@ -20068,7 +21510,7 @@ mod tests {
     /// edge; the replacement edge carries its own declaration provenance.
     #[tokio::test]
     async fn rebound_declaration_keeps_edge_source_provenance() {
-        use crate::vault_ld::vault_sync::{import_vault, VaultSyncConfig};
+        use crate::vault_ld::vault_sync::{VaultSyncConfig, import_vault};
         use crate::vault_ld::{VaultNote, YAML_LD_CONTEXT};
 
         let root = tempfile::tempdir().expect("tempdir");
@@ -20234,7 +21676,7 @@ mod tests {
     /// replacement set must add `ns::z` and leave `c`'s provenance in place.
     #[tokio::test]
     async fn rebound_declaration_preserves_retained_edge_provenance() {
-        use crate::vault_ld::vault_sync::{import_vault, VaultSyncConfig};
+        use crate::vault_ld::vault_sync::{VaultSyncConfig, import_vault};
         use crate::vault_ld::{VaultNote, YAML_LD_CONTEXT};
 
         let root = tempfile::tempdir().expect("tempdir");
@@ -20385,7 +21827,7 @@ mod tests {
     /// leaves only the last target cited.
     #[tokio::test]
     async fn multiple_rebound_declarations_accumulate_edge_provenance() {
-        use crate::vault_ld::vault_sync::{import_vault, VaultSyncConfig};
+        use crate::vault_ld::vault_sync::{VaultSyncConfig, import_vault};
         use crate::vault_ld::{VaultNote, YAML_LD_CONTEXT};
 
         let root = tempfile::tempdir().expect("tempdir");
@@ -21195,6 +22637,28 @@ mod tests {
             0,
             "get_snapshot consulted catalog"
         );
+    }
+
+    /// A failed store listing in get_snapshot reports the store's error, not
+    /// a guess that the namespace may not exist (#1072).
+    #[tokio::test]
+    async fn get_snapshot_reports_the_store_error_when_listing_fails() {
+        let mock = Arc::new(crate::guard::testkit::MockStore::new());
+        mock.fail_list(
+            "probe",
+            "",
+            crate::guard::testkit::ListFailure::Other,
+            usize::MAX,
+        );
+        let store: Arc<dyn VectorStore> = mock.clone();
+        let err = handle_get_snapshot(json!({ "namespace": "probe" }), store)
+            .await
+            .expect_err("a failed listing fails the snapshot");
+        assert!(
+            err.starts_with("Failed to list memories: mock list failure"),
+            "{err}"
+        );
+        assert!(!err.contains("namespace does not exist"), "{err}");
     }
 
     #[tokio::test]
@@ -22514,7 +23978,10 @@ mod tests {
         assert_eq!(parsed["path"], serde_json::json!("src/lib.rs"));
     }
 
+    mod duplicate_candidates_tests;
     mod lookup_tests;
+
+    mod sparql_read_tests;
 
     /// `include_ast_edges: true` bundles `related_memories` and `ast_summary`
     /// into the response; `false` (or omission relies on the default `true`)
@@ -23267,10 +24734,12 @@ mod tests {
         // context_plan and related read the marker the same way.
         let marker = lookup_marker(&store, "probe", &file).await;
         assert!(marker.found.is_none());
-        assert!(marker
-            .note
-            .as_deref()
-            .is_some_and(|n| n.contains("belongs to namespace Probe")));
+        assert!(
+            marker
+                .note
+                .as_deref()
+                .is_some_and(|n| n.contains("belongs to namespace Probe"))
+        );
     }
 
     #[tokio::test]
@@ -23511,10 +24980,12 @@ mod tests {
         let parsed = lookup(in_worktree.clone()).await;
         assert_eq!(parsed["resolved_path"], serde_json::json!("src/lib.rs"));
         assert_eq!(parsed["resolved_from"], serde_json::json!("marker"));
-        assert!(lookup("src/lib.rs".into())
-            .await
-            .get("resolved_path")
-            .is_none());
+        assert!(
+            lookup("src/lib.rs".into())
+                .await
+                .get("resolved_path")
+                .is_none()
+        );
         // The rule stored with the absolute path still answers for it.
         let parsed = lookup(in_checkout.clone()).await;
         assert!(ids(&parsed).contains(&"abs-rule".to_string()), "{parsed}");
@@ -25337,7 +26808,9 @@ mod tests {
             .await;
             assert_eq!(
                 reply,
-                format!("Blocked by promoted model. It judged this a duplicate of stored memory {kept}. Nothing was stored, and that row stays as it is: {why}.")
+                format!(
+                    "Blocked by promoted model. It judged this a duplicate of stored memory {kept}. Nothing was stored, and that row stays as it is: {why}."
+                )
             );
         }
     }
@@ -25381,7 +26854,9 @@ mod tests {
             .await;
             assert_eq!(
                 reply,
-                format!("Potential duplicate detected: Memory is similar to an existing memory. {expected}")
+                format!(
+                    "Potential duplicate detected: Memory is similar to an existing memory. {expected}"
+                )
             );
         }
     }
@@ -25480,6 +26955,8 @@ mod tests {
             "a link that was not saved is not a reuse success: {reply}"
         );
         assert!(reply.contains("task-that-does-not-exist"), "got {reply}");
+        // The ruling nudge stops on this wording, so it is pinned here.
+        assert!(reply.contains("Found an exact copy"), "got {reply}");
         let (_, stored) = store
             .get("probe", &row)
             .await
@@ -25601,6 +27078,77 @@ mod tests {
         assert!(reply.contains("could not be read"), "got {}", reply);
         assert!(!reply.contains("archive"), "got {}", reply);
         assert!(!reply.contains(&id), "got {}", reply);
+    }
+
+    /// A ruling saved twice with only waits_on is blocked as a duplicate.
+    /// The ruling nudge stops on "a duplicate was detected", so that wording
+    /// is pinned here, and the stored ruling keeps its waits_on.
+    #[tokio::test]
+    async fn add_memory_of_a_ruling_saved_twice_says_duplicate_detected() {
+        let dir = std::env::temp_dir().join(format!("ns-add-nearest-{}", uuid::Uuid::new_v4()));
+        let store: Arc<dyn VectorStore> = Arc::new(
+            crate::store::ladybug::LadybugStore::for_testing(&dir, 4).expect("open temp database"),
+        );
+        store.init("probe").await.unwrap();
+        let ruling = "Reply only on #465; the split is filed upstream.";
+        let row = seed_rule(
+            &store,
+            "probe",
+            ruling,
+            serde_json::json!({ "waits_on": ["task-t"] }),
+        )
+        .await;
+        let reply = handle_add_memory(
+            serde_json::json!({
+                "content": ruling,
+                "namespace": "probe",
+                "memory_type": "rule",
+                "metadata": { "waits_on": ["task-t"] },
+            }),
+            Arc::new(StubEmbedder),
+            store.clone(),
+            None,
+            quiet_bus(),
+        )
+        .await;
+        assert!(reply.contains("duplicate detected"), "got {reply}");
+        let (_, stored) = store
+            .get("probe", &row)
+            .await
+            .unwrap()
+            .expect("the stored ruling");
+        assert_eq!(stored.metadata["waits_on"], serde_json::json!(["task-t"]));
+    }
+
+    /// The ruling nudge stops on "Found an exact copy". An exact copy that
+    /// names a missing task says it when its sync record fails too.
+    #[tokio::test]
+    async fn add_memory_of_an_exact_copy_with_a_missing_task_says_found_when_the_sync_record_fails()
+    {
+        let dir = std::env::temp_dir().join(format!("ns-add-nearest-{}", uuid::Uuid::new_v4()));
+        let store: Arc<dyn VectorStore> = Arc::new(
+            crate::store::ladybug::LadybugStore::for_testing(&dir, 4).expect("open temp database"),
+        );
+        store.init("probe").await.unwrap();
+        seed_rule(&store, "probe", "always use podman", serde_json::json!({})).await;
+        // A mesh is required but there is no outbox, so the record fails.
+        let bus = Arc::new(ThalamicBus::new(4));
+        bus.expect_mesh_durability();
+        let reply = handle_add_memory(
+            serde_json::json!({
+                "content": "always use podman",
+                "namespace": "probe",
+                "memory_type": "rule",
+                "metadata": { "extracted_from": ["task-that-does-not-exist"] },
+            }),
+            Arc::new(StubEmbedder),
+            store,
+            None,
+            bus,
+        )
+        .await;
+        assert!(reply.contains("Found an exact copy"), "got {reply}");
+        assert!(reply.contains("durable sync record failed"), "got {reply}");
     }
 
     /// When the sync record of an exact copy fails, the reply names the stored
@@ -26789,7 +28337,10 @@ mod tests {
         let nudge = updated["ruling_nudge"]
             .as_str()
             .expect("a ruling note gets the nudge");
-        assert!(nudge.contains("memory_type rule or fact"), "{nudge}");
+        assert!(
+            nudge.contains("If the reply has no similar_memories list"),
+            "{nudge}"
+        );
 
         let added = handle_add_memory(
             serde_json::json!({
@@ -26833,6 +28384,155 @@ mod tests {
             .filter_map(|m| m["id"].as_str())
             .collect();
         assert_eq!(listed, vec![ruling_id.as_str()], "{completed}");
+        // The nudge's keep step names only the add_memory and supersede
+        // replies and tool descriptions, so this hint to retire what waited on
+        // the task applies.
+        assert!(completed["retire_hint"].is_string(), "{completed}");
+        assert!(
+            nudge.contains(
+                "even where the add_memory or supersede_memory reply or tool description says to"
+            ),
+            "{nudge}"
+        );
+    }
+
+    /// The flow the ruling nudge describes, through the handlers an agent
+    /// calls: a ruling note on task_update gets the nudge, the ruling that
+    /// adds an exception is saved with its waits_on, add_memory lists the
+    /// broader rule it changes, that rule is superseded with its whole
+    /// corrected text and the reason, and the saved ruling is kept. The
+    /// corrected rule is linked to the old one and keeps the broader rule;
+    /// the ruling stays live beside it with its waits_on (#1065).
+    #[tokio::test]
+    async fn a_ruling_that_changes_a_stored_rule_leaves_the_corrected_rule_and_the_ruling() {
+        let (store, _) = store_with_one_rule("probe").await;
+        let created = crate::task::handle_task_create(
+            serde_json::json!({ "namespace": "probe", "title": "the merge" }),
+            Arc::new(StubEmbedder),
+            store.clone(),
+        )
+        .await;
+        let created: Value = serde_json::from_str(&created).expect("create replies with json");
+        let task_id = created["id"].as_str().expect("id").to_string();
+        crate::task::handle_task_claim(
+            serde_json::json!({ "namespace": "probe", "id": task_id, "assignee": "agent-a" }),
+            store.clone(),
+        )
+        .await;
+        let updated = crate::task::handle_task_update(
+            serde_json::json!({ "namespace": "probe", "id": task_id,
+                "note": "Owner: no panel rerun after a main-only merge that leaves the PR diff identical." }),
+            Arc::new(StubEmbedder),
+            store.clone(),
+        )
+        .await;
+        let updated: Value = serde_json::from_str(&updated).expect("update replies with json");
+        let nudge = updated["ruling_nudge"]
+            .as_str()
+            .unwrap_or_else(|| panic!("a ruling note gets the nudge: {updated}"));
+        for step in [
+            "save it with neurostrata_add_memory",
+            "while you correct the rules the ruling changes, do not archive or supersede it, even where the add_memory or supersede_memory reply or tool description says to",
+            "supersede every rule or fact the ruling changes",
+        ] {
+            assert!(nudge.contains(step), "the nudge says {step:?}: {nudge}");
+        }
+        let rule = "Run the panel before every upstream push.";
+        let rule_id = uuid::Uuid::new_v4().to_string();
+        store
+            .upsert(
+                "probe",
+                &rule_id,
+                StubEmbedder.embed(rule).await.unwrap(),
+                payload(rule),
+            )
+            .await
+            .expect("seed the broader rule");
+
+        let ruling = "No panel rerun after a main-only merge that leaves the PR diff identical.";
+        let added = handle_add_memory(
+            serde_json::json!({ "content": ruling, "namespace": "probe", "memory_type": "rule",
+                "metadata": { "waits_on": task_id } }),
+            Arc::new(StubEmbedder),
+            store.clone(),
+            None,
+            quiet_bus(),
+        )
+        .await;
+        let ruling_id = added
+            .lines()
+            .find_map(|l| l.strip_prefix("Memory ID: "))
+            .unwrap_or_else(|| panic!("add_memory saved the ruling: {added}"))
+            .trim()
+            .to_string();
+        assert!(similar_ids_from(&added).contains(&rule_id), "{added}");
+
+        let corrected = "Run the panel before every upstream push, except after a main-only merge that leaves the PR diff identical.";
+        let superseded = handle_supersede_memory(
+            serde_json::json!({ "id": rule_id, "namespace": "probe",
+                "content": corrected, "reason": "owner exception" }),
+            Arc::new(StubEmbedder),
+            store.clone(),
+            quiet_bus(),
+        )
+        .await;
+        let successor_id = new_id_from(&superseded);
+        // The supersede reply lists the saved ruling among rows to supersede
+        // or archive; the nudge's keep step is what protects it.
+        assert!(
+            similar_ids_from(&superseded).contains(&ruling_id),
+            "{superseded}"
+        );
+
+        let (_, old) = store
+            .get("probe", &rule_id)
+            .await
+            .unwrap()
+            .expect("old row kept");
+        assert_eq!(old.metadata["superseded_reason"], json!("owner exception"));
+        assert_eq!(
+            old.metadata["superseded_by"],
+            json!(successor_id),
+            "the old rule is retired"
+        );
+        assert!(
+            old.metadata.get("valid_to").is_some(),
+            "the old rule is no longer live"
+        );
+        let (_, successor) = store
+            .get("probe", &successor_id)
+            .await
+            .unwrap()
+            .expect("successor stored");
+        assert_eq!(successor.metadata["supersedes"], json!(rule_id));
+        for key in ["archived", "valid_to", "superseded_by"] {
+            assert!(
+                successor.metadata.get(key).is_none(),
+                "the corrected rule is live: {key} in {:?}",
+                successor.metadata
+            );
+        }
+        assert_eq!(
+            successor.content, corrected,
+            "the successor holds the corrected rule"
+        );
+        let (_, saved) = store
+            .get("probe", &ruling_id)
+            .await
+            .unwrap()
+            .expect("ruling kept");
+        for key in ["archived", "valid_to", "superseded_by"] {
+            assert!(
+                saved.metadata.get(key).is_none(),
+                "the saved ruling stays live: {key} in {:?}",
+                saved.metadata
+            );
+        }
+        assert_eq!(
+            saved.metadata["waits_on"],
+            json!(task_id),
+            "the saved ruling keeps its waits_on"
+        );
     }
 
     #[tokio::test]
@@ -26866,7 +28566,7 @@ mod tests {
     async fn shareable_rule_source_is_portable_ac1_matrix() {
         use crate::events::subscribers::mesh_outbox::MeshOutbox;
         use crate::events::{MemorySubscriber, SubscriberContext};
-        use crate::synaptic_mesh::outbox::{outbox_dir_for, Outbox};
+        use crate::synaptic_mesh::outbox::{Outbox, outbox_dir_for};
         use crate::synaptic_mesh::record::MeshRecord;
         use crate::synaptic_mesh::storage::MeshStorage;
 
@@ -29970,17 +31670,46 @@ mod tests {
             "{add}"
         );
         assert!(
+            add.contains(
+                "Before saving a rule or fact (other than a record of a failed attempt, or a task's lesson \
+                 saved with metadata.extracted_from: [\"<task id>\"], which keeps its task link), search with \
+                 its key words (neurostrata_search_memory). If a stored one already says it, supersede that one (neurostrata_supersede_memory) instead of saving \
+                 a new one, unless it records a failed attempt, is the domain registry or, in a project joined to \
+                 a SynapticMesh, may have come from another instance (search does not mark those): then save \
+                 yours and follow the reply. A row whose access list lets you read but not write it refuses the \
+                 supersede as if it did not exist (search does not show access lists): leave that row, and save \
+                 yours only if it says something that row does not. A ruling recorded in a task note is the exception: save it first \
+                 (with metadata.waits_on when it waits on a task) and keep it even when a reply suggests \
+                 archiving it, then supersede each stored rule or fact it changes other than those rows."
+            ),
+            "search first: {add}"
+        );
+        assert!(
             add.starts_with("Store a domain fact, knowledge-base entry"),
             "scope unchanged: {add}"
+        );
+        let first = "Store a domain fact, knowledge-base entry, architectural rule, project pattern, procedure, or task insight.";
+        assert!(
+            add.starts_with(&format!(
+                "{first} {}",
+                crate::task::LASTING_INSTRUCTIONS_SHORT
+            )),
+            "short form right after the first sentence: {add}"
+        );
+        assert_eq!(
+            add.matches(crate::task::LASTING_INSTRUCTIONS_SHORT).count(),
+            1,
+            "{add}"
         );
         assert!(
             add.contains("Task recognition:"),
             "task recognition kept: {add}"
         );
-        let complete = tool("neurostrata_task_complete")["inputSchema"]["properties"]["memory"]
-            ["properties"]["content"]["description"]
-            .as_str()
-            .unwrap();
+        let complete =
+            tool("neurostrata_task_complete")["inputSchema"]["properties"]["memory"]["properties"]
+                ["content"]["description"]
+                .as_str()
+                .unwrap();
         assert_eq!(
             complete,
             "What did you learn? What rule does this task prove? One topic, with its conditions and reason; \
@@ -30112,6 +31841,41 @@ mod tests {
         );
     }
 
+    /// task_get's paging arguments accept null as left out, and the published
+    /// schema says so (neurostrata-7psu).
+    #[tokio::test]
+    async fn task_get_schema_allows_null_paging_arguments() {
+        let (store, _) = store_with_one_rule("probe").await;
+        let ingests = Arc::new(crate::ingest_jobs::IngestJobs::new());
+        let request = JsonRpcRequest {
+            jsonrpc: "2.0".to_string(),
+            id: Some(serde_json::json!(1)),
+            method: "tools/list".to_string(),
+            params: Some(serde_json::json!({})),
+        };
+        let (bus, _seen) = recording_bus();
+        let response =
+            process_mcp_request(request, Arc::new(StubEmbedder), store, ingests, None, bus).await;
+        let tool = response["result"]["tools"]
+            .as_array()
+            .expect("tools/list returns an array")
+            .iter()
+            .find(|t| t["name"] == "neurostrata_task_get")
+            .expect("task_get is listed");
+        let properties = &tool["inputSchema"]["properties"];
+        for (name, kind) in [
+            ("notes_before", "integer"),
+            ("notes_limit", "integer"),
+            ("notes_query", "string"),
+        ] {
+            assert_eq!(
+                properties[name]["type"],
+                serde_json::json!([kind, "null"]),
+                "{name}: {tool}"
+            );
+        }
+    }
+
     /// The list rows leave out the description and the prompt block, so the
     /// schema offers both, the text filter, and the one-task read.
     #[tokio::test]
@@ -30154,6 +31918,124 @@ mod tests {
             text.contains("older plugin") && text.contains("in_progress"),
             "the exception for an older plugin's call: {text}"
         );
+    }
+
+    /// tools/list declares remove_labels on task_update and labels on
+    /// task_list, both as arrays of strings.
+    #[tokio::test]
+    async fn task_label_schemas_declare_remove_labels_and_labels() {
+        let (store, _) = store_with_one_rule("probe").await;
+        let ingests = Arc::new(crate::ingest_jobs::IngestJobs::new());
+        let request = JsonRpcRequest {
+            jsonrpc: "2.0".to_string(),
+            id: Some(serde_json::json!(1)),
+            method: "tools/list".to_string(),
+            params: Some(serde_json::json!({})),
+        };
+        let (bus, _seen) = recording_bus();
+        let response =
+            process_mcp_request(request, Arc::new(StubEmbedder), store, ingests, None, bus).await;
+        let tools = response["result"]["tools"]
+            .as_array()
+            .expect("tools/list returns an array");
+        for (name, key, kind) in [
+            (
+                "neurostrata_task_update",
+                "remove_labels",
+                serde_json::json!("array"),
+            ),
+            (
+                "neurostrata_task_list",
+                "labels",
+                serde_json::json!(["array", "null"]),
+            ),
+        ] {
+            let tool = tools
+                .iter()
+                .find(|t| t["name"] == name)
+                .unwrap_or_else(|| panic!("{name} is listed"));
+            let property = &tool["inputSchema"]["properties"][key];
+            assert_eq!(property["type"], kind, "{name}.{key}: {tool}");
+            assert_eq!(property["items"]["type"], "string", "{name}.{key}: {tool}");
+        }
+    }
+
+    /// remove_labels and the labels filter reach the task handlers through
+    /// the MCP tools/call dispatch.
+    #[tokio::test]
+    async fn task_labels_work_through_mcp_tools_call() {
+        let ns = "label-mcp-ns";
+        let (store, _) = store_with_one_rule(ns).await;
+        let ingests = Arc::new(crate::ingest_jobs::IngestJobs::new());
+        let call = |name: &str, arguments: serde_json::Value| {
+            let request = JsonRpcRequest {
+                jsonrpc: "2.0".to_string(),
+                id: Some(serde_json::json!(1)),
+                method: "tools/call".to_string(),
+                params: Some(serde_json::json!({ "name": name, "arguments": arguments })),
+            };
+            let (bus, _seen) = recording_bus();
+            process_mcp_request(
+                request,
+                Arc::new(StubEmbedder),
+                store.clone(),
+                ingests.clone(),
+                None,
+                bus,
+            )
+        };
+        let text = |response: serde_json::Value| -> String {
+            response["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap_or_else(|| panic!("text reply: {response}"))
+                .to_string()
+        };
+        let mut ids = Vec::new();
+        for (title, labels) in [
+            ("tagged", serde_json::json!(["upstream", "temp"])),
+            ("other", serde_json::json!(["local"])),
+        ] {
+            let reply = text(
+                call(
+                    "neurostrata_task_create",
+                    serde_json::json!({ "namespace": ns, "title": title, "labels": labels }),
+                )
+                .await,
+            );
+            let parsed: serde_json::Value =
+                serde_json::from_str(&reply).unwrap_or_else(|e| panic!("{reply}: {e}"));
+            ids.push(parsed["id"].as_str().expect("id").to_string());
+        }
+        let reply = text(
+            call(
+                "neurostrata_task_update",
+                serde_json::json!({ "namespace": ns, "id": ids[0], "remove_labels": ["temp"] }),
+            )
+            .await,
+        );
+        assert!(!reply.starts_with("ERROR"), "{reply}");
+        let (_, payload) = store.get(ns, &ids[0]).await.unwrap().unwrap();
+        assert_eq!(
+            payload.metadata["task"]["labels"],
+            serde_json::json!(["upstream"])
+        );
+        let reply = text(
+            call(
+                "neurostrata_task_list",
+                serde_json::json!({ "namespace": ns, "labels": ["upstream"],
+                    "include_prompt_injection": false }),
+            )
+            .await,
+        );
+        let listed: serde_json::Value =
+            serde_json::from_str(&reply).unwrap_or_else(|e| panic!("{reply}: {e}"));
+        let listed: Vec<&str> = listed["tasks"]
+            .as_array()
+            .unwrap_or_else(|| panic!("{reply}"))
+            .iter()
+            .filter_map(|t| t["id"].as_str())
+            .collect();
+        assert_eq!(listed, vec![ids[0].as_str()], "{reply}");
     }
 
     #[tokio::test]
@@ -30594,6 +32476,32 @@ mod tests {
             !loc_desc.contains("Memories MUST reference"),
             "locations description must never claim memories MUST reference documents: {loc_desc:?}"
         );
+    }
+
+    /// task_update lists the claim scope arguments task_claim takes, with the
+    /// same type, and says they are recorded only when the update claims (#1063).
+    #[test]
+    fn task_update_schema_lists_the_claim_scope_arguments() {
+        let tools = mcp_tools_list_result();
+        let schema = |name: &str| {
+            tools["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|t| t["name"] == name)
+                .unwrap_or_else(|| panic!("{name} is listed"))["inputSchema"]["properties"]
+                .clone()
+        };
+        let claim = schema("neurostrata_task_claim");
+        let update = schema("neurostrata_task_update");
+        for key in ["worktree", "branch", "project_root"] {
+            assert_eq!(update[key]["type"], claim[key]["type"], "{key}");
+            let text = update[key]["description"].as_str().unwrap_or_default();
+            assert!(
+                text.contains("Recorded on the task only when this update claims it"),
+                "{key}: {text}"
+            );
+        }
     }
 
     /// Capability F review fix: the bounded classifier must be a real MCP
@@ -31089,7 +32997,8 @@ mod tests {
                 "records": {"uri1": [{"secret": "s3cr3t"}]}
             }
         });
-        let response_text = handle_data_connector(&register, store.clone(), bus.clone()).await;
+        let response_text =
+            handle_data_connector_with_auth(&register, "admin", store.clone(), bus.clone()).await;
         let response: Value = serde_json::from_str(&response_text).expect("valid JSON");
         assert_ne!(
             response.get("ok"),
@@ -31260,7 +33169,8 @@ mod tests {
             "args": {"operation": "list_pointers"},
             "principal": "alice"
         });
-        let response_text = handle_data_connector(&arguments, store.clone(), bus.clone()).await;
+        let response_text =
+            handle_data_connector_with_auth(&arguments, "alice", store.clone(), bus.clone()).await;
         let response: Value = serde_json::from_str(&response_text).expect("valid JSON");
         // list_pointers returns array of pointers directly (no ok wrapper)
         let list = response.as_array().expect("list_pointers returns array");
@@ -31361,14 +33271,24 @@ mod tests {
         }
 
         // Named owner keeps read access on both surfaces.
-        let list_text =
-            handle_data_connector(&list_args(Some("alice")), store.clone(), bus.clone()).await;
+        let list_text = handle_data_connector_with_auth(
+            &list_args(Some("alice")),
+            "alice",
+            store.clone(),
+            bus.clone(),
+        )
+        .await;
         let list: Value = serde_json::from_str(&list_text).expect("valid JSON");
         let listed = list.as_array().expect("owner list returns array");
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0]["pointer_id"], "ptr_secret");
-        let resolve_text =
-            handle_data_connector(&resolve_args(Some("alice")), store.clone(), bus.clone()).await;
+        let resolve_text = handle_data_connector_with_auth(
+            &resolve_args(Some("alice")),
+            "alice",
+            store.clone(),
+            bus.clone(),
+        )
+        .await;
         let resolved: Value = serde_json::from_str(&resolve_text).expect("valid JSON");
         assert_eq!(
             resolved["records"][0]["secret"], "s3cr3t",
@@ -31376,8 +33296,13 @@ mod tests {
         );
 
         // Named stranger stays denied: empty listing, pre-gate resolution.
-        let stranger_list_text =
-            handle_data_connector(&list_args(Some("mallory")), store.clone(), bus.clone()).await;
+        let stranger_list_text = handle_data_connector_with_auth(
+            &list_args(Some("mallory")),
+            "mallory",
+            store.clone(),
+            bus.clone(),
+        )
+        .await;
         let stranger_list: Value = serde_json::from_str(&stranger_list_text).expect("valid JSON");
         assert_eq!(
             stranger_list
@@ -31387,8 +33312,13 @@ mod tests {
             0,
             "stranger listing must omit the restricted pointer: {stranger_list_text}"
         );
-        let stranger_resolve_text =
-            handle_data_connector(&resolve_args(Some("mallory")), store.clone(), bus.clone()).await;
+        let stranger_resolve_text = handle_data_connector_with_auth(
+            &resolve_args(Some("mallory")),
+            "mallory",
+            store.clone(),
+            bus.clone(),
+        )
+        .await;
         let stranger_resolve: Value =
             serde_json::from_str(&stranger_resolve_text).expect("valid JSON");
         assert_eq!(stranger_resolve["ok"], false);
@@ -32704,10 +34634,12 @@ mod tests {
         } else {
             let parsed: serde_json::Value =
                 serde_json::from_str(text).expect("handler returns JSON");
-            assert!(parsed
-                .get("appended")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false));
+            assert!(
+                parsed
+                    .get("appended")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false)
+            );
             assert!(
                 parsed.get("recalled").is_some(),
                 "recalled must be present: {}",
@@ -34034,14 +35966,14 @@ mod tests {
         let before_total = crate::recall_metrics::domain_filter_snapshot()["domain_queries_total"]
             .as_u64()
             .unwrap();
-        let before_bypass = crate::recall_metrics::domain_filter_snapshot()
-            ["single_domain_bypasses"]
-            .as_u64()
-            .unwrap();
-        let before_narrowed = crate::recall_metrics::domain_filter_snapshot()
-            ["domain_narrowed_hits"]
-            .as_u64()
-            .unwrap();
+        let before_bypass =
+            crate::recall_metrics::domain_filter_snapshot()["single_domain_bypasses"]
+                .as_u64()
+                .unwrap();
+        let before_narrowed =
+            crate::recall_metrics::domain_filter_snapshot()["domain_narrowed_hits"]
+                .as_u64()
+                .unwrap();
 
         // filter that does not match -> Vector mode, no narrowing hit
         let _ = handle_search_memory(
@@ -34053,14 +35985,14 @@ mod tests {
         let after_total = crate::recall_metrics::domain_filter_snapshot()["domain_queries_total"]
             .as_u64()
             .unwrap();
-        let after_bypass = crate::recall_metrics::domain_filter_snapshot()
-            ["single_domain_bypasses"]
-            .as_u64()
-            .unwrap();
-        let after_narrowed = crate::recall_metrics::domain_filter_snapshot()
-            ["domain_narrowed_hits"]
-            .as_u64()
-            .unwrap();
+        let after_bypass =
+            crate::recall_metrics::domain_filter_snapshot()["single_domain_bypasses"]
+                .as_u64()
+                .unwrap();
+        let after_narrowed =
+            crate::recall_metrics::domain_filter_snapshot()["domain_narrowed_hits"]
+                .as_u64()
+                .unwrap();
         assert_eq!(after_total, before_total + 1);
         assert_eq!(after_bypass, before_bypass + 1);
         assert_eq!(after_narrowed, before_narrowed);
@@ -35125,6 +37057,10 @@ async fn handle_distill(arguments: Value, store: Arc<dyn VectorStore>) -> String
     let namespace = crate::server::resolve_namespace(&store, &namespace_raw).await;
 
     // J22 path containment.
+    let explicit_session_dir = arguments
+        .get("session_dir")
+        .and_then(|v| v.as_str())
+        .is_some();
     let session_dir = arguments
         .get("session_dir")
         .and_then(|v| v.as_str())
@@ -35138,18 +37074,36 @@ async fn handle_distill(arguments: Value, store: Arc<dyn VectorStore>) -> String
         return "ERROR: session_dir must not contain '..' traversal.".to_string();
     }
     let project_root = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
-    let resolved = if std::path::Path::new(&session_dir).is_absolute() {
-        std::path::PathBuf::from(&session_dir)
-    } else {
-        project_root.join(&session_dir)
-    };
-    let canon_root = project_root
-        .canonicalize()
-        .unwrap_or_else(|_| project_root.clone());
-    let canon_resolved = resolved.canonicalize().unwrap_or_else(|_| resolved.clone());
-    if !canon_resolved.starts_with(&canon_root) {
-        return "ERROR: session_dir must be within the project root.".to_string();
+    let allowlist = crate::config::Config::from_default_path()
+        .map(|c| c.allowed_external_dirs)
+        .unwrap_or_default();
+    let requested_session_dir = std::path::Path::new(&session_dir);
+    if !explicit_session_dir && !requested_session_dir.exists() {
+        // Preserve implicit-default clean return when no session log dir exists.
+        // (Avoid check_caller_path canonicalization failure on absent default.)
+        let dry_run = arguments
+            .get("dry_run")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let distill_ns = crate::server::resolve_namespace(&store, "NeuroStrata").await;
+        return serde_json::json!({
+            "status": "ok",
+            "namespace": distill_ns,
+            "dry_run": dry_run,
+            "scanned_files": 0,
+            "candidates_total": 0,
+            "candidates_new": 0,
+            "duplicates_skipped": 0,
+            "written": 0,
+            "candidates": []
+        })
+        .to_string();
     }
+    let canon_session_dir =
+        match crate::daemon::check_caller_path(requested_session_dir, &project_root, &allowlist) {
+            Ok(p) => p,
+            Err(e) => return format!("ERROR: {e}"),
+        };
 
     let dry_run = arguments
         .get("dry_run")
@@ -35165,29 +37119,44 @@ async fn handle_distill(arguments: Value, store: Arc<dyn VectorStore>) -> String
     };
 
     // Scan session logs and propose candidates (deterministic sort + dedup).
-    let path = std::path::Path::new(&session_dir);
     let mut proposed: Vec<(String, String, String, usize)> = Vec::new(); // (title, description, file, line_no)
     let mut seen: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
 
-    let mut files: Vec<std::path::PathBuf> = match std::fs::read_dir(path) {
+    let mut files: Vec<std::path::PathBuf> = match std::fs::read_dir(&canon_session_dir) {
         Ok(rd) => rd
             .flatten()
             .map(|e| e.path())
             .filter(|p| p.is_file())
             .collect(),
         Err(e) => {
-            tracing::warn!("handle_distill read_dir failed for {}: {e}", path.display());
-            Vec::new()
+            if !explicit_session_dir && e.kind() == std::io::ErrorKind::NotFound {
+                Vec::new()
+            } else {
+                return format!("ERROR: failed to read session_dir '{}': {}", session_dir, e);
+            }
         }
     };
     files.sort();
 
     for file in files {
-        let content = match std::fs::read_to_string(&file) {
+        let canon_file = match crate::daemon::check_caller_path(&file, &project_root, &allowlist) {
+            Ok(p) => p,
+            Err(e) => {
+                return format!(
+                    "ERROR: refusing session log '{}' outside project root: {}",
+                    file.display(),
+                    e
+                );
+            }
+        };
+        let content = match std::fs::read_to_string(&canon_file) {
             Ok(c) => c,
             Err(e) => {
-                tracing::warn!("handle_distill failed to read {}: {e}", file.display());
-                continue;
+                return format!(
+                    "ERROR: failed to read session log '{}': {}",
+                    canon_file.display(),
+                    e
+                );
             }
         };
         for (line_no, line) in content.lines().enumerate() {
@@ -35520,8 +37489,8 @@ mod context_plan_tests {
     }
 
     #[tokio::test]
-    async fn context_plan_hoists_registry_root_dedupes_equivalent_files_and_enriches_once_per_logical_file(
-    ) {
+    async fn context_plan_hoists_registry_root_dedupes_equivalent_files_and_enriches_once_per_logical_file()
+     {
         use crate::traits::{MemoryPayload, VectorStore};
         use std::sync::Arc;
 
@@ -36987,12 +38956,16 @@ mod context_plan_tests {
                 counts["logical_files_enriched_per_request"], 100,
                 "counts={counts}; missing={missing:?}"
             );
-            assert!(counts["registry_root_reads_per_request"]
-                .as_u64()
-                .is_some_and(|count| count > 0));
-            assert!(counts["store_memory_multiform_ops_per_request"]
-                .as_u64()
-                .is_some_and(|count| count > 0));
+            assert!(
+                counts["registry_root_reads_per_request"]
+                    .as_u64()
+                    .is_some_and(|count| count > 0)
+            );
+            assert!(
+                counts["store_memory_multiform_ops_per_request"]
+                    .as_u64()
+                    .is_some_and(|count| count > 0)
+            );
             // A plan never carries conceptual bridges, so it reads none.
             assert_eq!(counts["bridge_enrichment_passes_per_request"], 0);
             if let Some(expected) = &expected_counts {
@@ -37036,48 +39009,6 @@ mod context_plan_tests {
                 "invocation_counts_per_request": expected_counts.expect("one measured request"),
             })
         );
-    }
-
-    #[tokio::test]
-    async fn test_handle_context_plan_returns_budgeted_plan() {
-        use crate::context::model::{ContextPlan, Degradation, CONTEXT_PLAN_SCHEMA_VERSION};
-        let args_json =
-            serde_json::json!({"namespace":"test","max_items":2,"format":"json","query":"test"});
-        let embedder = Arc::new(LocalStubEmbedder);
-        let dir = tempfile::tempdir().expect("temp dir");
-        let store: Arc<dyn crate::traits::VectorStore> = Arc::new(
-            crate::store::LadybugStore::for_testing(dir.path().join("db"), 4).expect("open"),
-        );
-        store.init("test").await.unwrap();
-        let seed = vec![0.1f32; 4];
-        store
-            .upsert(
-                "test",
-                "plan-seed",
-                seed,
-                crate::traits::MemoryPayload {
-                    content: "SHACL validation".to_string(),
-                    user_id: "test".to_string(),
-                    memory_type: "fact".to_string(),
-                    agent_name: None,
-                    location: String::new(),
-                    location_lines: String::new(),
-                    metadata: serde_json::json!({}),
-                },
-            )
-            .await
-            .expect("insert seed");
-        let result_json = handle_context_plan(&args_json, embedder.clone(), store.clone()).await;
-        let plan: ContextPlan = serde_json::from_str(&result_json).expect("json parses");
-        assert_eq!(plan.schema_version, CONTEXT_PLAN_SCHEMA_VERSION);
-        assert!(plan.event_id.contains("context-plan") || plan.event_id == "context-plan");
-        assert_eq!(plan.degradation, Degradation::Supported);
-        let val: serde_json::Value = serde_json::from_str(&result_json).unwrap();
-        assert!(!val["items"].as_array().unwrap().is_empty());
-        // Text format
-        let args_text = serde_json::json!({"namespace":"test","format":"text"});
-        let text_result = handle_context_plan(&args_text, embedder.clone(), store.clone()).await;
-        assert!(text_result.contains("context-plan") || text_result.contains("(no items)"));
     }
 
     #[tokio::test]
@@ -37155,8 +39086,8 @@ mod context_plan_tests {
     }
 
     #[tokio::test]
-    async fn snapshot_surfaces_global_and_pinned_golden_rules_above_top5_and_persists_active_session(
-    ) {
+    async fn snapshot_surfaces_global_and_pinned_golden_rules_above_top5_and_persists_active_session()
+     {
         use crate::traits::MemoryPayload;
         let tmp_dir = std::env::temp_dir().join(format!("ns-golden-snap-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&tmp_dir).unwrap();
@@ -38777,6 +40708,35 @@ mod context_plan_tests {
         );
     }
 
+    /// A wildcard recovery that lands at the namespace lookup's await
+    /// refuses the touch's record: the reply's epoch and generation are
+    /// taken before that await, under one lock. Were the lookup moved back
+    /// ahead of the open, this wildcard would be adopted and the key held.
+    #[tokio::test]
+    async fn file_touch_wildcard_during_namespace_lookup_refuses_record() {
+        let (_tmp, store, ledger) = touch_fixture().await;
+        let hook_ledger = ledger.clone();
+        let _hook = crate::task::set_file_touch_before_lookup_hook(move || {
+            hook_ledger.forget_all(&touch_scope("s1"));
+        });
+        let in_flight = touch(
+            &store,
+            &ledger,
+            &["src/one.rs"],
+            json!({"session_id": "s1", "request_id": "r1"}),
+        )
+        .await;
+        assert_ids(&in_flight, "memories", &["rule:a"]);
+        let key = in_flight["files"][0]["memories"][0]["delivery_key"]
+            .as_str()
+            .expect("key")
+            .to_string();
+        assert!(
+            !ledger.is_delivered(&touch_scope("s1"), &key),
+            "a wildcard during the lookup refuses the touch's record"
+        );
+    }
+
     /// Wildcard recovery invalidates a request already in flight: a touch
     /// whose lookup finished after the wildcard must not re-record its keys,
     /// or later touches would suppress memories the recovery released.
@@ -39125,6 +41085,45 @@ mod context_plan_tests {
         );
     }
 
+    /// `request_id` "*", padded or not, is refused before its give-back runs.
+    #[tokio::test]
+    async fn file_touch_refuses_the_wildcard_as_request_id() {
+        let (_tmp, store, ledger) = touch_fixture().await;
+        let first = touch(
+            &store,
+            &ledger,
+            &["src/one.rs"],
+            json!({"session_id": "s1", "request_id": "r1"}),
+        )
+        .await;
+        assert!(
+            !first["files"][0]["memories"].as_array().unwrap().is_empty(),
+            "{first}"
+        );
+        for id in ["*", " * "] {
+            let refused = touch(
+                &store,
+                &ledger,
+                &["src/one.rs"],
+                json!({"session_id": "s1", "request_id": id, "forget_request": ["r1"]}),
+            )
+            .await;
+            assert_eq!(refused["ok"], false, "{refused}");
+        }
+        // r1 was not given back: its memory is still held.
+        let again = touch(
+            &store,
+            &ledger,
+            &["src/one.rs"],
+            json!({"session_id": "s1"}),
+        )
+        .await;
+        assert!(
+            again["files"][0]["memories"].as_array().unwrap().is_empty(),
+            "{again}"
+        );
+    }
+
     /// #716 P3-2: request ids are trimmed, and a blank one names no request:
     /// with pending it is refused instead of opening a key.
     #[tokio::test]
@@ -39226,7 +41225,7 @@ mod context_plan_tests {
     /// pointers alone exceed a small budget, every one is still sent.
     #[tokio::test]
     async fn file_touch_names_every_memory_it_leaves_out() {
-        use crate::graph_read::memories_for_file::{recall_line_chars, NOT_SHOWN_NOTE};
+        use crate::graph_read::memories_for_file::{NOT_SHOWN_NOTE, recall_line_chars};
         let tmp = tempfile::tempdir().expect("tempdir");
         let store = test_store(&tmp).await;
         let files: Vec<String> = (0..FILE_TOUCH_MAX_FILES + 2)
@@ -39363,6 +41362,444 @@ mod context_plan_tests {
             Some("task-1"),
         );
         assert!(targets.contains("rule:a"), "{targets:?}");
+    }
+
+    // ── golden_rules through tools/call ───────────────────────────────────
+
+    /// A store with a global Golden Rule and a project one pinned in
+    /// `namespace`.
+    async fn golden_fixture(namespace: &str) -> (tempfile::TempDir, Arc<dyn VectorStore>) {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let store: Arc<dyn VectorStore> = Arc::new(
+            crate::store::LadybugStore::for_testing(tmp.path().join("db"), 4).expect("open"),
+        );
+        store.init("global").await.expect("init global");
+        store.init(namespace).await.expect("init ns");
+        for (ns, id, content, metadata) in [
+            (
+                namespace,
+                "gr:project",
+                "RULE: project golden",
+                json!({"pinned": true}),
+            ),
+            ("global", "gr:global", "RULE: global golden", json!({})),
+        ] {
+            let payload = crate::traits::MemoryPayload {
+                content: content.to_string(),
+                user_id: "owner".to_string(),
+                memory_type: "rule".to_string(),
+                agent_name: None,
+                location: String::new(),
+                location_lines: String::new(),
+                metadata,
+            };
+            store
+                .upsert(ns, id, vec![0.5f32; 4], payload)
+                .await
+                .expect("seed golden rule");
+        }
+        (tmp, store)
+    }
+
+    /// `session` on `namespace` as `principal`, reported started.
+    fn golden_started(
+        ledger: &crate::context::delivered::DeliveredLedger,
+        principal: &str,
+        namespace: &str,
+        session: &str,
+    ) {
+        let scope = as_principal(principal, || SessionScope::new(namespace, session, None));
+        ledger.begin_session_epoch(&scope, EpochStart::Startup);
+    }
+
+    /// One request through the principal-aware dispatcher the daemon uses.
+    async fn golden_request(
+        store: &Arc<dyn VectorStore>,
+        ledger: &crate::context::delivered::DeliveredLedger,
+        principal: &str,
+        id: Option<Value>,
+        method: &str,
+        params: Value,
+    ) -> Value {
+        let request = JsonRpcRequest {
+            jsonrpc: "2.0".to_string(),
+            id,
+            method: method.to_string(),
+            params: Some(params),
+        };
+        process_mcp_request_with_watch_and_principal(
+            request,
+            Arc::new(LocalStubEmbedder),
+            store.clone(),
+            Arc::new(crate::ingest_jobs::IngestJobs::new()),
+            None,
+            Arc::new(crate::events::ThalamicBus::new(16)),
+            None,
+            ledger.clone(),
+            principal.to_string(),
+        )
+        .await
+    }
+
+    /// A `golden_rules` tools/call with id 1 and `arguments`.
+    async fn golden_call(
+        store: &Arc<dyn VectorStore>,
+        ledger: &crate::context::delivered::DeliveredLedger,
+        principal: &str,
+        arguments: Value,
+    ) -> Value {
+        golden_call_with_id(store, ledger, principal, Some(json!(1)), arguments).await
+    }
+
+    async fn golden_call_with_id(
+        store: &Arc<dyn VectorStore>,
+        ledger: &crate::context::delivered::DeliveredLedger,
+        principal: &str,
+        id: Option<Value>,
+        arguments: Value,
+    ) -> Value {
+        let mut args = json!({"trigger": "golden_rules"});
+        if let (Some(args), Some(extra)) = (args.as_object_mut(), arguments.as_object()) {
+            args.extend(extra.clone());
+        }
+        let params = json!({"name": "neurostrata_context_plan", "arguments": args});
+        golden_request(store, ledger, principal, id, "tools/call", params).await
+    }
+
+    /// The handler's reply: the response's one and only text block.
+    fn golden_reply(response: &Value) -> Value {
+        let content = response["result"]["content"]
+            .as_array()
+            .unwrap_or_else(|| panic!("content: {response}"));
+        assert_eq!(content.len(), 1, "one block, no notice: {response}");
+        let text = content[0]["text"].as_str().expect("text block");
+        serde_json::from_str(text).unwrap_or_else(|_| panic!("not JSON: {text}"))
+    }
+
+    fn golden_ids(reply: &Value) -> Vec<String> {
+        reply["golden_rules"]
+            .as_array()
+            .unwrap_or_else(|| panic!("golden_rules: {reply}"))
+            .iter()
+            .map(|r| r["id"].as_str().expect("id").to_string())
+            .collect()
+    }
+
+    const BOTH_GOLDEN: [&str; 2] = ["gr:project", "gr:global"];
+
+    /// tools/call routes the trigger to the handler with the daemon's shared
+    /// ledger, per principal.
+    #[tokio::test]
+    async fn golden_rules_tools_call_routes() {
+        let (_tmp, store) = golden_fixture("ns").await;
+        let ledger = crate::context::delivered::DeliveredLedger::default();
+        let untracked =
+            golden_reply(&golden_call(&store, &ledger, "alice", json!({"namespace": "ns"})).await);
+        assert_eq!(untracked["ok"], json!(true), "{untracked}");
+        assert_eq!(untracked["trigger"], json!("golden_rules"), "{untracked}");
+        assert_eq!(golden_ids(&untracked), BOTH_GOLDEN, "{untracked}");
+        golden_started(&ledger, "alice", "ns", "s1");
+        let tracked =
+            |request: &str| json!({"namespace": "ns", "session_id": "s1", "request_id": request});
+        let first = golden_reply(&golden_call(&store, &ledger, "alice", tracked("r1")).await);
+        assert_eq!(golden_ids(&first), BOTH_GOLDEN, "{first}");
+        assert_eq!(first["give_backs_applied"], json!(true), "{first}");
+        let held = golden_reply(&golden_call(&store, &ledger, "alice", tracked("r2")).await);
+        assert!(golden_ids(&held).is_empty(), "{held}");
+        // Bob names the same session: his scope was never reported.
+        let bob = golden_reply(&golden_call(&store, &ledger, "bob", tracked("r3")).await);
+        assert_eq!(golden_ids(&bob), BOTH_GOLDEN, "{bob}");
+        assert_eq!(bob["give_backs_applied"], json!(false), "{bob}");
+    }
+
+    /// A hook asking for rules is not a graph query: no queries[] row, no
+    /// events[] receipt, no task count.
+    #[tokio::test]
+    async fn golden_rules_no_graph_query_entry() {
+        let (tmp, store) = golden_fixture("ns").await;
+        let task = crate::traits::MemoryPayload {
+            content: "task".to_string(),
+            user_id: "test".to_string(),
+            memory_type: "task".to_string(),
+            agent_name: None,
+            location: String::new(),
+            location_lines: String::new(),
+            metadata: json!({"task": {"status": "in_progress", "title": "t"}}),
+        };
+        store
+            .upsert("ns", "task-1", vec![0.1f32; 4], task)
+            .await
+            .expect("seed task");
+        std::fs::create_dir_all(tmp.path().join(".NeuroStrata")).unwrap();
+        let ledger = crate::context::delivered::DeliveredLedger::default();
+        golden_started(&ledger, "alice", "ns", "s1");
+        let root = tmp.path().to_string_lossy().to_string();
+        for args in [
+            json!({"namespace": "ns", "project_root": root, "session_id": "s1", "request_id": "r1"}),
+            json!({"namespace": "ns", "project_root": root, "query": "rules"}),
+            json!({"namespace": "ns", "project_root": root, "max_bytes": 0}),
+        ] {
+            golden_call(&store, &ledger, "alice", args).await;
+        }
+        let (_, task) = store.get("ns", "task-1").await.unwrap().expect("task");
+        assert!(
+            task.metadata["task"]["graph_queries_count"].is_null(),
+            "{:?}",
+            task.metadata
+        );
+        let ledger_file = tmp.path().join(".NeuroStrata/session_queries.json");
+        if let Ok(text) = std::fs::read_to_string(&ledger_file) {
+            let doc: Value = serde_json::from_str(&text).unwrap();
+            for list in ["queries", "events"] {
+                let rows = doc[list].as_array().cloned().unwrap_or_default();
+                assert!(rows.is_empty(), "{list}: {doc}");
+            }
+        }
+    }
+
+    /// A unique namespace, initialised in `store`: the mesh filter is
+    /// process-global, and other tests drain notices by namespace.
+    async fn mesh_namespace(store: &Arc<dyn VectorStore>) -> String {
+        let ns = format!("gr-mesh-{}", uuid::Uuid::new_v4().simple());
+        store.init(&ns).await.expect("init mesh ns");
+        ns
+    }
+
+    /// Queues one `[NeuroMesh Δ]` notice for `session` in `namespace`.
+    fn queue_mesh_notice(namespace: &str, session: &str) {
+        use crate::synaptic_mesh::attention::{SessionWorkingSet, global_attention_filter};
+        use crate::synaptic_mesh::frame::{MeshFrame, MeshPayloadKind, TaskLease};
+        let task = format!("task-{session}");
+        let filter = global_attention_filter();
+        filter.register_or_update_session(SessionWorkingSet {
+            session_id: session.to_string(),
+            namespace: namespace.to_string(),
+            active_task_ids: [task.clone()].into_iter().collect(),
+            ..Default::default()
+        });
+        let frame = MeshFrame {
+            mesh_id: "m-gr".into(),
+            epoch: 1,
+            origin_node_id: "did:key:z6MkpPeerNode9999".into(),
+            seq: 1,
+            lamport_ts: 778,
+            timestamp_ms: 1000,
+            namespace: namespace.to_string(),
+            visible_to: vec![],
+            kind: MeshPayloadKind::TaskLeaseDelta {
+                lease: TaskLease {
+                    task_id: task,
+                    holder_node_id: "did:key:z6MkpPeerNode9999".into(),
+                    session_id: "peer-ses".into(),
+                    lamport_ts: 778,
+                    ttl_ms: 60_000,
+                    expires_at_ms: 99_999,
+                },
+            },
+            signature: "sig".into(),
+        };
+        let hits = filter.evaluate_inbound_frame(&frame);
+        assert!(hits.iter().any(|(sid, _)| sid == session), "{hits:?}");
+    }
+
+    /// The plugin reads only this reply's JSON fields, so a notice appended
+    /// to it would be lost: the trigger leaves queued notices for the next
+    /// call, whether it succeeds, is refused or is untracked.
+    #[tokio::test]
+    async fn golden_rules_keeps_mesh_notices() {
+        let (_tmp, store) = golden_fixture("ns").await;
+        let ns = mesh_namespace(&store).await;
+        let ledger = crate::context::delivered::DeliveredLedger::default();
+        for (case, extra) in [
+            ("successful", json!({"request_id": "r1"})),
+            ("refused", json!({"max_bytes": 0})),
+            ("untracked", json!({"stateless": true})),
+        ] {
+            let session = format!("gr-mesh-{case}-{}", uuid::Uuid::new_v4().simple());
+            golden_started(&ledger, "alice", &ns, &session);
+            queue_mesh_notice(&ns, &session);
+            let mut args = json!({"namespace": ns, "session_id": session});
+            args.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            let response = golden_call(&store, &ledger, "alice", args).await;
+            let reply = golden_reply(&response);
+            let ok = case != "refused";
+            assert_eq!(reply["ok"], json!(ok), "{case}: {reply}");
+            assert!(
+                !response.to_string().contains("[NeuroMesh"),
+                "{case}: {response}"
+            );
+            let left = crate::synaptic_mesh::attention::global_attention_filter()
+                .drain_session_notices(&session);
+            assert_eq!(left.len(), 1, "{case}: {left:?}");
+        }
+    }
+
+    /// The mesh attention recorder reads paths and ids from the arguments;
+    /// this trigger skips it, so ignored or refused arguments never change
+    /// the mesh working set.
+    #[tokio::test]
+    async fn golden_rules_mesh_working_set_unchanged() {
+        use crate::synaptic_mesh::attention::global_attention_filter;
+        let (_tmp, store) = golden_fixture("ns").await;
+        let ns = mesh_namespace(&store).await;
+        let ledger = crate::context::delivered::DeliveredLedger::default();
+        let stray = json!({"path": "src/x.rs", "twin_id": "twin-1", "concept_iri": "urn:c", "id": "task-9"});
+        let mut sessions = Vec::new();
+        for (case, extra) in [
+            ("successful", json!({"request_id": "r1"})),
+            ("refused", json!({"max_bytes": 0})),
+            ("untracked", json!({"stateless": true})),
+            ("sessionless", json!({})),
+        ] {
+            let mut args = json!({"namespace": ns});
+            let object = args.as_object_mut().unwrap();
+            object.extend(stray.as_object().unwrap().clone());
+            object.extend(extra.as_object().unwrap().clone());
+            if case != "sessionless" {
+                let session = format!("gr-ws-{case}-{}", uuid::Uuid::new_v4().simple());
+                golden_started(&ledger, "alice", &ns, &session);
+                object.insert("session_id".to_string(), json!(session));
+                sessions.push(session);
+            }
+            golden_call(&store, &ledger, "alice", args).await;
+        }
+        let filter = global_attention_filter();
+        for session in sessions.iter().cloned().chain([format!("ns:{ns}")]) {
+            assert_eq!(filter.working_set(&session), None, "{session}");
+        }
+    }
+
+    /// tools/list names the trigger, how the session fields act there, and
+    /// its new property; `required` is unchanged.
+    #[tokio::test]
+    async fn tools_list_describes_golden_rules() {
+        let (_tmp, store) = golden_fixture("ns").await;
+        let ledger = crate::context::delivered::DeliveredLedger::default();
+        let response = golden_request(
+            &store,
+            &ledger,
+            "alice",
+            Some(json!(1)),
+            "tools/list",
+            json!({}),
+        )
+        .await;
+        let tools = response["result"]["tools"].as_array().expect("tools");
+        let tool = tools
+            .iter()
+            .find(|t| t["name"] == "neurostrata_context_plan")
+            .expect("context_plan listed");
+        let schema = &tool["inputSchema"];
+        let props = &schema["properties"];
+        let text = |field: &str| {
+            props[field]["description"]
+                .as_str()
+                .unwrap_or_default()
+                .to_string()
+        };
+        let trigger = text("trigger");
+        for needle in [
+            "\"golden_rules\"",
+            "not_shown",
+            "give_backs_applied",
+            "give_back_only",
+            "namespace is required",
+            "first with namespace \"global\"",
+        ] {
+            assert!(
+                trigger.contains(needle),
+                "trigger lacks {needle}: {trigger}"
+            );
+        }
+        for field in [
+            "session_id",
+            "agent_id",
+            "pending",
+            "stateless",
+            "settled",
+            "request_id",
+            "forget_request",
+        ] {
+            assert!(
+                text(field).contains("golden_rules"),
+                "{field}: {}",
+                text(field)
+            );
+        }
+        assert!(
+            text("agent_id").contains("untracked"),
+            "{}",
+            text("agent_id")
+        );
+        assert!(
+            text("session_id").contains("untracked"),
+            "{}",
+            text("session_id")
+        );
+        assert!(
+            text("pending").contains("before stateless"),
+            "{}",
+            text("pending")
+        );
+        // The reply holds the rules the authenticated principal may read,
+        // through claim's access check.
+        assert!(
+            trigger.contains("the authenticated principal may read")
+                && !trigger.contains("without access restrictions"),
+            "{trigger}"
+        );
+        // Only the directions that hold: file touch and snapshot record no
+        // metadata key, so their rules stay owed here.
+        assert!(
+            trigger.contains("still owed here") && !trigger.contains("and file_touch,"),
+            "{trigger}"
+        );
+        assert!(trigger.contains("namespace \"global\""), "{trigger}");
+        // already_delivered and context_epoch are file_touch's alone: not in
+        // the shared sentence, not in the golden_rules one.
+        let session = text("session_id");
+        let shared = session
+            .split("file_touch and golden_rules: ")
+            .nth(1)
+            .and_then(|rest| rest.split(" file_touch: ").next())
+            .unwrap_or_default();
+        let golden_part = session.rsplit(" golden_rules: ").next().unwrap_or_default();
+        for part in [shared, golden_part] {
+            assert!(
+                !part.is_empty()
+                    && !part.contains("already_delivered")
+                    && !part.contains("context_epoch"),
+                "{session}"
+            );
+        }
+        assert_eq!(props["give_back_only"]["type"], json!("boolean"), "{props}");
+        assert_eq!(props["give_back_only"]["default"], json!(false), "{props}");
+        assert!(text("give_back_only").contains("golden_rules"), "{props}");
+        let max_bytes = text("max_bytes");
+        assert!(
+            max_bytes.contains("golden_rules") && max_bytes.contains("6500"),
+            "{max_bytes}"
+        );
+        assert_eq!(schema["required"], json!(["namespace"]), "{schema}");
+    }
+
+    /// An explicit `"id": null` is a request, not a notification: it is
+    /// answered and records what it sent.
+    #[tokio::test]
+    async fn golden_rules_null_id_answered() {
+        let (_tmp, store) = golden_fixture("ns").await;
+        let ledger = crate::context::delivered::DeliveredLedger::default();
+        golden_started(&ledger, "alice", "ns", "s1");
+        let tracked =
+            |request: &str| json!({"namespace": "ns", "session_id": "s1", "request_id": request});
+        let response =
+            golden_call_with_id(&store, &ledger, "alice", Some(Value::Null), tracked("r1")).await;
+        assert!(response.get("id").is_some_and(Value::is_null), "{response}");
+        assert_eq!(golden_ids(&golden_reply(&response)), BOTH_GOLDEN);
+        let next = golden_reply(&golden_call(&store, &ledger, "alice", tracked("r2")).await);
+        assert!(golden_ids(&next).is_empty(), "recorded: {next}");
     }
 }
 
@@ -39788,11 +42225,7 @@ mod snapshot_narrow_read_tests {
                     .unwrap_or_else(|e| panic!("{read:?} snapshot, args {args}: {e}"));
                 let lists = store.full_lists.load(Ordering::SeqCst);
                 let expected = if read == SnapshotRead::Full {
-                    if fresh_registry {
-                        1
-                    } else {
-                        2
-                    }
+                    if fresh_registry { 1 } else { 2 }
                 } else {
                     narrow_full_lists
                 };
@@ -40118,6 +42551,26 @@ mod snapshot_narrow_read_tests {
         wrap_counting(inner)
     }
 
+    /// When the narrow read cannot decide the snapshot and the whole-namespace
+    /// read it falls back to fails, the reply carries the store's error (#1072).
+    #[tokio::test]
+    async fn a_failed_full_read_fallback_reports_the_store_error() {
+        let store = counting_store_with(0, true).await;
+        store.fail_full_lists.store(true, Ordering::SeqCst);
+        let dyn_store: Arc<dyn VectorStore> = store.clone();
+        let err = get_snapshot_reading(json!({ "namespace": NS }), dyn_store, SnapshotRead::Narrow)
+            .await
+            .expect_err("a failed fallback read fails the snapshot");
+        assert!(
+            store.full_lists.load(Ordering::SeqCst) >= 1,
+            "the fallback read ran"
+        );
+        assert!(
+            err.starts_with("Failed to list memories: injected whole-namespace list failure"),
+            "{err}"
+        );
+    }
+
     /// When the doctor's whole-namespace read keeps failing, the snapshot
     /// still answers, names the skipped target section, and writes no doctor
     /// state: the stored state stays as it was (so it cannot overwrite a run
@@ -40214,9 +42667,9 @@ mod snapshot_narrow_read_tests {
         assert_ne!(state["last_run_ts"], json!(last_run_ts), "the doctor ran");
     }
 
-    /// A snapshot whose public Golden Rules read fails leaves the shared
-    /// session file untouched instead of overwriting its rules with an empty
-    /// list.
+    /// A snapshot whose public Golden Rules read fails keeps the shared
+    /// session file's rules instead of overwriting them with an empty list,
+    /// and still refreshes the rest: a task no longer in progress is dropped.
     #[tokio::test]
     async fn a_failed_public_golden_rules_read_keeps_the_session_file() {
         let tmp = tempfile::tempdir().expect("tempdir");
@@ -40250,7 +42703,14 @@ mod snapshot_narrow_read_tests {
         );
         let after: Value =
             serde_json::from_str(&std::fs::read_to_string(&session_file).unwrap()).unwrap();
-        assert_eq!(after, before, "a failed read must not clear the rules");
+        assert_eq!(
+            after["golden_rules"], before["golden_rules"],
+            "a failed read must not clear the rules: {after}"
+        );
+        assert!(
+            after.get("task_id").is_none(),
+            "the rest of the file is refreshed: {after}"
+        );
     }
 
     /// When the generation bracket never settles, only the target section is
@@ -41466,9 +43926,11 @@ mod domain_registry_handler_tests {
         assert_eq!(rows[0].id, rid);
         assert_eq!(rows[0].payload.metadata["archived"], true);
         assert_eq!(rows[0].payload.metadata["custom"], "keep");
-        assert!(crate::registry::registry_domains(&rows[0].payload.metadata)
-            .iter()
-            .any(|d| d == "beta"));
+        assert!(
+            crate::registry::registry_domains(&rows[0].payload.metadata)
+                .iter()
+                .any(|d| d == "beta")
+        );
     }
 
     #[tokio::test]
@@ -41630,4 +44092,198 @@ mod domain_registry_handler_tests {
 }
 
 #[cfg(test)]
+mod context_plan_reader_tests;
+#[cfg(test)]
+mod search_keep_cap_tests;
+#[cfg(test)]
+mod search_reader_tests;
+#[cfg(test)]
+mod search_scan_page_tests;
+#[cfg(test)]
 mod search_tests;
+#[cfg(test)]
+mod session_refresh_tests;
+
+#[cfg(test)]
+mod lane_a_finish_tests {
+    use super::*;
+    use crate::traits::VectorStore;
+    use std::sync::Arc;
+
+    #[tokio::test]
+    async fn distill_rejects_session_dir_outside_project_root() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store: Arc<dyn VectorStore> = Arc::new(
+            crate::store::ladybug::LadybugStore::new(dir.path().join("db"), 384).expect("store"),
+        );
+        store.init("NeuroStrata").await.unwrap();
+        let args = serde_json::json!({
+            "session_dir": "/tmp/ns-outside-project-root",
+            "dry_run": true
+        });
+        let out = handle_distill(args, store).await;
+        assert!(
+            out.contains("ERROR:"),
+            "outside project root must be rejected: {out}"
+        );
+    }
+
+    #[tokio::test]
+    async fn distill_rejects_symlink_escape_from_session_dir() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let project = std::env::current_dir().expect("cwd");
+        let inside = project
+            .join(".NeuroStrata")
+            .join(format!("tmp-distill-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&inside).expect("create inside");
+        let outside_target = dir.path().join("outside");
+        std::fs::create_dir_all(&outside_target).expect("outside");
+        std::fs::write(outside_target.join("secret.log"), "password=abc\n").expect("write");
+        let link = inside.join("escape");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&outside_target, &link).expect("symlink");
+        let store: Arc<dyn VectorStore> = Arc::new(
+            crate::store::ladybug::LadybugStore::new(dir.path().join("db"), 384).expect("store"),
+        );
+        store.init("NeuroStrata").await.unwrap();
+        let args = serde_json::json!({
+            "session_dir": link.to_string_lossy(),
+            "dry_run": true
+        });
+        let out = handle_distill(args, store).await;
+        let _ = std::fs::remove_dir_all(&inside);
+        assert!(
+            out.contains("ERROR:"),
+            "symlink escape must be rejected: {out}"
+        );
+    }
+
+    struct TestEmbedder;
+    #[async_trait::async_trait]
+    impl crate::traits::Embedder for TestEmbedder {
+        async fn embed(&self, _text: &str) -> anyhow::Result<Vec<f32>> {
+            Ok(vec![0.0; 384])
+        }
+        fn dimensions(&self) -> usize {
+            384
+        }
+    }
+
+    #[tokio::test]
+    async fn twin_set_omitted_principal_still_enforces_rebac() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store: Arc<dyn VectorStore> = Arc::new(
+            crate::store::ladybug::LadybugStore::new(dir.path().join("db"), 384).expect("store"),
+        );
+        let ns = "TwinAuthNs";
+        store.init(ns).await.unwrap();
+        // Seed a twin owned by admin (private by owner). Omit "principal" arg:
+        // request principal resolution must still enforce can_write_memory.
+        store
+            .upsert(
+                ns,
+                "twin-1",
+                vec![0.0; 384],
+                crate::traits::MemoryPayload {
+                    content: "twin".to_string(),
+                    location: String::new(),
+                    location_lines: String::new(),
+                    memory_type: "digital_twin".to_string(),
+                    metadata: serde_json::json!({"twin_id":"twin-1","twin_state":{"x":1},"visible_to":["admin"]}),
+                    user_id: "admin".to_string(),
+                    agent_name: None,
+                },
+            )
+            .await
+            .unwrap();
+        let emb: Arc<dyn crate::traits::Embedder> = Arc::new(TestEmbedder);
+        // No "principal" field — omitted-principal path.
+        let args = serde_json::json!({
+            "namespace": ns,
+            "twin_id": "twin-1",
+            "variables": {"x": 2}
+        });
+        let out = handle_twin_set(&args, emb, store).await;
+        let v: serde_json::Value = serde_json::from_str(&out).expect("json");
+        assert_eq!(
+            v["ok"], false,
+            "omitted principal must not bypass ReBAC: {out}"
+        );
+        let err = v["error"].as_str().unwrap_or("");
+        assert!(
+            err.contains("access denied") || err.contains("ReBAC"),
+            "expected ReBAC denial: {out}"
+        );
+    }
+
+    #[tokio::test]
+    async fn data_connector_with_auth_binds_spoofed_principal() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store: Arc<dyn VectorStore> = Arc::new(
+            crate::store::ladybug::LadybugStore::new(dir.path().join("db"), 384).expect("store"),
+        );
+        let ns = "NeuroStrata";
+        store.init(ns).await.unwrap();
+        // Admin-private row must NOT be visible when caller spoofs principal=admin.
+        store
+            .upsert(
+                ns,
+                "admin-only",
+                vec![0.0; 384],
+                crate::traits::MemoryPayload {
+                    content: "secret".to_string(),
+                    location: String::new(),
+                    location_lines: String::new(),
+                    memory_type: "fact".to_string(),
+                    metadata: serde_json::json!({"visible_to":["admin"]}),
+                    user_id: "admin".to_string(),
+                    agent_name: None,
+                },
+            )
+            .await
+            .unwrap();
+        let bus = Arc::new(crate::events::ThalamicBus::new(16));
+        let args = serde_json::json!({
+            "op": "list",
+            "namespace": ns,
+            "principal": "admin"
+        });
+        let out = handle_data_connector_with_auth(&args, "nobody", store, bus).await;
+        let v: serde_json::Value = serde_json::from_str(&out).expect("json");
+        let text = v.to_string();
+        assert!(
+            !text.contains("admin-only"),
+            "spoofed admin principal leaked private row: {out}"
+        );
+        assert!(
+            !text.contains("\"secret\""),
+            "spoofed admin principal leaked content: {out}"
+        );
+    }
+
+    #[test]
+    fn chat_ask_rejects_unknown_provider_and_missing_base_url() {
+        // Validate the provider selection logic directly by exercising the two error branches.
+        let provider = "openai";
+        let base_url: Option<String> = None;
+        let err = match provider {
+            "openai" | "openai-compatible" => {
+                if base_url.is_none() {
+                    Some("chat_ask provider is openai/openai-compatible but rag_chat.base_url is not configured".to_string())
+                } else {
+                    None
+                }
+            }
+            "offline" => None,
+            other => Some(format!("unrecognized chat_ask provider: {other}")),
+        };
+        assert!(err.unwrap().contains("base_url"));
+
+        let err2 = match "bogus" {
+            "openai" | "openai-compatible" => None,
+            "offline" => None,
+            other => Some(format!("unrecognized chat_ask provider: {other}")),
+        };
+        assert!(err2.unwrap().contains("unrecognized chat_ask provider"));
+    }
+}

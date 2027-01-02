@@ -78,9 +78,13 @@ empty `RUSTC_WRAPPER`, unset it, because the empty value disables the wrapper an
 drops the cap. `scripts/build.sh` still clears the wrapper on macOS, so builds
 through that script are bounded only by `jobs = 2`.
 
-Windows cannot run the Bash wrapper. The CI jobs clear `RUSTC_WRAPPER` to an empty
-value on both Windows and macOS, which overrides the config wrapper and disables
-it; `jobs = 2` still applies. `scripts/build.ps1` passes
+Windows cannot run the Bash wrapper. PR/push CI (`ci.yml`) builds Linux and
+Windows, while `release.yml` builds all 4 targets including macOS arm64 and
+runs the gating `neurostrata-mcp` binary test suite on `macos-15` after
+clearing `RUSTC_WRAPPER`, uploading `test-receipt-macos.txt` as proof. The
+CI jobs clear `RUSTC_WRAPPER` to an empty value on Windows and macOS, which
+overrides the config wrapper and disables it; `jobs = 2` still applies.
+`scripts/build.ps1` passes
 `--config "build.rustc-wrapper=''"` to Cargo instead, because assigning `''` to
 `$env:RUSTC_WRAPPER` deletes the variable in Windows PowerShell 5.1 and Cargo
 then runs the config wrapper. Direct Cargo users on Windows must disable the
@@ -187,9 +191,10 @@ Tested here:
 | Ninja     | 1.11.1, 1.13.2                      | —     |
 | Clang     | Apple clang, macOS 15 arm64 and x64 | —     |
 
-The Good column is what CI builds on every push and pull request, across four
-runners. The Bad column comes from local machines — CI has never been handed a
-GCC 12 or an MSVC 14.37 to fail on.
+The Good column is what CI builds on every push and pull request. The `ci.yml`
+`build` matrix runs 2 runners (`ubuntu-latest` and `windows-latest`); macOS
+arm64 is built in `release.yml` only. The Bad column comes from local machines
+— CI has never been handed a GCC 12 or an MSVC 14.37 to fail on.
 
 The container route needs none of this on the host: `Dockerfile.build` pins
 Debian trixie (GCC 14, CMake 3.31) and proves `<format>` at image build time. If
@@ -200,11 +205,11 @@ of memory; the file's header covers that and the named-volume setup.
 
 ## CI
 
-| Workflow      | Trigger        | Publishes                                                                                                                                                                                                                             |
-| ------------- | -------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `ci.yml`      | push, PR       | nothing — a `--release --locked` build on linux, windows, and macOS arm64, plus a version assertion (there is no macOS x64 runner: `ort` rc.13, pinned by `fastembed >= 5`, ships no prebuilt ONNX Runtime for `x86_64-apple-darwin`) |
-| `nightly.yml` | cron, dispatch | linux + windows amd64 → the `nightly` tag, prerelease                                                                                                                                                                                 |
-| `release.yml` | `v*` tags      | all four targets → that tag (linux amd64 + linux arm64, darwin arm64, windows amd64)                                                                                                                                                  |
+| Workflow      | Trigger        | Publishes                                                                                                                                                                                                              |
+| ------------- | -------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `ci.yml`      | push, PR       | nothing — a `--release --locked` build on Linux and Windows (`ubuntu-latest`, `windows-latest`), plus a version assertion                                                                                              |
+| `nightly.yml` | cron, dispatch | linux + windows amd64 → the `nightly` tag, prerelease                                                                                                                                                                  |
+| `release.yml` | `v*` tags      | all four targets → that tag (linux amd64 + linux arm64, darwin arm64, windows amd64); there is no macOS x64 target (`ort` rc.13, pinned by `fastembed >= 5`, ships no prebuilt ONNX Runtime for `x86_64-apple-darwin`) |
 
 Both publishing workflows attach `SHA256SUMS`, and they target separate tags;
 the nightly archives also carry `nightly` in their filenames. Each archive and
@@ -253,20 +258,29 @@ Cross-compilation is impractical for releases — vendored OpenSSL, `cxx-build`,
 and ONNX via `fastembed` — so each target builds on its own native runner.
 
 CI pins `Swatinem/rust-cache` (Rust dependency artifacts, not workspace crates)
-for the `build`, `test-shards`, `capability-ledger`, `remediation-evals`, and
-`test-report` jobs, and pins `actions/cache` for `~/.elan` and `proofs/.lake` in
-`test-shards` and `formal`, plus Kani install artifacts in `formal`. The Kani step
-reuses restored install artifacts when the driver/toolchain-version/wrapper are
-valid for the pinned version and only downloads/extracts on cache miss or
-invalid artifacts; it still ensures the pinned Kani Rust toolchain/component is
-present and runs the smoke/extract checks. Cache keys are scoped to
+across 6 jobs: `build`, `build-tests`, `capability-ledger`,
+`capability-ledger-mutate`, `remediation-evals`, and `test-report`. The jobs
+share `release` (`${{ matrix.os }}-release`) and `linux-test` keys and save
+caches on `main` only (`build` and `build-tests`; the other 4 set
+`save-if: false`). CI pins
+`actions/cache` across 3 jobs (6 steps): `~/.elan` and `proofs/.lake` in
+`lean-parity` (2) and `formal` (2), Kani install artifacts in `formal` (1), and
+the PR-only staged-quality Clippy target (`~/.cache/neurostrata/staged-quality`)
+plus Cargo registry/git caches in `staged-production` (1). The Kani step reuses
+restored install artifacts when the driver/toolchain-version/wrapper are valid
+for the pinned version and only downloads/extracts on cache miss or invalid
+artifacts; it still ensures the pinned Kani Rust toolchain/component is present
+and runs the smoke/extract checks. Cache keys are scoped to
 toolchain/lockfile/proof inputs; caches are subject to GitHub Actions' 10 GiB
 per-repository cache eviction (least-recently-used).
 
-Observed cold-run timings on GitHub-hosted runners (no cache hit): macOS arm64
-~20 min, linux ~18-24 min, windows ~61 min. The four run concurrently, so a full
-CI cycle is bounded by Windows. Warm-cache runs should be materially faster, but
-cold timings remain the reference for cache misses and eviction.
+Observed cold-run timings on GitHub-hosted runners (no cache hit): Linux
+~18-24 min, Windows ~61 min, and macOS arm64 ~20 min. In `ci.yml`, the 2 build
+runners (Linux and Windows) run concurrently, so a full CI build cycle is
+bounded by Windows. `release.yml` builds 4 targets (Linux amd64, Linux arm64,
+macOS arm64, Windows amd64), including macOS arm64 at ~20 min. Warm-cache runs
+should be materially faster, but cold timings remain the reference for cache
+misses and eviction.
 
 ---
 
@@ -283,7 +297,7 @@ cargo install --path . --force --locked
 
 `--locked` is the important one. Without it `cargo install` ignores `Cargo.lock`
 and re-resolves dependencies, which picks up whatever newer `lbug` has been
-published -- installing a release newer than the 0.23.1 the lockfile pins. That
+published -- installing a release newer than the 0.24.1 the lockfile pins. That
 silently swaps the storage engine underneath an existing database. The pin is
 deliberate: WAL behaviour is governed by `strict_wal_verification()` in
 `src/store/ladybug.rs`, which refuses an unauthenticated WAL by default
@@ -460,12 +474,62 @@ no `PATH` change. `NEUROSTRATA_CMAKE` overrides both.
 that generator here. Without it, configuration fails with `CMake was unable to
 find a build program corresponding to "Ninja"`. Visual Studio bundles one.
 
-**`build.ps1` defines `NOMINMAX`.** lbug 0.23.1's `lbug_rs.cpp` calls
+**`build.ps1` defines `NOMINMAX`.** lbug 0.24.1's `lbug_rs.cpp` calls
 `numeric_limits<uint64_t>::max()`, which the `max` macro from `windows.h` breaks
 (`C2589`). The script adds `-DNOMINMAX` to `CXXFLAGS` for the build, keeps any
 flags already set, and restores the variable afterwards. The workflows set the
 same flag. If you call cargo directly, add `-DNOMINMAX` to `CXXFLAGS` yourself and
 keep any flags it already has.
+
+**zstd must match lbug's bundled copy.** The static `lbug.lib` carries its own
+zstd (1.5.7 in lbug 0.24.1), and `zstd-sys` (under the `zstd` crate that tantivy
+and `src/compression` use) builds another. MSVC keeps the first definition of
+each duplicated `ZSTD_` symbol (`warning LNK4006`) and takes the rest from
+`zstd-sys`, so different releases end up mixed in one binary. `Cargo.lock` pins
+`zstd`, `zstd-safe` and `zstd-sys` to the releases that build lbug's zstd.
+
+The engine lbug links is the prebuilt archive `LBUG_VERSION` names (unset, lbug
+downloads the newest release), and its zstd is the one that counts. So
+`.cargo/config.toml` sets `LBUG_VERSION` for every cargo build, local or CI,
+with `force = true`, to the lbug release in `Cargo.lock`. Move it with the lbug
+crate. Cargo reads that file from the directory it runs in and its parents, so
+run cargo from inside the checkout: `--manifest-path` from elsewhere skips it,
+and lbug fetches the newest engine. A higher-priority Cargo config (such as a
+`--config` table on the command line) can still override it; a `--config
+env.LBUG_VERSION="..."` string conflicts with it. A build without `--locked`
+can resolve a newer lbug than the pin; CI's `--locked` builds
+and the check below keep the two equal.
+
+CI runs `scripts/check-zstd-match.py`, which fails when lbug's zstd and
+`zstd-sys`'s differ or when the config pin names another lbug than `Cargo.lock`.
+Because the config is the one place the engine is chosen, it also fails when a
+workflow, `scripts/build.sh` or `scripts/build.ps1` names `LBUG_VERSION` at all,
+or any of `LBUG_PRECOMPILED_RUN_ID`, `LBUG_LIBRARY_DIR`, `LBUG_SOURCE_DIR` and
+`LBUG_GITHUB_REPOSITORY`, which pick another archive or source tree (in any
+case, comments included), and when the config sets one of those. It also fails on
+`ZSTD_SYS_USE_PKG_CONFIG` or a zstd-sys `pkg-config` / `rust-backend` feature,
+which link a zstd other than the vendored copy it reads (`pkg-config` is allowed
+with `vendored`, which wins). A plain source
+build (`LBUG_BUILD_FROM_SOURCE`) compiles the same bundled zstd, so it is
+allowed. When a lbug or zstd bump trips
+it, pick the `zstd-sys` release `<v>+zstd.<lbug's zstd>`, a `zstd-safe` whose
+`zstd-sys` requirement allows it, and a `zstd` whose `zstd-safe` requirement
+allows that, then pin all three from the top: `cargo update -p zstd --precise
+<a>`, then `zstd-safe`, then `zstd-sys`. Pinning `zstd-sys` alone fails to
+resolve when the `zstd-safe` above it requires a newer one. The LNK4006 warnings
+remain; with matching releases the duplicates are the same zstd release, not the
+same build. zstd-sys enables legacy (pre-1.0 format) decoding, which tantivy's
+default zstd features turn on, and lbug's copy does not; that changes the layout
+of zstd's decompression state. In the Windows build at this pin, every LNK4006
+warning names zstd-sys's `zstd_compress` object, which suggests decompression
+runs on lbug's copy alone; a link map has not confirmed it. Neither build is
+multithreaded or uses assembly, so the compressor's layout matches. If a future link pulls in
+zstd-sys's decompression objects too, the two copies would disagree on that
+layout, and a legacy (pre-1.0) frame already fails to decode on Windows, since
+lbug's decoder has no legacy support. After a zstd or lbug bump, check which
+zstd-sys objects the linker takes, from a link map (`-C link-arg=/MAP`) or a
+library trace (`-C link-arg=/VERBOSE:LIB`), not only from the LNK4006 warnings:
+an object that adds only new symbols is linked without a warning.
 
 **A debug build does not link.** `cargo build` without `--release` compiles the
 vendored C++ with full debug info, and the resulting static `lbug.lib` passes the

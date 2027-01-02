@@ -4,7 +4,7 @@
 //! injecting a `### 🔄 Topic Switch` marker on tagged turns, rolling the file
 //! at 500KB, and pruning rolled files past the retention window.
 
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -172,16 +172,15 @@ pub(crate) fn append_entry(
     // remainder. When the root itself does not exist yet, nothing beneath
     // it exists either — no link can have been planted — and the
     // post-creation check below remains the authority.
-    if let Ok(canonical_root) = std::fs::canonicalize(project_root) {
-        if let Some(judged) = judged_resolution(&sessions_path) {
-            if !judged.starts_with(&canonical_root) {
-                return Err(sessions_outside_root(
-                    &sessions_path,
-                    &judged,
-                    &canonical_root,
-                ));
-            }
-        }
+    if let Ok(canonical_root) = std::fs::canonicalize(project_root)
+        && let Some(judged) = judged_resolution(&sessions_path)
+        && !judged.starts_with(&canonical_root)
+    {
+        return Err(sessions_outside_root(
+            &sessions_path,
+            &judged,
+            &canonical_root,
+        ));
     }
     std::fs::create_dir_all(&sessions_path)?;
     let canonical_root = std::fs::canonicalize(project_root)?;
@@ -194,17 +193,17 @@ pub(crate) fn append_entry(
         ));
     }
     let current = sessions.join("current.md");
-    if let Ok(link) = std::fs::symlink_metadata(&current) {
-        if link.file_type().is_symlink() {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::PermissionDenied,
-                format!(
-                    "refused: the session file {} is a symlink — the episodic \
+    if let Ok(link) = std::fs::symlink_metadata(&current)
+        && link.file_type().is_symlink()
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!(
+                "refused: the session file {} is a symlink — the episodic \
                      buffer never writes through a link; nothing was written",
-                    current.display()
-                ),
-            ));
-        }
+                current.display()
+            ),
+        ));
     }
 
     let stamp = chrono::Local::now().format("%Y-%m-%d %H:%M:%S");
@@ -372,7 +371,7 @@ pub async fn handle_append_log(
                     Value::Object(_) => "an object",
                     Value::String(_) => "a string",
                 }
-            )
+            );
         }
     };
 
@@ -473,9 +472,13 @@ pub async fn handle_append_log(
             return success_response(&outcome, &tags, vec![], None, signals, root_hint);
         }
 
-        // Run the recall search
+        // Run the recall search for the caller: it lists only rows they may read.
+        let principal = crate::server::resolve_request_principal(
+            arguments.get("principal").and_then(Value::as_str),
+        );
         let search_outcome = match store
             .search_with_domain(crate::traits::DomainSearchRequest {
+                principal: &principal,
                 namespace: &namespace,
                 vector: vec,
                 limit: 3,                // limit = 3
@@ -508,6 +511,15 @@ pub async fn handle_append_log(
             .results
             .into_iter()
             .filter(|res| crate::traits::is_direct_match(&res.evidence))
+            // The store checks reads too; a custom store may not, so the
+            // recall checks each row itself, as the search handler does.
+            .filter(|res| {
+                crate::rebac::can_read_memory(
+                    &principal,
+                    &res.payload.user_id,
+                    &res.payload.metadata,
+                )
+            })
             .take(3)
             .map(|res| {
                 let domain = crate::domain::domain_key(&res.payload.metadata);
@@ -598,8 +610,8 @@ mod tests {
     use super::*;
     use crate::guard::testkit::{MockStore, StubEmbedder};
     use crate::traits::Embedder;
-    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     fn scratch(tag: &str) -> std::path::PathBuf {
         let dir = std::env::temp_dir().join(format!(
@@ -774,11 +786,13 @@ mod tests {
         // file must not exist, and when enabled the append must succeed. Both
         // outcomes are contract; only a crash is a failure.
         if result.contains("Episodic Buffer disabled") {
-            assert!(!root
-                .join(".NeuroStrata")
-                .join("sessions")
-                .join("current.md")
-                .exists());
+            assert!(
+                !root
+                    .join(".NeuroStrata")
+                    .join("sessions")
+                    .join("current.md")
+                    .exists()
+            );
         } else {
             assert!(result.contains("\"appended\":true"));
         }
@@ -820,10 +834,12 @@ mod tests {
         .await;
 
         let parsed: serde_json::Value = serde_json::from_str(&result).unwrap();
-        assert!(parsed
-            .get("appended")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false));
+        assert!(
+            parsed
+                .get("appended")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
+        );
         let recalled = parsed
             .get("recalled")
             .expect("recalled field must be present");
@@ -843,6 +859,61 @@ mod tests {
             parsed.get("recalled_from").and_then(|v| v.as_str()),
             Some("domain")
         );
+    }
+
+    /// The recall reads for the caller: a row restricted with `visible_to`
+    /// reaches the listed reader and never another principal.
+    #[tokio::test]
+    async fn the_recall_lists_only_rows_the_caller_may_read() {
+        let root = scratch("recall-reader");
+        let store = Arc::new(MockStore::new());
+        store.init("probe").await.unwrap();
+        let payload = crate::traits::MemoryPayload {
+            content: "Use connection pooling for database access".to_string(),
+            user_id: "kenton".to_string(),
+            memory_type: "fact".to_string(),
+            agent_name: None,
+            location: String::new(),
+            location_lines: String::new(),
+            metadata: json!({ "domain": "database-access", "visible_to": ["alice"] }),
+        };
+        store
+            .upsert("probe", "secret-fact", vec![0.1, 0.2, 0.3, 0.4], payload)
+            .await
+            .unwrap();
+        // The second pass hands back rows unchecked, as a custom store might:
+        // the recall's own check still hides the row from bob.
+        for (principal, expected, ignores) in [
+            ("bob", false, false),
+            ("alice", true, false),
+            ("bob", false, true),
+            ("alice", true, true),
+        ] {
+            store.set_search_ignores_reader(ignores);
+            let args = json!({
+                "content": "working on db",
+                "project_root": root.display().to_string(),
+                "tags": ["database-access"],
+                "namespace": "probe",
+            });
+            let reply = crate::server::with_authenticated_principal_for_test(
+                principal,
+                handle_append_log(args, Arc::new(StubEmbedder), store.clone()),
+            )
+            .await;
+            let parsed: serde_json::Value = serde_json::from_str(&reply).unwrap();
+            let ids: Vec<&str> = parsed["recalled"]
+                .as_array()
+                .expect("recalled field must be present")
+                .iter()
+                .filter_map(|r| r["id"].as_str())
+                .collect();
+            assert_eq!(
+                ids.contains(&"secret-fact"),
+                expected,
+                "{principal} (store ignores reader: {ignores}): {reply}"
+            );
+        }
     }
 
     #[tokio::test]
@@ -943,10 +1014,12 @@ mod tests {
         .await;
 
         let parsed: serde_json::Value = serde_json::from_str(&result).unwrap();
-        assert!(parsed
-            .get("appended")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false));
+        assert!(
+            parsed
+                .get("appended")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
+        );
         let recalled = parsed
             .get("recalled")
             .expect("recalled field must be present");
@@ -1067,10 +1140,12 @@ mod tests {
         );
 
         let parsed: serde_json::Value = serde_json::from_str(&result).unwrap();
-        assert!(parsed
-            .get("appended")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false));
+        assert!(
+            parsed
+                .get("appended")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
+        );
     }
 
     #[tokio::test]
@@ -1095,10 +1170,12 @@ mod tests {
         .await;
 
         let parsed: serde_json::Value = serde_json::from_str(&result).unwrap();
-        assert!(parsed
-            .get("appended")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false));
+        assert!(
+            parsed
+                .get("appended")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
+        );
         let recalled = parsed
             .get("recalled")
             .expect("recalled field must be present");
@@ -1160,10 +1237,12 @@ mod tests {
         .await;
 
         let parsed: serde_json::Value = serde_json::from_str(&result).unwrap();
-        assert!(parsed
-            .get("appended")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false));
+        assert!(
+            parsed
+                .get("appended")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
+        );
         let recalled = parsed
             .get("recalled")
             .expect("recalled field must be present");
@@ -1222,11 +1301,12 @@ mod tests {
                 result.contains("\"appended\":true"),
                 "namespace {namespace:?} must fall back, not fail: {result}"
             );
-            assert!(root
-                .join(".NeuroStrata")
-                .join("sessions")
-                .join("current.md")
-                .exists());
+            assert!(
+                root.join(".NeuroStrata")
+                    .join("sessions")
+                    .join("current.md")
+                    .exists()
+            );
         }
 
         // A malformed or non-string caller namespace fails before the write,
@@ -1299,10 +1379,12 @@ mod tests {
         .await;
 
         let parsed: serde_json::Value = serde_json::from_str(&result).unwrap();
-        assert!(parsed
-            .get("appended")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false));
+        assert!(
+            parsed
+                .get("appended")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
+        );
         // Exactly one embed call for a tagged turn
         assert_eq!(
             calls.load(Ordering::SeqCst),
@@ -1361,12 +1443,14 @@ mod tests {
             assert_eq!(parsed.get("rolled").and_then(|v| v.as_bool()), Some(false));
             // F1: recalled present (empty because search didn't run - append failed first)
             assert!(parsed.get("recalled").is_some());
-            assert!(parsed
-                .get("recalled")
-                .unwrap()
-                .as_array()
-                .unwrap()
-                .is_empty());
+            assert!(
+                parsed
+                    .get("recalled")
+                    .unwrap()
+                    .as_array()
+                    .unwrap()
+                    .is_empty()
+            );
             // F1: no recalled_from because search didn't run
             assert!(
                 parsed.get("recalled_from").is_none(),

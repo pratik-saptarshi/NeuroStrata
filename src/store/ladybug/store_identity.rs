@@ -180,8 +180,8 @@ async fn legacy_data_bearing_store(fx: &Fixture, id: &str, user_id: &str, dims: 
     store.init("probe").await.expect("init the legacy fixture");
     let components = vec!["0.2"; dims].join(", ");
     let query = format!(
-            "CREATE (m:Memory {{id: '{id}', namespace: 'probe', content: 'a 409 row', user_id: '{user_id}', memory_type: 'fact', agent_name: 'a', location: '', location_lines: '', metadata: '{{}}', embedding: [{components}]}})"
-        );
+        "CREATE (m:Memory {{id: '{id}', namespace: 'probe', content: 'a 409 row', user_id: '{user_id}', memory_type: 'fact', agent_name: 'a', location: '', location_lines: '', metadata: '{{}}', embedding: [{components}]}})"
+    );
     store
         .with_conn(move |conn| {
             conn.query(&query)?;
@@ -787,6 +787,14 @@ async fn raw_distance_queries_check_the_persisted_marker() {
     assert!(
         format!("{error:#}").contains("persisted embedding marker"),
         "the raw-distance refusal names the marker: {error:#}"
+    );
+    let error = store
+        .task_row_still_eligible("probe", "m1")
+        .await
+        .expect_err("the task-row re-read under another model is refused");
+    assert!(
+        format!("{error:#}").contains("persisted embedding marker"),
+        "the re-read refusal names the marker: {error:#}"
     );
 }
 

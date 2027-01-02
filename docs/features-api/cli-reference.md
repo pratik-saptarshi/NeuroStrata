@@ -18,6 +18,14 @@ neurostrata-mcp daemon --addr 127.0.0.1:34344
 NEUROSTRATA_DAEMON_ADDR=127.0.0.1:34344 neurostrata-mcp daemon
 ```
 
+#### stdio MCP proxy (no subcommand)
+
+Running `neurostrata-mcp` with no subcommand starts the stdio MCP proxy on the same resolved address the daemon and every first-party client use. It answers `initialize` and `tools/list` locally with no pre-handshake health wait, so a client that connects before the daemon is up still gets its tool list from the proxy's own compiled catalogue. Forwarded tool calls go to the daemon: when no client holds the store lock the proxy spawns a detached daemon first and leaves any existing lock holder alone, and a forwarded call that fails to reach the daemon is retried. `server/discover` is not a daemon tool, so the proxy answers it locally with JSON-RPC error `-32601` (method not found).
+
+A proxy that starts while another process holds the store lock (`StartingElsewhere`) never spawns a second daemon: if the lock holder exits or releases the lock before the daemon answers, the proxy stops waiting early once it reads the lock as free, and reports that the lock is now free, instead of waiting out the full startup budget (~600 s by default).
+
+The store lock is an operating-system lock on the open lock file. A child process forked at the moment the lock is released shares that open file until it starts its own program, so a just-released lock can read as held for that moment. A proxy that reads the lock as held then does not start a daemon; if no other process starts one, start the proxy again.
+
 #### Running two instances on one host
 
 Each instance needs its own store and token/config directory (a separate `HOME` is the simplest isolation) and a distinct loopback address. A default instance and a second instance on `127.0.0.1:34344` can run at the same time; neither reads the other's store:
@@ -185,17 +193,20 @@ neurostrata-mcp export-graph [output_json_path] [--source-id <id>] [--exclude-su
 Runs the Central Executive enforcement check over a namespace. Executed automatically by `.git/hooks/pre-push`; a missing checker or non-zero gate result now blocks the push. The CLI's daemon request has a 60-second timeout so a healthy but busy shared store can finish; a timeout remains an infrastructure error and blocks under `--strict`.
 
 ```bash
-neurostrata-mcp task gate <namespace> [--strict] [--self-test]
+neurostrata-mcp task gate <namespace> [--strict] [--self-test] [--rev <commit> [--ref <refs/heads/branch>]]
 ```
 
 - **Exit `0`:** Clean; zero blocking violations.
 - **Exit `1`:** Blocking violation detected (`in_progress` task, `done` task without an `EXTRACTED_FROM` memory, or `P0` task open > 24h).
 - **Exit `2`:** Infrastructure error (blocks when `--strict` is set).
 - `--self-test`: Verifies the gate engine against an in-memory planted-violation fixture without touching the database.
+- `--rev <commit>`: gates that commit instead of the checkout. Under `--strict` the doc check reads only the committed range ending at it (`<merge-base of origin/main and the commit>..commit`), so the changed paths and a watched file's added lines leave out uncommitted files. When the commit has a `docs/manifest.json` (the doc check runs only then), a commit with no knowable range is refused (`doc_gate:no_committed_range`), as is a range git cannot list (`doc_gate:changed_set_unreadable`). Every doc file check (the manifest, the docs layout, tier files and target docs) runs on a copy of that commit's `docs/` folder, so the checkout's docs never count and a doc the commit deletes or empties is missing (`doc_gate:docs_unreadable` if git cannot copy them, or, when the commit has a manifest, if it has a symlink under `docs/`, which the copy does not follow). The task-coverage script's Lean checks still read the working tree. `--ref` names the local branch being pushed: it scopes the in-progress claim check and names the upstream used when there is no merge base. The pre-push hook passes `--rev` for each ref it pushes, plus `--ref` for a branch; it gates nothing for a push of deletes only, and gates the checkout only when git hands it no refs. If the checkout's `scripts/task-coverage-gate.sh` predates `--rev`, the hook says so and runs it once on the checkout.
 
 ### `task validate`
 
 Advisory twin of `task gate`. Prints the full JSON/human readiness report (`violations`, `stale`, `unextracted_done`, `dangling_edges`, `counts`) and always exits `0`.
+
+The link diagnostics `dangling_edges` and `shape_warnings` come only from the daemon, and a link check that fails there leaves its field out. When no daemon answers within 10 seconds, the command reads the database directly and prints the metadata gate report without those two fields, if it can open the store; a daemon still holding the store, or a store that is locked or busy, gives an error line in place of the report.
 
 ```bash
 neurostrata-mcp task validate <namespace>
@@ -418,6 +429,13 @@ namespace/model variables is a `tokio` mutex instead: it has no poison state, so
 held releases it for the next waiter rather than wedging the suite. The regression test in
 `src/server.rs` pins that a panicked holder does not cascade into later acquisitions.
 
+#### daemon-lock-monitor spawn guard
+
+The daemon lock monitor task spawned during MCP proxy startup is now wrapped in
+`crate::store::ladybug::in_background("daemon-lock-monitor", ...)` so CI's
+`cargo-nextest` source guard `every_spawned_task_names_its_store_caller` passes
+(#1051).
+
 ### `workflow`
 
 Queries and manipulates the pluggable workflow lifecycle state machine and connector (`GitWorkflowConnector`, `ManifestWorkflowConnector`).
@@ -533,7 +551,7 @@ neurostrata-mcp task claim <namespace> <id>
 neurostrata-mcp task update <namespace> <id> --status <open|in_progress|blocked> [--note "<note>"]
 neurostrata-mcp task complete <namespace> <id> --extracted-memory <memory_id>
 neurostrata-mcp task validate <namespace>
-neurostrata-mcp task gate <namespace> [--strict] [--self-test]
+neurostrata-mcp task gate <namespace> [--strict] [--self-test] [--rev <commit> [--ref <refs/heads/branch>]]
 ```
 
 ### `chat`
@@ -589,3 +607,27 @@ Tests in the CLI binary that mutate process environment variables share a poison
 ## Verification Note — Laya Shared Module Wiring
 
 The `src/main.rs` change in the #746 learn residual pass only wires the neutral `mod laya;` shared contract module into the crate for the judgment and learning subsystems. No CLI command, flag, output, or runtime behavior changes; the command reference above remains authoritative.
+
+## Verification Note — Rust Edition 2024
+
+The `src/main.rs` change in the edition migration moves the crate to Rust edition
+2024 without touching the command surface: every command, flag, default and exit
+code in the command reference above is unchanged, and no output text or envelope
+field moved. Only source form changed — the Windows `MoveFileExW` `extern` block is
+now `unsafe extern`, environment mutations in the CLI tests are wrapped in `unsafe`,
+nested `if`s are merged into `let` chains, other lint fixes are applied, and the
+tree is reformatted with rustfmt's 2024 style edition.
+
+## Test-Only CLI Binary Path Resolution
+
+The `t4_cli_binary` test helper in `src/main.rs` checks `NEXTEST_BIN_EXE_neurostrata-mcp` and `CARGO_BIN_EXE_neurostrata-mcp` first and then resolves `<profile>/neurostrata-mcp` from either `<profile>/deps/<bin>` or Cargo's `<profile>/build/<pkg>/<hash>/out/<bin>` layout (including extracted nextest archives). No CLI command, flag, output, or runtime behavior changes; the command reference above remains authoritative.
+
+## Verification Note — AC4 Target Classification Alignment
+
+The diagnostic call sites in `src/main.rs` now call `classify_normalizable_namespace_targets`, matching `post_ingest_normalize::normalize_namespace_targets` so CLI diagnostics classify only declaration rows normalization is allowed to rewrite while building `KnownIds` from all rows. No CLI subcommand name or flag changed.
+
+## Verification Note — Real-Time Mesh Forwarding & Learning Hardening
+
+- **`synaptic-mesh up`, `join-token`, and `peers`:** Forward to the running daemon's `POST /mesh/realtime` route by default so nodes attach to the live `LadybugStore` and `ThalamicBus`; `--foreground` runs locally without forwarding, and `--nats-url` requires building with `--features nats-mesh`.
+- **`learn train`, `promote`/`rollback`, and `learn reset --purge-observations`:** `learn train` honors the persisted pause state (`status.json`), uses disjoint calibration splits, refuses zero-data synthetic promotion, and mirrors the 4-file serving bundle (`model.onnx`, `manifest.json`, `calibration.json`, `tokenizer.json`) into the root cache before mutating `active_manifest.json` (both `promote` and `rollback` fail closed on copy errors without changing the manifest). Dataset builds propagate unreadable file errors and fail closed on malformed JSONL lines. `learn reset --purge-observations --confirm-purge` propagates directory deletion errors before zeroing counters or reporting success.
+- **`realization_status` CLI help:** Documents the valid enum values (`unknown|unimplemented|partial|implemented|external_only`).

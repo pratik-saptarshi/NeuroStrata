@@ -42,6 +42,53 @@ impl Default for FederationConfig {
     }
 }
 
+impl FederationConfig {
+    /// Build federation config from the same environment variables the
+    /// daemon reads: `NEUROSTRATA_SPARQL_SERVED_NAMESPACES`,
+    /// `NEUROSTRATA_SPARQL_SERVED_HOSTS`, and
+    /// `NEUROSTRATA_SPARQL_SERVICE_PEERS`
+    /// (`endpoint_url,remote_namespace,bearer_token_env;...`).
+    /// Budgets keep their defaults.
+    pub fn from_env() -> Self {
+        let csv = |name: &str| -> Vec<String> {
+            std::env::var(name)
+                .map(|v| {
+                    v.split(',')
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        let peers = std::env::var("NEUROSTRATA_SPARQL_SERVICE_PEERS")
+            .map(|v| {
+                v.split(';')
+                    .filter(|p| !p.trim().is_empty())
+                    .filter_map(|p| {
+                        let mut segs = p.splitn(3, ',').map(str::trim);
+                        let endpoint_url = segs.next().unwrap_or("").to_string();
+                        if endpoint_url.is_empty() {
+                            return None;
+                        }
+                        Some(SparqlServicePeer {
+                            endpoint_url,
+                            remote_namespace: segs.next().unwrap_or("").to_string(),
+                            bearer_token_env: segs.next().unwrap_or("").to_string(),
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        Self {
+            served_namespaces: csv("NEUROSTRATA_SPARQL_SERVED_NAMESPACES"),
+            served_hosts: csv("NEUROSTRATA_SPARQL_SERVED_HOSTS"),
+            service_peers: peers,
+            ..Self::default()
+        }
+    }
+}
+
 /// Federation-level errors.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FederationError {
@@ -52,6 +99,9 @@ pub enum FederationError {
     Timeout(String),
     Parse(String),
     Evaluation(String),
+    /// The namespace's rows could not be read, so there is no dataset to
+    /// answer from; never reported as an empty result.
+    Storage(String),
 }
 
 impl fmt::Display for FederationError {
@@ -64,11 +114,18 @@ impl fmt::Display for FederationError {
             Self::Timeout(s) => write!(f, "Timeout: {}", s),
             Self::Parse(s) => write!(f, "Parse error: {}", s),
             Self::Evaluation(s) => write!(f, "Evaluation error: {}", s),
+            Self::Storage(s) => write!(f, "Store read failed: {}", s),
         }
     }
 }
 
 impl Error for FederationError {}
+
+/// The reply both federated routes (the daemon's `/sparql` and
+/// `neurostrata_sparql_query` with `federated: true`) give for an error.
+pub fn federation_error_reply(e: &FederationError) -> serde_json::Value {
+    serde_json::json!({"ok": false, "error": e.to_string()})
+}
 
 /// Execution report returned by the remote `/sparql` endpoint.
 #[derive(Debug, Clone, Default)]
@@ -86,7 +143,7 @@ pub struct FederationExecutionReport {
 
 fn contains_service(pattern: &GraphPattern) -> bool {
     match pattern {
-        GraphPattern::Service { inner: _, .. } => {
+        GraphPattern::Service { .. } => {
             // The inner itself may contain a nested service — handled by
             // the caller that checks inner specifically.
             true
@@ -193,13 +250,14 @@ pub fn contains_custom_neurostrata_function(query_str: &str) -> bool {
 // ------------------------------------------------------------------
 
 /// Projects a federated dataset for `namespace`, excluding private,
-/// structural, task, retired, archived, mesh-conflicting and registry rows,
-/// and filtering out raw `ns:metadata` quads.
+/// access-restricted, structural, task, retired, archived, mesh-conflicting
+/// and registry rows, and filtering out raw `ns:metadata` and `ns:visibleTo`
+/// quads. A failed read of the namespace is an error, not an empty dataset.
 pub async fn project_federated_sparql_dataset_async(
     namespace: &str,
     store: &crate::store::ladybug::LadybugStore,
     max_quads: usize,
-) -> (oxrdf::Dataset, bool) {
+) -> Result<(oxrdf::Dataset, bool), FederationError> {
     use crate::rdf::projection::memory_to_quads;
     use crate::rdf::types::Tier;
 
@@ -211,7 +269,9 @@ pub async fn project_federated_sparql_dataset_async(
                 "federation dataset load failed for namespace '{}': {e}",
                 namespace
             );
-            return (dataset, false);
+            return Err(FederationError::Storage(format!(
+                "could not read namespace '{namespace}'"
+            )));
         }
     };
 
@@ -234,6 +294,8 @@ pub async fn project_federated_sparql_dataset_async(
     ];
 
     let meta_predicate = crate::rdf::namespace::field_predicate("metadata");
+    // A public row's access list can still name other principals.
+    let visible_to_predicate = crate::rdf::namespace::ns_predicate("visibleTo");
 
     for m in search_results {
         let payload = &m.payload;
@@ -244,11 +306,10 @@ pub async fn project_federated_sparql_dataset_async(
             continue;
         }
 
-        // ReBAC restricted: visible_to is a non-empty array without "*"
-        if let Some(arr) = meta.get("visible_to").and_then(|v| v.as_array()) {
-            if !arr.is_empty() && !arr.iter().any(|v| v.as_str() == Some("*")) {
-                continue;
-            }
+        // ReBAC restricted, by the shared check: a visible_to that is not a
+        // list, or whose entries all fail to parse, counts as restricted.
+        if crate::rebac::is_restricted(meta) {
+            continue;
         }
 
         // Structural memory types
@@ -262,10 +323,11 @@ pub async fn project_federated_sparql_dataset_async(
         }
 
         // Retired: valid_to > 0 and <= now
-        if let Some(v) = meta.get("valid_to").and_then(|v| v.as_i64()) {
-            if v > 0 && v <= now {
-                continue;
-            }
+        if let Some(v) = meta.get("valid_to").and_then(|v| v.as_i64())
+            && v > 0
+            && v <= now
+        {
+            continue;
         }
 
         // Archived
@@ -290,18 +352,21 @@ pub async fn project_federated_sparql_dataset_async(
         // Project surviving row
         let quads = memory_to_quads(&m.id, payload, namespace, Tier::Domain, 0);
         for q in quads {
-            // Exclude raw metadata quads so private metadata never leaks
-            if q.predicate.as_str() == meta_predicate {
+            // Exclude raw metadata and access-list quads: the access list is
+            // not served (other projected fields, such as user_id, still are)
+            if q.predicate.as_str() == meta_predicate
+                || q.predicate.as_str() == visible_to_predicate
+            {
                 continue;
             }
             if dataset.len() >= max_quads {
-                return (dataset, true);
+                return Ok((dataset, true));
             }
             dataset.insert(&q);
         }
     }
 
-    (dataset, false)
+    Ok((dataset, false))
 }
 
 // ------------------------------------------------------------------
@@ -359,11 +424,16 @@ pub async fn handle_remote_sparql_request(
 
     // Bearer auth (inbound peer credential): a peer row shipping a
     // bearer_token_env marks this endpoint as bearer-gated, and any supplied
-    // Authorization header must be a well-formed non-empty Bearer token.
+    // Authorization header must match the configured expected token. An unset
+    // or blank expected token never validates an arbitrary token (fail closed).
     let requires_bearer = config
         .service_peers
         .iter()
         .any(|p| !p.bearer_token_env.is_empty());
+    let expected = std::env::var("NEUROSTRATA_FEDERATION_BEARER_TOKEN")
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty());
     match auth_header {
         Some(hdr) => {
             let token = hdr
@@ -376,11 +446,13 @@ pub async fn handle_remote_sparql_request(
                     "malformed or empty Bearer Authorization header".into(),
                 ));
             }
-            if let Ok(expected) = std::env::var("NEUROSTRATA_FEDERATION_BEARER_TOKEN") {
-                let expected = expected.trim();
-                if !expected.is_empty() && token != expected {
-                    return Err(FederationError::Denied("invalid Bearer token".into()));
-                }
+            let Some(expected) = expected else {
+                return Err(FederationError::Denied(
+                    "federation bearer token is not configured".into(),
+                ));
+            };
+            if token != expected {
+                return Err(FederationError::Denied("invalid Bearer token".into()));
             }
         }
         None if requires_bearer => {
@@ -405,7 +477,7 @@ pub async fn handle_remote_sparql_request(
 
     // Project federated dataset
     let (dataset, mut truncated) =
-        project_federated_sparql_dataset_async(namespace, store, config.max_dataset_quads).await;
+        project_federated_sparql_dataset_async(namespace, store, config.max_dataset_quads).await?;
 
     // Evaluate (no custom functions registered)
     let evaluator = spareval::QueryEvaluator::new();
@@ -422,7 +494,7 @@ pub async fn handle_remote_sparql_request(
     match results {
         spareval::QueryResults::Solutions(mut sol_iter) => {
             let mut collected = Vec::new();
-            while let Some(item) = sol_iter.next() {
+            for item in sol_iter.by_ref() {
                 if collected.len() >= config.max_solutions {
                     break;
                 }
@@ -436,27 +508,23 @@ pub async fn handle_remote_sparql_request(
             // Serialize in standard W3C application/sparql-results+json form:
             // {"head":{"vars":[...]},"results":{"bindings":[{"<var>":{"type":"uri"|"literal","value":"..."}}]}}
             let mut var_names: Vec<String> = Vec::new();
-            for item in &collected {
-                if let Ok(sol) = item {
-                    for v in sol.variables() {
-                        let name = v.as_str().to_string();
-                        if !var_names.contains(&name) {
-                            var_names.push(name);
-                        }
+            for sol in collected.iter().flatten() {
+                for v in sol.variables() {
+                    let name = v.as_str().to_string();
+                    if !var_names.contains(&name) {
+                        var_names.push(name);
                     }
                 }
             }
             let mut bindings: Vec<serde_json::Value> = Vec::new();
-            for item in &collected {
-                if let Ok(sol) = item {
-                    let mut binding = serde_json::Map::new();
-                    for v in sol.variables() {
-                        if let Some(term) = sol.get(v.as_str()) {
-                            binding.insert(v.as_str().to_string(), term_to_json(term));
-                        }
+            for sol in collected.iter().flatten() {
+                let mut binding = serde_json::Map::new();
+                for v in sol.variables() {
+                    if let Some(term) = sol.get(v.as_str()) {
+                        binding.insert(v.as_str().to_string(), term_to_json(term));
                     }
-                    bindings.push(serde_json::Value::Object(binding));
                 }
+                bindings.push(serde_json::Value::Object(binding));
             }
             body = serde_json::json!({
                 "head": { "vars": var_names },
@@ -469,7 +537,7 @@ pub async fn handle_remote_sparql_request(
         }
         spareval::QueryResults::Graph(mut triples) => {
             let mut bindings: Vec<serde_json::Value> = Vec::new();
-            while let Some(item) = triples.next() {
+            for item in triples.by_ref() {
                 if bindings.len() >= config.max_solutions {
                     truncated = true;
                     break;
@@ -629,10 +697,7 @@ impl HttpServiceHandler {
                         ))),
                     }
                 }
-                Ok(spareval::QuerySolutionIter::new(
-                    variables,
-                    collected.into_iter(),
-                ))
+                Ok(spareval::QuerySolutionIter::new(variables, collected))
             }
             sparesults::SliceQueryResultsParserOutput::Boolean(_) => {
                 let variables: std::sync::Arc<[oxrdf::Variable]> = std::sync::Arc::new([]);
@@ -696,6 +761,158 @@ mod tests {
         assert!(c.served_namespaces.is_empty());
     }
 
+    #[tokio::test]
+    async fn a_restricted_or_malformed_access_list_keeps_a_row_out_of_the_federated_dataset() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let store = crate::store::ladybug::LadybugStore::for_testing(dir.path().join("db"), 4)
+            .expect("store");
+        crate::traits::VectorStore::init(&store, "fed")
+            .await
+            .expect("schema");
+        let rows = [
+            ("open-row", serde_json::json!({"eligibility": "shareable"})),
+            (
+                "star-row",
+                serde_json::json!({"eligibility": "shareable", "visible_to": ["*"]}),
+            ),
+            (
+                "listed-row",
+                serde_json::json!({"eligibility": "shareable", "visible_to": ["alice"]}),
+            ),
+            (
+                "string-row",
+                serde_json::json!({"eligibility": "shareable", "visible_to": "alice"}),
+            ),
+            (
+                "object-row",
+                serde_json::json!({"eligibility": "shareable", "visible_to": {"principal": "alice"}}),
+            ),
+            (
+                "empty-list-row",
+                serde_json::json!({"eligibility": "shareable", "visible_to": []}),
+            ),
+            (
+                "object-star-row",
+                serde_json::json!({"eligibility": "shareable", "visible_to": [
+                    {"principal": "*", "role": "viewer"},
+                    {"principal": "alice", "role": "owner"}
+                ]}),
+            ),
+            (
+                "null-row",
+                serde_json::json!({"eligibility": "shareable", "visible_to": null}),
+            ),
+            (
+                "number-row",
+                serde_json::json!({"eligibility": "shareable", "visible_to": 7}),
+            ),
+            (
+                "bad-entries-row",
+                serde_json::json!({"eligibility": "shareable", "visible_to": [7, null]}),
+            ),
+        ];
+        for (id, metadata) in rows {
+            let payload = crate::traits::MemoryPayload {
+                content: format!("federation row {id}"),
+                user_id: "alice".to_string(),
+                memory_type: "fact".to_string(),
+                agent_name: None,
+                location: String::new(),
+                location_lines: String::new(),
+                metadata,
+            };
+            crate::traits::VectorStore::upsert(&store, "fed", id, vec![0.1; 4], payload)
+                .await
+                .expect("seed row");
+        }
+        let (dataset, truncated) = project_federated_sparql_dataset_async("fed", &store, 10_000)
+            .await
+            .expect("dataset");
+        assert!(!truncated);
+        let subjects: Vec<String> = dataset.iter().map(|q| q.subject.to_string()).collect();
+        let served = |id: &str| {
+            let iri = format!("<urn:neurostrata:memory:{id}>");
+            subjects.contains(&iri)
+        };
+        let visible_to = crate::rdf::namespace::ns_predicate("visibleTo");
+        assert!(
+            dataset.iter().all(|q| q.predicate.as_str() != visible_to),
+            "no access-list quad is served"
+        );
+        for id in ["open-row", "star-row", "empty-list-row", "object-star-row"] {
+            assert!(served(id), "{id} must be served: {subjects:?}");
+        }
+        for id in [
+            "listed-row",
+            "string-row",
+            "object-row",
+            "null-row",
+            "number-row",
+            "bad-entries-row",
+        ] {
+            assert!(!served(id), "{id} must stay out: {subjects:?}");
+        }
+    }
+
+    /// A store whose read fails (here: no schema was ever created) gives an
+    /// error, never an empty, complete result.
+    #[tokio::test]
+    async fn a_failed_store_read_is_an_error_not_an_empty_result() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let store = crate::store::ladybug::LadybugStore::for_testing(dir.path().join("db"), 4)
+            .expect("store");
+        let projected = project_federated_sparql_dataset_async("fed", &store, 10_000).await;
+        assert!(
+            matches!(projected, Err(FederationError::Storage(_))),
+            "{:?}",
+            projected.map(|(d, t)| (d.len(), t))
+        );
+        let config = FederationConfig {
+            served_namespaces: vec!["fed".into()],
+            ..FederationConfig::default()
+        };
+        let reply =
+            handle_remote_sparql_request("ASK { ?s ?p ?o }", "fed", None, None, &config, &store)
+                .await;
+        assert!(
+            matches!(reply, Err(FederationError::Storage(_))),
+            "{:?}",
+            reply.map(|r| r.body)
+        );
+    }
+
+    /// Both routes reply with ok: false and the store error, never an empty
+    /// result: the MCP route end to end, the daemon through the same reply.
+    #[tokio::test]
+    async fn a_failed_store_read_reaches_both_routes_as_ok_false() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let store = crate::store::ladybug::LadybugStore::for_testing(dir.path().join("db"), 4)
+            .expect("store");
+        let store: std::sync::Arc<dyn crate::traits::VectorStore> = std::sync::Arc::new(store);
+        let reply = crate::server::handle_sparql_query(
+            &serde_json::json!({
+                "query": "ASK { ?s ?p ?o }",
+                "namespace": "fed",
+                "federated": true
+            }),
+            store,
+        )
+        .await;
+        let reply: serde_json::Value = serde_json::from_str(&reply).expect("json reply");
+        assert_eq!(reply["ok"], serde_json::json!(false), "{reply}");
+        assert!(
+            reply["error"]
+                .as_str()
+                .is_some_and(|e| e.starts_with("Store read failed")),
+            "{reply}"
+        );
+        let daemon = federation_error_reply(&FederationError::Storage("x".into()));
+        assert_eq!(
+            daemon,
+            serde_json::json!({"ok": false, "error": "Store read failed: x"})
+        );
+    }
+
     #[test]
     fn federation_config_allowlists() {
         // Unserved namespace/host allowlists remain the security surface.
@@ -707,5 +924,74 @@ mod tests {
         assert!(cfg.served_namespaces.contains(&"served".to_string()));
         assert!(!cfg.served_namespaces.contains(&"other".to_string()));
         assert!(cfg.served_hosts.contains(&"peer".to_string()));
+    }
+
+    #[test]
+    fn federation_config_from_env_parses_peers_and_allowlists() {
+        let _lock = crate::rebac::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _ns = crate::rebac::tests::EnvGuard::set(
+            "NEUROSTRATA_SPARQL_SERVED_NAMESPACES",
+            " ns-a, ns-b ,, ",
+        );
+        let _hosts = crate::rebac::tests::EnvGuard::set(
+            "NEUROSTRATA_SPARQL_SERVED_HOSTS",
+            "peer-1, peer-2,,",
+        );
+        let _peers = crate::rebac::tests::EnvGuard::set(
+            "NEUROSTRATA_SPARQL_SERVICE_PEERS",
+            "http://peer:34343/sparql, ns-remote ,MY_PEER_TOKEN ; http://peer2/sparql ,ns-two, ; ,skip-me,TOK",
+        );
+        let cfg = FederationConfig::from_env();
+        assert_eq!(cfg.served_namespaces, vec!["ns-a", "ns-b"]);
+        assert_eq!(cfg.served_hosts, vec!["peer-1", "peer-2"]);
+        assert_eq!(cfg.service_peers.len(), 2);
+        assert_eq!(
+            cfg.service_peers[0].endpoint_url,
+            "http://peer:34343/sparql"
+        );
+        assert_eq!(cfg.service_peers[0].remote_namespace, "ns-remote");
+        assert_eq!(cfg.service_peers[0].bearer_token_env, "MY_PEER_TOKEN");
+        assert_eq!(cfg.service_peers[1].endpoint_url, "http://peer2/sparql");
+        assert_eq!(cfg.service_peers[1].remote_namespace, "ns-two");
+        assert_eq!(cfg.service_peers[1].bearer_token_env, "");
+        // Budgets keep defaults.
+        assert_eq!(cfg.timeout_ms, 250);
+        assert_eq!(cfg.max_solutions, 1000);
+        assert_eq!(cfg.max_dataset_quads, 250_000);
+    }
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)] // ENV_LOCK held across await in tests; matches daemon.rs env tests
+    async fn bearer_auth_fails_closed_when_expected_token_missing() {
+        let _lock = crate::rebac::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _token = crate::rebac::tests::EnvGuard::unset("NEUROSTRATA_FEDERATION_BEARER_TOKEN");
+        let dir = tempfile::tempdir().expect("temp dir");
+        let store = crate::store::ladybug::LadybugStore::for_testing(dir.path().join("db"), 4)
+            .expect("store");
+        crate::traits::VectorStore::init(&store, "fed-auth")
+            .await
+            .expect("schema");
+        let config = FederationConfig {
+            served_namespaces: vec!["fed-auth".into()],
+            ..FederationConfig::default()
+        };
+        let reply = handle_remote_sparql_request(
+            "ASK { ?s ?p ?o }",
+            "fed-auth",
+            None,
+            Some("Bearer arbitrary"),
+            &config,
+            &store,
+        )
+        .await;
+        assert!(
+            matches!(reply, Err(FederationError::Denied(_))),
+            "{:?}",
+            reply.map(|r| r.body)
+        );
     }
 }

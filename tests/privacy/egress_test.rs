@@ -1,9 +1,6 @@
 #![allow(dead_code)]
 
-#[path = "../../src/context/model.rs"]
-mod model;
-#[path = "../../src/context/source.rs"]
-mod source;
+use neurostrata_core::context::{model, source};
 #[path = "../../src/task/tool_receipts.rs"]
 mod tool_receipts;
 // The REAL production shareable-type predicate (crate-free module also used by
@@ -69,7 +66,7 @@ fn receipt_events_are_local_not_mesh_exportable() {
     assert!(receipt.get("memory_type").is_none());
     assert!(receipt.get("eligibility").is_none());
 
-    let candidates = vec![
+    let candidates = [
         serde_json::json!({
             "memory_type": "fact",
             "eligibility": "shareable",
@@ -99,7 +96,7 @@ fn receipt_events_are_local_not_mesh_exportable() {
 /// there is nothing sensitive for a mesh export to carry in the first place.
 #[test]
 fn receipts_never_leak_raw_query_or_content() {
-    use tool_receipts::{digest, ReceiptFields, ReceiptStatus};
+    use tool_receipts::{ReceiptFields, ReceiptStatus, digest};
 
     let raw_query = "secret query body";
     let raw_content = "secret memory body";

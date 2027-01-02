@@ -104,13 +104,18 @@ pub const OUTBOX_FILE_NAME: &str = "event-outbox.jsonl";
 /// The per-class offsets file, sibling of [`OUTBOX_FILE_NAME`].
 pub const OFFSETS_FILE_NAME: &str = "event-outbox.offsets.json";
 
-/// Advisory exclusive lock held by an open outbox instance for its whole
-/// lifetime. `self.inner` serialises threads inside one instance; this file
-/// serialises independent handles and daemon processes against the same
-/// directory, so only one of them can allocate sequences and rewrite offsets.
+/// Advisory exclusive lock taken by open, append and acknowledgment, and
+/// released when each ends, not held for an instance's lifetime. Readers take
+/// only `inner`. It serialises independent handles and daemon processes
+/// against the same directory, so only one of them at a time can allocate
+/// sequences and rewrite offsets.
+/// Threads on one handle take turns through the handle's own gate first
+/// (`EventOutbox::op_lock`).
 pub const INSTANCE_LOCK_FILE_NAME: &str = "event-outbox.instance.lock";
 
-/// How long a caller waits for [`INSTANCE_LOCK_FILE_NAME`] before failing.
+/// How long a caller waits for its turn and [`INSTANCE_LOCK_FILE_NAME`]
+/// together before failing. A thread waiting behind a longer operation on the
+/// same handle, such as a slow compaction, times out the same way.
 /// A live holder releases the lock per operation; a wedged holder must fail
 /// the caller with a clear timeout instead of hanging it forever.
 #[cfg(not(test))]
@@ -122,18 +127,30 @@ const INSTANCE_LOCK_TIMEOUT: std::time::Duration = std::time::Duration::from_mil
 /// Backoff between non-blocking attempts at the instance lock.
 const INSTANCE_LOCK_RETRY: std::time::Duration = std::time::Duration::from_millis(5);
 
-/// Take the outbox instance lock, waiting at most [`INSTANCE_LOCK_TIMEOUT`].
-fn lock_instance(lock: &std::fs::File) -> Result<(), EventOutboxError> {
-    lock_instance_within(lock, INSTANCE_LOCK_TIMEOUT)
+/// The pause to request before the next attempt: the usual backoff, capped at
+/// the time left before `deadline`. The OS may still wake the thread later,
+/// and the attempt after the pause can then succeed if the lock is free.
+fn retry_pause(deadline: std::time::Instant) -> std::time::Duration {
+    INSTANCE_LOCK_RETRY.min(deadline.saturating_duration_since(std::time::Instant::now()))
 }
 
-/// Take the outbox instance lock, waiting at most `timeout`.
-fn lock_instance_within(
+/// Take the outbox instance lock, waiting at most [`INSTANCE_LOCK_TIMEOUT`].
+fn lock_instance(lock: &std::fs::File) -> Result<(), EventOutboxError> {
+    lock_instance_until(
+        lock,
+        std::time::Instant::now() + INSTANCE_LOCK_TIMEOUT,
+        INSTANCE_LOCK_TIMEOUT,
+    )
+}
+
+/// Take the outbox instance lock, retrying on contention until `deadline`.
+/// `limit` is the whole wait the caller allowed, named in the timeout error.
+fn lock_instance_until(
     lock: &std::fs::File,
-    timeout: std::time::Duration,
+    deadline: std::time::Instant,
+    limit: std::time::Duration,
 ) -> Result<(), EventOutboxError> {
     use fs2::FileExt;
-    let deadline = std::time::Instant::now() + timeout;
     loop {
         match lock.try_lock_exclusive() {
             Ok(()) => return Ok(()),
@@ -141,15 +158,15 @@ fn lock_instance_within(
                 if std::time::Instant::now() >= deadline {
                     return Err(EventOutboxError::Io(std::io::Error::new(
                         std::io::ErrorKind::TimedOut,
-                        format!("outbox advisory lock: still held after {timeout:?}"),
+                        format!("outbox advisory lock: still held after {limit:?}"),
                     )));
                 }
-                std::thread::sleep(INSTANCE_LOCK_RETRY);
+                std::thread::sleep(retry_pause(deadline));
             }
             Err(e) => {
                 return Err(EventOutboxError::Io(std::io::Error::other(format!(
                     "outbox advisory lock: {e}"
-                ))))
+                ))));
             }
         }
     }
@@ -581,9 +598,18 @@ pub struct EventOutbox {
     /// it.
     max_pending: usize,
     inner: Mutex<Inner>,
-    /// Process-wide advisory lock. Dropped with the outbox, which releases
-    /// the lock and lets a later handle take over (#8).
+    /// The file that carries the advisory lock, taken per operation by
+    /// [`Self::with_instance_lock`] (#8).
     instance_lock: std::fs::File,
+    /// Lets one thread at a time into [`Self::with_instance_lock`]. On Linux
+    /// and macOS the OS lock (`flock`) belongs to the open file, so two
+    /// threads on this handle would both get it, and the first unlock would
+    /// drop it for both.
+    op_lock: Mutex<()>,
+    /// How many times a thread found the gate held, so a test can see a
+    /// second thread waiting at it instead of guessing with a sleep.
+    #[cfg(test)]
+    gate_waits: std::sync::atomic::AtomicUsize,
 }
 
 /// The file operations the append write step needs, behind a trait so a test
@@ -840,6 +866,9 @@ impl EventOutbox {
                 opaque_markers,
             }),
             instance_lock,
+            op_lock: Mutex::new(()),
+            #[cfg(test)]
+            gate_waits: std::sync::atomic::AtomicUsize::new(0),
         };
         let skipped = outbox.corrupt_entries_skipped();
         if skipped > 0 {
@@ -874,13 +903,60 @@ impl EventOutbox {
     }
 
     /// Serialise one cross-handle / cross-process critical section. The lock
-    /// is per operation, never per instance: a restart can open a second
-    /// handle while the previous bus's dispatcher is still alive.
+    /// is taken per operation, not held per instance: a restart can open a second
+    /// handle while the previous bus's dispatcher is still alive. It is not
+    /// reentrant: calling it again from inside `f` on the same handle waits
+    /// for itself and times out.
     fn with_instance_lock<T>(
         &self,
         f: impl FnOnce() -> Result<T, EventOutboxError>,
     ) -> Result<T, EventOutboxError> {
-        lock_instance(&self.instance_lock)?;
+        self.with_instance_lock_within(INSTANCE_LOCK_TIMEOUT, f)
+    }
+
+    /// [`Self::with_instance_lock`] with its own time limit.
+    fn with_instance_lock_within<T>(
+        &self,
+        timeout: std::time::Duration,
+        f: impl FnOnce() -> Result<T, EventOutboxError>,
+    ) -> Result<T, EventOutboxError> {
+        self.with_instance_lock_until(std::time::Instant::now() + timeout, timeout, f)
+    }
+
+    /// [`Self::with_instance_lock`], retrying on contention until `deadline`;
+    /// `timeout` is the whole wait the caller allowed, named in the error.
+    fn with_instance_lock_until<T>(
+        &self,
+        deadline: std::time::Instant,
+        timeout: std::time::Duration,
+        f: impl FnOnce() -> Result<T, EventOutboxError>,
+    ) -> Result<T, EventOutboxError> {
+        // Lock order: gate, OS lock, `inner`. One deadline covers the gate and
+        // the OS lock, so a thread behind a wedged holder on this handle times
+        // out like one behind another handle.
+        let _turn = loop {
+            match self.op_lock.try_lock() {
+                Ok(turn) => break turn,
+                // The gate guards no data, so a panic that poisoned it leaves
+                // nothing to distrust.
+                Err(std::sync::TryLockError::Poisoned(poisoned)) => break poisoned.into_inner(),
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    #[cfg(test)]
+                    self.gate_waits
+                        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    if std::time::Instant::now() >= deadline {
+                        return Err(EventOutboxError::Io(std::io::Error::new(
+                            std::io::ErrorKind::TimedOut,
+                            format!(
+                                "outbox advisory lock: another thread on this handle still held it after {timeout:?}"
+                            ),
+                        )));
+                    }
+                    std::thread::sleep(retry_pause(deadline));
+                }
+            }
+        };
+        lock_instance_until(&self.instance_lock, deadline, timeout)?;
         let _unlock = InstanceLockGuard(&self.instance_lock);
         f()
     }
@@ -1177,38 +1253,57 @@ impl EventOutbox {
         seq: u64,
         attempts: u32,
     ) -> Result<bool, EventOutboxError> {
-        let Some(entry) = self
-            .pending_limited(class, usize::MAX)
-            .into_iter()
-            .find(|entry| entry.seq == seq)
-        else {
-            return Ok(false);
-        };
-        let record = serde_json::json!({
-            "v": entry.v,
-            "seq": entry.seq,
-            "class": class.as_str(),
-            "at": entry.at,
-            "attempts": attempts,
-            "dead_lettered_at": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
-            "pulse": entry.pulse,
-        });
-        let mut file = open_private_append(&self.dir.join(Self::DEAD_LETTER_FILE))?;
-        use std::io::Write;
-        writeln!(file, "{record}")?;
-        file.sync_data()?;
-        // The directory entry for a newly created dead-letter log must be
-        // durable before advance() can return early on a concurrent no-op ack
-        // (another handle already advanced). Otherwise a crash can lose the
-        // first dead-letter file while the offset is already past this seq.
-        sync_dir(&self.dir);
-        self.advance(class, seq)?;
-        Ok(true)
+        self.with_instance_lock(|| {
+            let mut inner = self.lock()?;
+            self.merge_disk_state(&mut inner);
+            let current = inner.offsets.get(class);
+            let acked = inner.acked(class);
+            let Some(entry) = inner
+                .entries
+                .iter()
+                .find(|entry| {
+                    entry.class == class
+                        && entry.seq == seq
+                        && entry.seq > current
+                        && !acked.contains(&entry.seq)
+                })
+                .cloned()
+            else {
+                return Ok(false);
+            };
+            let record = serde_json::json!({
+                "v": entry.v,
+                "seq": entry.seq,
+                "class": class.as_str(),
+                "at": entry.at,
+                "attempts": attempts,
+                "dead_lettered_at": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+                "pulse": entry.pulse,
+            });
+            let mut file = open_private_append(&self.dir.join(Self::DEAD_LETTER_FILE))?;
+            use std::io::Write;
+            writeln!(file, "{record}")?;
+            file.sync_data()?;
+            // The directory entry for a newly created dead-letter log must be
+            // durable before advance moves the offset past this seq.
+            sync_dir(&self.dir);
+            self.advance_locked(inner, class, seq)?;
+            Ok(true)
+        })
     }
 
     fn advance_inner(&self, class: EventClass, seq: u64) -> Result<(), EventOutboxError> {
         let mut inner = self.lock()?;
         self.merge_disk_state(&mut inner);
+        self.advance_locked(inner, class, seq)
+    }
+
+    fn advance_locked(
+        &self,
+        mut inner: std::sync::MutexGuard<'_, Inner>,
+        class: EventClass,
+        seq: u64,
+    ) -> Result<(), EventOutboxError> {
         let current = inner.offsets.get(class);
         if seq <= current {
             return Ok(());
@@ -1291,7 +1386,10 @@ impl EventOutbox {
     /// by their own class. Returns whether it compacted. A file whose entries
     /// are all still pending is left alone -- rewriting it would change
     /// nothing, which is exactly the churn a runtime trigger must not cause.
-    pub fn compact_if_needed(&self) -> Result<bool, EventOutboxError> {
+    ///
+    /// Private: it takes only `inner`, so production callers (open and
+    /// acknowledgment) must already hold the instance lock.
+    fn compact_if_needed(&self) -> Result<bool, EventOutboxError> {
         let mut inner = self.lock()?;
         let total = inner.entries.len();
         let dead = inner
@@ -1424,9 +1522,82 @@ fn sync_dir(dir: &Path) {
 /// only at their own boundary. Refuse symlinks, wrong file types, and
 /// (on Unix) foreign-owned paths; a non-NotFound metadata error aborts
 /// rather than being skipped, since creation would follow an unverified path.
+/// A symlinked ancestor is trusted only when it names a known system root,
+/// is owned by `required_uid`, points at one of that root's known targets,
+/// and sits strictly above the outbox path (never the leaf itself).
 #[cfg(unix)]
-pub(crate) fn validate_outbox_path(path: &Path, expect_dir: bool) -> Result<(), std::io::Error> {
+fn is_trusted_system_symlink_ancestor(
+    ancestor: &Path,
+    path: &Path,
+    uid: u32,
+    link_target: &Path,
+    trusted_pairs: &[(&Path, &[&Path])],
+    required_uid: u32,
+) -> bool {
+    if ancestor == path || uid != required_uid {
+        return false;
+    }
+    trusted_pairs
+        .iter()
+        .any(|(trusted_ancestor, trusted_targets)| {
+            ancestor == *trusted_ancestor && trusted_targets.contains(&link_target)
+        })
+}
+
+/// macOS roots /var and /tmp are themselves root-owned OS symlinks (to
+/// private/var and private/tmp), so an outbox beneath them would be refused
+/// for a redirect the operator did not plant (neurostrata-29b7). The allowlist
+/// is exact: only those two paths, only root-owned, only the known targets,
+/// and never the leaf itself.
+///
+/// Production routes through [`validate_outbox_path_with_policy`]; this
+/// wrapper keeps the exact production table addressable by name for the
+/// allowlist test and the capability ledger.
+#[cfg(unix)]
+#[allow(dead_code)]
+fn is_trusted_macos_system_symlink_ancestor(
+    ancestor: &Path,
+    path: &Path,
+    uid: u32,
+    link_target: &Path,
+) -> bool {
+    is_trusted_system_symlink_ancestor(
+        ancestor,
+        path,
+        uid,
+        link_target,
+        &[
+            (
+                Path::new("/var"),
+                [Path::new("private/var"), Path::new("/private/var")].as_slice(),
+            ),
+            (
+                Path::new("/tmp"),
+                [Path::new("private/tmp"), Path::new("/private/tmp")].as_slice(),
+            ),
+        ],
+        0,
+    )
+}
+
+#[cfg(unix)]
+fn validate_outbox_path_with_policy(
+    path: &Path,
+    expect_dir: bool,
+    allow_system_symlinks: bool,
+    trusted_pairs: &[(&Path, &[&Path])],
+    required_uid: u32,
+) -> Result<(), std::io::Error> {
     use std::os::unix::fs::MetadataExt;
+    if path
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!("refusing parent-traversal outbox path {}", path.display()),
+        ));
+    }
     // Checking only the leaf is not enough: `create_dir_all` and
     // `OpenOptions` follow symlinked ANCESTORS too. Refuse an existing
     // symlink anywhere on the way to the outbox before creation, chmod, or
@@ -1434,10 +1605,26 @@ pub(crate) fn validate_outbox_path(path: &Path, expect_dir: bool) -> Result<(), 
     for ancestor in path.ancestors() {
         match std::fs::symlink_metadata(ancestor) {
             Ok(meta) if meta.file_type().is_symlink() => {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::PermissionDenied,
-                    format!("refusing symlinked outbox ancestor {}", ancestor.display()),
-                ))
+                // A system root the policy trusts (macOS /var and /tmp in
+                // production) is exempt; anything else -- or an unreadable
+                // link -- is refused exactly as before.
+                let trusted = allow_system_symlinks
+                    && std::fs::read_link(ancestor).is_ok_and(|target| {
+                        is_trusted_system_symlink_ancestor(
+                            ancestor,
+                            path,
+                            meta.uid(),
+                            &target,
+                            trusted_pairs,
+                            required_uid,
+                        )
+                    });
+                if !trusted {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        format!("refusing symlinked outbox ancestor {}", ancestor.display()),
+                    ));
+                }
             }
             Ok(_) => {}
             // A missing ancestor is created below. Any other error means this
@@ -1468,8 +1655,37 @@ pub(crate) fn validate_outbox_path(path: &Path, expect_dir: bool) -> Result<(), 
     Ok(())
 }
 
+#[cfg(unix)]
+pub(crate) fn validate_outbox_path(path: &Path, expect_dir: bool) -> Result<(), std::io::Error> {
+    validate_outbox_path_with_policy(
+        path,
+        expect_dir,
+        cfg!(target_os = "macos"),
+        &[
+            (
+                Path::new("/var"),
+                [Path::new("private/var"), Path::new("/private/var")].as_slice(),
+            ),
+            (
+                Path::new("/tmp"),
+                [Path::new("private/tmp"), Path::new("/private/tmp")].as_slice(),
+            ),
+        ],
+        0,
+    )
+}
+
 #[cfg(not(unix))]
 pub(crate) fn validate_outbox_path(path: &Path, expect_dir: bool) -> Result<(), std::io::Error> {
+    if path
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!("refusing parent-traversal outbox path {}", path.display()),
+        ));
+    }
     // Best-effort on non-Unix: refuse symlinks/junction-like reparse points.
     // Checking only the leaf is not enough: `create_dir_all` and
     // `OpenOptions` follow symlinked ANCESTORS too.
@@ -1479,7 +1695,7 @@ pub(crate) fn validate_outbox_path(path: &Path, expect_dir: bool) -> Result<(), 
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::PermissionDenied,
                     format!("refusing symlinked outbox ancestor {}", ancestor.display()),
-                ))
+                ));
             }
             Ok(_) => {}
             // A missing ancestor is created below. Any other error means this
@@ -1727,6 +1943,221 @@ mod tests {
         }
     }
 
+    /// neurostrata-29b7: the macOS system-symlink allowlist is exact. Only
+    /// root-owned `/var` and `/tmp` pointing at their known `private/*`
+    /// targets pass, and only as an ancestor -- never the leaf, never
+    /// another uid, never another path or target.
+    #[cfg(unix)]
+    #[test]
+    fn trusted_macos_system_symlink_ancestor_allowlist_is_exact() {
+        // Allowed: each system root with either target spelling, root-owned,
+        // and strictly above the outbox path.
+        for (ancestor, target) in [
+            ("/var", "private/var"),
+            ("/var", "/private/var"),
+            ("/tmp", "private/tmp"),
+            ("/tmp", "/private/tmp"),
+        ] {
+            let ancestor = Path::new(ancestor);
+            let path = ancestor.join("outbox");
+            assert!(
+                is_trusted_macos_system_symlink_ancestor(ancestor, &path, 0, Path::new(target)),
+                "{ancestor:?} -> {target:?} must be trusted for uid 0"
+            );
+        }
+        // A non-root owner is never trusted, even on the right path+target.
+        assert!(
+            !is_trusted_macos_system_symlink_ancestor(
+                Path::new("/var"),
+                Path::new("/var/outbox"),
+                501,
+                Path::new("private/var")
+            ),
+            "uid 501 must never be trusted"
+        );
+        // The leaf itself is never exempt, even on the right path+target.
+        assert!(
+            !is_trusted_macos_system_symlink_ancestor(
+                Path::new("/var"),
+                Path::new("/var"),
+                0,
+                Path::new("private/var")
+            ),
+            "ancestor == path must never be trusted"
+        );
+        // A wrong target is never trusted, even on the right path.
+        for (ancestor, target) in [
+            ("/var", "/tmp/evil"),
+            ("/tmp", "/tmp/evil"),
+            ("/var", "private/varx"),
+        ] {
+            assert!(
+                !is_trusted_macos_system_symlink_ancestor(
+                    Path::new(ancestor),
+                    Path::new(ancestor).join("outbox").as_path(),
+                    0,
+                    Path::new(target)
+                ),
+                "{ancestor:?} -> {target:?} must never be trusted"
+            );
+        }
+        // Any other root-owned path is never trusted, even with a plausible
+        // target: other system roots and paths beneath the trusted ones.
+        for (ancestor, target) in [
+            ("/etc", "private/etc"),
+            ("/Users", "private/Users"),
+            ("/var/folders/evil", "private/var"),
+        ] {
+            assert!(
+                !is_trusted_macos_system_symlink_ancestor(
+                    Path::new(ancestor),
+                    Path::new(ancestor).join("outbox").as_path(),
+                    0,
+                    Path::new(target)
+                ),
+                "{ancestor:?} must never be trusted"
+            );
+        }
+    }
+
+    /// The policy-generalized validator refuses parent traversal before any
+    /// ancestor walk, never exempts the leaf itself, and enforces the trusted
+    /// table, the required uid, and the allowlist switch through one path.
+    #[cfg(unix)]
+    #[test]
+    fn validate_outbox_path_policy_enforces_parent_dir_leaf_and_trusted_ancestor() {
+        // `..` anywhere in the path is refused before the ancestor walk, for
+        // files and directories alike.
+        let dir = scratch("policy-parent");
+        let nested_dotdot = dir.join("sub/../outbox");
+        for bad in [Path::new("/var/../var"), nested_dotdot.as_path()] {
+            for expect_dir in [false, true] {
+                let err = validate_outbox_path(bad, expect_dir)
+                    .expect_err("a parent-traversal path must be refused");
+                assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied, "{err}");
+                assert!(
+                    err.to_string().contains("refusing parent-traversal"),
+                    "{err}"
+                );
+            }
+        }
+
+        // A stand-in system pair: `fake_var` plays the trusted system root,
+        // pointing at `fake_private_var`.
+        let base = scratch("policy-trusted");
+        // Canonicalize so no ancestor above the fixture is a symlink: on
+        // macOS the temp dir itself sits under the /var system symlink, which
+        // this custom table deliberately does not trust.
+        let base = std::fs::canonicalize(&base).expect("fixture base must canonicalize");
+        let fake_private_var = base.join("fake_private_var");
+        std::fs::create_dir_all(&fake_private_var).unwrap();
+        let other = base.join("other");
+        std::fs::create_dir_all(&other).unwrap();
+        let fake_var = base.join("fake_var");
+        std::os::unix::fs::symlink(&fake_private_var, &fake_var).unwrap();
+        std::os::unix::fs::symlink(&other, fake_private_var.join("user_link")).unwrap();
+
+        let my_uid = unsafe { libc::geteuid() };
+        let targets = [fake_private_var.as_path()];
+        let pairs = [(fake_var.as_path(), targets.as_slice())];
+
+        // A trusted ancestor above a missing leaf is allowed.
+        validate_outbox_path_with_policy(&fake_var.join("outbox"), true, true, &pairs, my_uid)
+            .expect("a trusted system symlink ancestor must be allowed");
+        // The leaf itself is never exempt, even when it matches the table.
+        let err = validate_outbox_path_with_policy(&fake_var, true, true, &pairs, my_uid)
+            .expect_err("a symlinked leaf must be refused");
+        assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied, "{err}");
+        // `..` is refused before the ancestor walk, even under a trusted root.
+        let err = validate_outbox_path_with_policy(
+            &fake_var.join("..").join("fake_var"),
+            true,
+            true,
+            &pairs,
+            my_uid,
+        )
+        .expect_err("a parent-traversal path must be refused");
+        assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied, "{err}");
+        // A user symlink nested under the trusted root is not trusted.
+        let err = validate_outbox_path_with_policy(
+            &fake_var.join("user_link").join("outbox"),
+            true,
+            true,
+            &pairs,
+            my_uid,
+        )
+        .expect_err("a nested user symlink must be refused");
+        assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied, "{err}");
+        // A uid mismatch refuses the trusted ancestor.
+        let err = validate_outbox_path_with_policy(
+            &fake_var.join("outbox"),
+            true,
+            true,
+            &pairs,
+            my_uid.wrapping_add(1),
+        )
+        .expect_err("a uid mismatch must refuse the trusted ancestor");
+        assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied, "{err}");
+        // A disabled allowlist refuses the trusted ancestor.
+        let err =
+            validate_outbox_path_with_policy(&fake_var.join("outbox"), true, false, &pairs, my_uid)
+                .expect_err("a disabled allowlist must refuse the trusted ancestor");
+        assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied, "{err}");
+    }
+
+    /// neurostrata-29b7: a user-planted symlink is still refused -- both as an
+    /// ancestor of the outbox and as the outbox leaf itself -- on every
+    /// platform, including macOS, where only the two system roots are exempt.
+    #[cfg(unix)]
+    #[test]
+    fn validate_outbox_path_rejects_user_symlink_ancestor_and_leaf() {
+        let dir = scratch("symlink-ancestor-leaf");
+        // Ancestor: the outbox nested beneath a user-owned symlinked dir.
+        let real = dir.join("real");
+        std::fs::create_dir_all(&real).unwrap();
+        let link = dir.join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let nested = link.join("nested").join("outbox");
+        for expect_dir in [false, true] {
+            let err = validate_outbox_path(&nested, expect_dir)
+                .expect_err("a user symlinked ancestor must be refused");
+            assert_eq!(
+                err.kind(),
+                std::io::ErrorKind::PermissionDenied,
+                "expect_dir={expect_dir}: {err}"
+            );
+            assert!(
+                err.to_string()
+                    .contains("refusing symlinked outbox ancestor"),
+                "expect_dir={expect_dir}: {err}"
+            );
+        }
+        // Leaf: the outbox path itself is a user-owned symlink. The ancestors
+        // walk meets the leaf first, so the matching expect_dir refuses there.
+        let target = dir.join("target.txt");
+        std::fs::write(&target, b"x").unwrap();
+        let leaf = dir.join("leaf");
+        std::os::unix::fs::symlink(&target, &leaf).unwrap();
+        let err =
+            validate_outbox_path(&leaf, false).expect_err("a user symlinked leaf must be refused");
+        assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied, "{err}");
+        assert!(
+            err.to_string()
+                .contains("refusing symlinked outbox ancestor"),
+            "{err}"
+        );
+        let leaf_dir = dir.join("leaf-dir");
+        std::os::unix::fs::symlink(&real, &leaf_dir).unwrap();
+        let err = validate_outbox_path(&leaf_dir, true)
+            .expect_err("a user symlinked dir leaf must be refused");
+        assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied, "{err}");
+        assert!(
+            err.to_string()
+                .contains("refusing symlinked outbox ancestor"),
+            "{err}"
+        );
+    }
+
     /// Two independently opened handles over the same directory must not
     /// allocate the same sequence or lose each other's acknowledged prefix
     /// (#8). The OS lock is per operation, so a second handle can coexist
@@ -1786,7 +2217,8 @@ mod tests {
             std::thread::sleep(hold);
             fs2::FileExt::unlock(&holder).expect("release the lock");
         });
-        lock_instance_within(&waiter, std::time::Duration::from_secs(60))
+        let limit = std::time::Duration::from_secs(60);
+        lock_instance_until(&waiter, std::time::Instant::now() + limit, limit)
             .expect("the lock is taken once it is released");
         assert!(
             started.elapsed() >= hold,
@@ -1831,6 +2263,26 @@ mod tests {
         fs2::FileExt::unlock(&holder).expect("release the instance lock");
     }
 
+    /// The requested retry pause never exceeds the time left before the
+    /// deadline (the OS may still wake the thread later).
+    #[test]
+    fn a_retry_pause_never_runs_past_the_deadline() {
+        let now = std::time::Instant::now();
+        assert_eq!(
+            retry_pause(now),
+            std::time::Duration::ZERO,
+            "deadline reached"
+        );
+        let soon = now + std::time::Duration::from_millis(1);
+        assert!(retry_pause(soon) <= std::time::Duration::from_millis(1));
+        let later = now + std::time::Duration::from_secs(60);
+        assert_eq!(
+            retry_pause(later),
+            INSTANCE_LOCK_RETRY,
+            "far from the deadline"
+        );
+    }
+
     /// The unlock guard releases the OS lock during unwinding: the outbox
     /// keeps its descriptor, so an unlock skipped on panic would deadlock
     /// every later operation on this directory.
@@ -1843,6 +2295,8 @@ mod tests {
         }));
         assert!(panicked.is_err(), "the simulated work must panic");
 
+        // Probe from another handle first: a later call on this handle could
+        // take and release a leaked lock and hide it.
         let second = std::fs::OpenOptions::new()
             .read(true)
             .write(true)
@@ -1851,6 +2305,194 @@ mod tests {
         fs2::FileExt::try_lock_exclusive(&second)
             .expect("the panic must not leak the OS instance lock");
         fs2::FileExt::unlock(&second).expect("release");
+
+        // The panic poisoned the gate; the next operation on this handle
+        // still gets in.
+        outbox
+            .with_instance_lock(|| Ok(()))
+            .expect("a poisoned gate is taken anyway");
+    }
+
+    /// Two threads on one handle take turns, and the second still holds the
+    /// OS lock after the first lets go. On Linux and macOS the lock belongs to
+    /// the open file, so without a per-handle gate the second thread would
+    /// enter at once and run unlocked once the first released it, letting
+    /// another handle in alongside.
+    #[test]
+    fn threads_sharing_a_handle_each_hold_the_lock_alone() {
+        let dir = scratch("lock-threads");
+        let outbox = std::sync::Arc::new(EventOutbox::open(&dir).expect("the outbox opens"));
+        let (first_in, first_entered) = std::sync::mpsc::channel();
+        let (let_first_go, first_may_leave) = std::sync::mpsc::channel::<()>();
+        let first = {
+            let outbox = outbox.clone();
+            std::thread::spawn(move || {
+                outbox.with_instance_lock_within(std::time::Duration::from_secs(60), || {
+                    first_in.send(()).expect("report entry");
+                    first_may_leave.recv().expect("wait to leave");
+                    Ok(())
+                })
+            })
+        };
+        first_entered.recv().expect("the first thread enters");
+
+        let (second_in, second_entered) = std::sync::mpsc::channel();
+        let (let_second_go, second_may_leave) = std::sync::mpsc::channel::<()>();
+        let (second_starts, second_started) = std::sync::mpsc::channel();
+        let second = {
+            let outbox = outbox.clone();
+            std::thread::spawn(move || {
+                second_starts.send(()).expect("report the attempt");
+                outbox.with_instance_lock_within(std::time::Duration::from_secs(60), || {
+                    second_in.send(()).expect("report entry");
+                    second_may_leave.recv().expect("wait to leave");
+                    Ok(())
+                })
+            })
+        };
+        // Release the first thread only once the second has found the gate
+        // held, so the test cannot pass by the second simply starting late.
+        second_started.recv().expect("the second thread starts");
+        let waiting_since = std::time::Instant::now();
+        while outbox.gate_waits.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+            assert!(
+                waiting_since.elapsed() < std::time::Duration::from_secs(10),
+                "the second thread never reached the gate"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert!(
+            second_entered.try_recv().is_err(),
+            "the second thread must wait while the first holds the lock"
+        );
+
+        let_first_go.send(()).expect("release the first thread");
+        first.join().expect("first thread").expect("first section");
+        second_entered.recv().expect("the second thread enters");
+        let other = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(dir.join(INSTANCE_LOCK_FILE_NAME))
+            .expect("lock file");
+        let contended = fs2::FileExt::try_lock_exclusive(&other)
+            .expect_err("another handle must not get in while the second thread works");
+        assert!(crate::util::is_lock_contention(&contended), "{contended}");
+
+        let_second_go.send(()).expect("release the second thread");
+        second
+            .join()
+            .expect("second thread")
+            .expect("second section");
+        fs2::FileExt::try_lock_exclusive(&other).expect("the lock is free afterwards");
+        fs2::FileExt::unlock(&other).expect("release");
+    }
+
+    /// A thread behind a wedged holder on the same handle fails with the
+    /// same clear timeout as one behind another handle, instead of hanging.
+    #[test]
+    fn a_thread_behind_a_wedged_holder_on_its_handle_times_out() {
+        let dir = scratch("lock-thread-timeout");
+        let outbox = std::sync::Arc::new(EventOutbox::open(&dir).expect("the outbox opens"));
+        let (holder_in, holder_entered) = std::sync::mpsc::channel();
+        let (let_holder_go, holder_may_leave) = std::sync::mpsc::channel::<()>();
+        let holder = {
+            let outbox = outbox.clone();
+            std::thread::spawn(move || {
+                outbox.with_instance_lock(|| {
+                    holder_in.send(()).expect("report entry");
+                    holder_may_leave.recv().expect("wait to leave");
+                    Ok(())
+                })
+            })
+        };
+        holder_entered.recv().expect("the holder enters");
+
+        let (waited, waiter_done) = std::sync::mpsc::channel();
+        let waiter = {
+            let outbox = outbox.clone();
+            std::thread::spawn(move || {
+                let started = std::time::Instant::now();
+                let outcome = outbox.with_instance_lock(|| Ok(()));
+                waited
+                    .send((outcome, started.elapsed()))
+                    .expect("report the outcome");
+            })
+        };
+        // Bounded, and the holder is told to let go before any assertion, so
+        // a waiter that hangs fails the test instead of hanging it.
+        let outcome = waiter_done.recv_timeout(std::time::Duration::from_secs(10));
+        let_holder_go.send(()).expect("release the holder");
+        let (outcome, elapsed) = outcome.expect("the waiter must give up, not hang");
+        waiter.join().expect("waiter thread");
+        let err = outcome.expect_err("a wedged holder must not be waited on forever");
+        assert!(
+            matches!(err, EventOutboxError::Io(ref e) if e.kind() == std::io::ErrorKind::TimedOut),
+            "the timeout is a clear error: {err:?}"
+        );
+        assert!(
+            elapsed >= INSTANCE_LOCK_TIMEOUT,
+            "the caller waited before giving up: {elapsed:?}"
+        );
+
+        holder
+            .join()
+            .expect("holder thread")
+            .expect("holder section");
+        outbox
+            .with_instance_lock(|| Ok(()))
+            .expect("the lock is free again");
+    }
+
+    /// The gate and the OS lock share one deadline: the OS lock gets only
+    /// what is left of it, never a fresh limit. A call whose deadline has
+    /// already passed, with the gate free and the OS lock held elsewhere,
+    /// gives up at once. Given a fresh 60 s limit it would still be waiting
+    /// when the test's 30 s bound runs out, so the bound separates the two
+    /// with a wide margin.
+    #[test]
+    fn the_os_lock_gets_only_what_is_left_of_the_deadline() {
+        let dir = scratch("lock-shared-deadline");
+        let outbox = std::sync::Arc::new(EventOutbox::open(&dir).expect("the outbox opens"));
+        let other = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(dir.join(INSTANCE_LOCK_FILE_NAME))
+            .expect("lock file");
+        fs2::FileExt::lock_exclusive(&other).expect("another handle holds the OS lock");
+
+        let (done, finished) = std::sync::mpsc::channel();
+        let waiter = {
+            let outbox = outbox.clone();
+            std::thread::spawn(move || {
+                let expired = std::time::Instant::now();
+                let outcome = outbox.with_instance_lock_until(
+                    expired,
+                    std::time::Duration::from_secs(60),
+                    || Ok(()),
+                );
+                done.send(outcome).expect("report the outcome");
+            })
+        };
+        let outcome = finished.recv_timeout(std::time::Duration::from_secs(30));
+        fs2::FileExt::unlock(&other).expect("release the OS lock");
+        let outcome =
+            outcome.expect("an expired deadline gives up at once, not after a fresh limit");
+        waiter.join().expect("waiter thread");
+        let err = outcome.expect_err("the OS lock is held past the deadline");
+        assert!(
+            matches!(err, EventOutboxError::Io(ref e) if e.kind() == std::io::ErrorKind::TimedOut),
+            "the timeout is a clear error: {err:?}"
+        );
+        assert!(
+            err.to_string().contains("outbox advisory lock: still held"),
+            "the gate was free, so the wait ended at the OS lock: {err}"
+        );
+        // A fresh `lock_instance` call would also time out here, but its error
+        // names its own limit; this one must name the caller's.
+        assert!(
+            err.to_string().contains("after 60s"),
+            "the OS lock used the caller's deadline and limit: {err}"
+        );
     }
 
     #[test]
@@ -2319,5 +2961,74 @@ mod tests {
             matches!(refused_again, EventOutboxError::BacklogFull { .. }),
             "the refusal is the documented BacklogFull error: {refused_again:?}"
         );
+    }
+
+    #[test]
+    fn dead_letter_two_handles_retiring_same_seq_write_one_line() {
+        let dir = scratch("dead-letter-dedupe");
+        let h1 = EventOutbox::open(&dir).expect("open h1");
+        let seq = h1.append(EventClass::Mesh, &created("m1")).expect("append");
+        let h2 = EventOutbox::open(&dir).expect("open h2");
+        let r1 = h1
+            .dead_letter(EventClass::Mesh, seq, 3)
+            .expect("h1 dead_letter");
+        let r2 = h2
+            .dead_letter(EventClass::Mesh, seq, 3)
+            .expect("h2 dead_letter");
+        assert!(r1 || r2, "at least one handle must retire seq");
+        let text = std::fs::read_to_string(dir.join(EventOutbox::DEAD_LETTER_FILE))
+            .expect("dead-letter file");
+        assert_eq!(text.lines().count(), 1, "expected 1 line, got: {text}");
+    }
+
+    #[test]
+    fn dead_letter_finds_entry_appended_by_another_handle() {
+        let dir = scratch("dead-letter-cross-handle");
+        let h1 = EventOutbox::open(&dir).expect("open h1");
+        let h2 = EventOutbox::open(&dir).expect("open h2");
+        let seq = h2.append(EventClass::Mesh, &created("m1")).expect("append");
+        let retired = h1
+            .dead_letter(EventClass::Mesh, seq, 3)
+            .expect("h1 dead_letter");
+        assert!(retired, "entry appended via h2 must be found and retired");
+        let text = std::fs::read_to_string(dir.join(EventOutbox::DEAD_LETTER_FILE))
+            .expect("dead-letter file");
+        assert_eq!(text.lines().count(), 1, "expected 1 line, got: {text}");
+    }
+
+    #[test]
+    fn dead_letter_times_out_when_lock_held_without_writing_then_succeeds() {
+        let dir = scratch("dead-letter-lock-timeout");
+        let h1 = EventOutbox::open(&dir).expect("open h1");
+        let h2 = EventOutbox::open(&dir).expect("open h2");
+        let seq = h1.append(EventClass::Mesh, &created("m1")).expect("append");
+        let lock_file = std::fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(dir.join(INSTANCE_LOCK_FILE_NAME))
+            .expect("open lock");
+        lock_instance_until(
+            &lock_file,
+            std::time::Instant::now() + std::time::Duration::from_millis(50),
+            std::time::Duration::from_millis(50),
+        )
+        .expect("hold instance lock");
+        let err = h2.dead_letter(EventClass::Mesh, seq, 3);
+        let dl_exists_while_locked = dir.join(EventOutbox::DEAD_LETTER_FILE).exists();
+        let _ = fs2::FileExt::unlock(&lock_file);
+        assert!(err.is_err(), "dead_letter must time out while lock is held");
+        assert!(
+            !dl_exists_while_locked,
+            "dead_letter must not write while lock is held"
+        );
+        let retired = h2
+            .dead_letter(EventClass::Mesh, seq, 3)
+            .expect("retry after unlock");
+        assert!(retired, "retry after unlock must retire the entry");
+        let text = std::fs::read_to_string(dir.join(EventOutbox::DEAD_LETTER_FILE))
+            .expect("dead-letter file");
+        assert_eq!(text.lines().count(), 1, "expected 1 line, got: {text}");
     }
 }

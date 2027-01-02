@@ -1,3 +1,11 @@
+use super::LadybugStore;
+use super::MemoryPayload;
+use super::ONTOLOGY_MEMORY_TYPE;
+use super::QUARANTINE_NAMESPACE;
+use super::Result;
+use super::RowResult;
+use super::TRUSTED_VAULT_IMPORT_MARKER;
+use super::Value;
 use super::cypher_float_array;
 use super::escape_ladybug_string;
 use super::estimate_memory_write_bytes;
@@ -6,14 +14,6 @@ use super::metadata_claims_vault_provenance;
 use super::parse_metadata_or_warn;
 use super::reject_embedded_namespace;
 use super::strip_vault_provenance;
-use super::LadybugStore;
-use super::MemoryPayload;
-use super::Result;
-use super::RowResult;
-use super::Value;
-use super::ONTOLOGY_MEMORY_TYPE;
-use super::QUARANTINE_NAMESPACE;
-use super::TRUSTED_VAULT_IMPORT_MARKER;
 use lbug::Connection;
 
 impl LadybugStore {
@@ -529,10 +529,10 @@ impl LadybugStore {
         let namespace = namespace.to_string();
         let id = id.to_string();
         let mut candidates = vec![id.clone()];
-        if let Some(aliased) = aliased {
-            if aliased != id {
-                candidates.push(aliased);
-            }
+        if let Some(aliased) = aliased
+            && aliased != id
+        {
+            candidates.push(aliased);
         }
         self.with_conn(move |conn| {
             let safe_ns = escape_ladybug_string(&namespace);
@@ -541,13 +541,13 @@ impl LadybugStore {
                 let query = format!("MATCH (m:Memory) WHERE m.namespace = '{}' AND m.id = '{}' RETURN m.embedding, m.content, m.user_id, m.memory_type, m.agent_name, m.location, m.location_lines, m.metadata", safe_ns, safe_id);
                 let mut result = conn.query(&query)?;
                 let Some(row) = result.next().map(|r| r.row_result()).transpose()? else { continue };
-                if index == 0 {
-                    if let Some(error) = &alias_error {
+                if index == 0
+    && let Some(error) = &alias_error {
+
                         tracing::warn!(
                             "legacy alias lookup failed during read; the direct row answered: {error:#}"
                         );
                     }
-                }
                 let vec = vector_from_value(&row[0])?;
                 let content: String = format!("{}", row[1]);
                 let uid: String = format!("{}", row[2]);
@@ -638,7 +638,7 @@ pub(crate) fn is_retired_at(metadata: &Value, now: i64) -> bool {
 /// and a mesh lifecycle state that says the row is no longer active. This is
 /// the single reading the store, the task gate, and Lock 2 share, so a
 /// marker-only row is retired on every surface, not forgiven on reads.
-pub(super) fn explicit_retirement_marker(metadata: &Value) -> bool {
+pub(crate) fn explicit_retirement_marker(metadata: &Value) -> bool {
     let retired = match metadata.get("retired") {
         Some(Value::Bool(b)) => *b,
         Some(Value::String(s)) => s.eq_ignore_ascii_case("true"),
@@ -709,7 +709,7 @@ pub(crate) fn effective_valid_to(metadata: &Value, now: i64) -> Option<i64> {
 
 /// Whether `superseded_by` names a replacement: any value but null or a
 /// blank string.
-pub(super) fn is_superseded(metadata: &Value) -> bool {
+pub(crate) fn is_superseded(metadata: &Value) -> bool {
     match metadata.get("superseded_by") {
         None | Some(Value::Null) => false,
         Some(Value::String(s)) => !s.trim().is_empty(),

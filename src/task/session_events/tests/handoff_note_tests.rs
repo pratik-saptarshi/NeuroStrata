@@ -56,6 +56,34 @@ async fn compact_writes_a_handoff_and_keeps_the_claim() {
     assert!(c.ended.is_none());
 }
 
+/// A compaction reply names the session's refreshed handoff note, whole, so
+/// harnesses without a post-compaction start frame can show it.
+#[tokio::test]
+async fn compact_reply_names_the_refreshed_handoff() {
+    let f = fixture().await;
+    seed(&f.store, "t-1", ("ses-a", None), &f.root(), NOW).await;
+    seed(&f.store, "t-other", ("ses-b", None), &f.root(), NOW).await;
+    let mut ev = event("compact", "ses-a", &f.root());
+    ev["reason"] = json!("manual");
+    ev["excerpt"] = json!("Wrote the parser");
+    let reply = send(&f, "admin", ev, NOW + 5).await;
+    let handoffs = reply["handoffs"]
+        .as_array()
+        .unwrap_or_else(|| panic!("compact reply carries handoffs: {reply}"));
+    let handoff = handoffs
+        .iter()
+        .find(|h| h["task_id"] == "t-1")
+        .unwrap_or_else(|| panic!("compact reply names refreshed handoff: {reply}"));
+    let saved = notes(&task_of(&f.store, "t-1").await).pop().unwrap();
+    assert_eq!(handoff["reason"], json!("manual"));
+    assert_eq!(handoff["note"], json!(saved), "{handoff}");
+    assert!(saved.starts_with("handoff (manual, "), "{saved}");
+    assert!(
+        !handoffs.iter().any(|h| h["task_id"] == "t-other"),
+        "other session's task stays private: {reply}"
+    );
+}
+
 /// REF-2: an excerpt is untrusted text from another session. It renders
 /// as one quoted line, with the delimiters chat markers are built from
 /// removed and its length reduced to the cross-session cap.
@@ -88,6 +116,103 @@ async fn a_handoff_excerpt_renders_as_inert_quoted_data() {
         quoted.chars().count() <= HANDOFF_EXCERPT_MAX_CHARS,
         "{} chars",
         quoted.chars().count()
+    );
+}
+
+/// A handoff note saved on compact must refresh the session file so the next
+/// session start sees it (the file is the on-disk handoff the hooks read).
+#[tokio::test]
+async fn compact_handoff_refreshes_session_file_handoff_note() {
+    let f = fixture().await;
+    seed(&f.store, "t-note", ("ses-a", None), &f.root(), NOW).await;
+    // The session file names this task/session but carries a stale handoff note.
+    // Compact writes a lifecycle handoff note; refresh must rewrite the file so the
+    // new handoff text is present (not stale, not missing).
+    let session_path = f.repo.path().join(".NeuroStrata/active_session.json");
+    std::fs::create_dir_all(session_path.parent().unwrap()).unwrap();
+    let session_id = "ses-a";
+    std::fs::write(
+        &session_path,
+        json!({
+            "task_id": "t-note",
+            "session_id": session_id,
+            "namespace": NS,
+            "handoff_note": "stale note from before compact"
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let mut ev = event("compact", "ses-a", &f.root());
+    ev["reason"] = json!("manual");
+    ev["excerpt"] = json!("Wrote the parser");
+    send(&f, "admin", ev, NOW + 5).await;
+
+    let file: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&session_path).unwrap()).unwrap();
+    let handoff = file
+        .get("handoff_note")
+        .and_then(|v| v.as_str())
+        .unwrap_or_else(|| panic!("session file missing handoff_note after compact: {file}"));
+    assert_ne!(
+        handoff, "stale note from before compact",
+        "session file stale handoff note was not refreshed after compact: {file}"
+    );
+    assert!(
+        handoff.contains("handoff (manual,"),
+        "compact handoff marker missing from session file handoff_note: {handoff}"
+    );
+    assert!(
+        handoff.contains("Wrote the parser"),
+        "compact handoff excerpt missing from session file handoff_note: {handoff}"
+    );
+    // The file was rewritten for this task (refresh ran), not left untouched.
+    assert_eq!(file.get("task_id").and_then(|v| v.as_str()), Some("t-note"));
+}
+
+/// An end handoff save must also refresh the session file.
+#[tokio::test]
+async fn end_handoff_refreshes_session_file_handoff_note() {
+    let f = fixture().await;
+    seed(&f.store, "t-note-end", ("ses-a", None), &f.root(), NOW).await;
+    let session_path = f.repo.path().join(".NeuroStrata/active_session.json");
+    std::fs::create_dir_all(session_path.parent().unwrap()).unwrap();
+    let session_id = "ses-a";
+    std::fs::write(
+        &session_path,
+        json!({
+            "task_id": "t-note-end",
+            "session_id": session_id,
+            "namespace": NS,
+            "handoff_note": "stale note from before end"
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let mut ev = event("end", "ses-a", &f.root());
+    ev["reason"] = json!("ended");
+    ev["excerpt"] = json!("Finished the parser");
+    send(&f, "admin", ev, NOW + 5).await;
+    let task = task_of(&f.store, "t-note-end").await;
+    let last = notes(&task).pop().unwrap_or_default();
+    assert!(
+        last.starts_with("handoff ("),
+        "end should have written handoff note, got: {last}"
+    );
+
+    let file: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&session_path).unwrap()).unwrap();
+    assert_ne!(
+        file.get("handoff_note").and_then(|v| v.as_str()),
+        Some("stale note from before end"),
+        "session file stale handoff note was not refreshed after end: {file}"
+    );
+    // End refreshes the file (stale note gone). The ended claim is no longer the
+    // active top-level task, so task_id may be cleared by the refresh.
+    assert!(
+        file.get("updated_at").is_some() || file.get("sessions").is_some(),
+        "session file should have been rewritten by refresh: {file}"
     );
 }
 
@@ -140,9 +265,11 @@ async fn only_the_task_worked_on_gets_the_handoff() {
     );
     let newer = task_of(&f.store, "t-new").await;
     let older = task_of(&f.store, "t-old").await;
-    assert!(notes(&newer)
-        .iter()
-        .any(|n| n.starts_with("handoff (compact, ")));
+    assert!(
+        notes(&newer)
+            .iter()
+            .any(|n| n.starts_with("handoff (compact, "))
+    );
     assert!(!notes(&older).iter().any(|n| n.starts_with("handoff (")));
 
     let reply = send(&f, "admin", event("end", "ses-a", &f.root()), NOW + 10).await;
@@ -268,10 +395,12 @@ async fn a_report_without_a_message_keeps_the_last_message_and_its_date() {
     late["occurred_at"] = json!(utc(NOW + 15));
     let reply = send(&f, "admin", late, NOW + 25).await;
     assert_eq!(reply["did"], json!([]), "{reply}");
-    assert!(notes(&task_of(&f.store, "t-1").await)
-        .pop()
-        .unwrap()
-        .contains("Wrote the parser"));
+    assert!(
+        notes(&task_of(&f.store, "t-1").await)
+            .pop()
+            .unwrap()
+            .contains("Wrote the parser")
+    );
 }
 
 #[tokio::test]
@@ -370,7 +499,8 @@ async fn the_handoff_lists_the_sessions_paths() {
         .map(|i| row("ses-a", &format!("src/f{i}.rs")))
         .collect();
     queries.push(row("ses-b", "src/not_mine.rs"));
-    queries.push(json!({ "ts": 1, "tool": "neurostrata_search_memory", "query": "free text", "session_id": "ses-a" }));
+    let session_id = "ses-a";
+    queries.push(json!({ "ts": 1, "tool": "neurostrata_search_memory", "query": "free text", "session_id": session_id }));
     std::fs::write(
         ns_dir.join("session_queries.json"),
         json!({ "queries": queries }).to_string(),
@@ -524,4 +654,66 @@ async fn a_successor_start_carries_the_predecessors_excerpt() {
         "the end lands"
     );
     assert_eq!(handoff_count(&task), 1, "the excerpt is not written twice");
+}
+
+/// A later handoff replaces the earlier one in its slot: the paged read finds
+/// the new text at the same index, ahead of notes written after it, and the
+/// history does not grow (neurostrata-7psu).
+#[tokio::test]
+async fn a_replaced_handoff_keeps_its_index_in_paged_reads() {
+    use crate::task::notes_page::{NotesPaging, put_page, put_recent};
+    let f = fixture().await;
+    seed(&f.store, "t-held", ("ses-a", None), &f.root(), NOW).await;
+    let mut compact = event("compact", "ses-a", &f.root());
+    compact["excerpt"] = json!("Wrote the parser");
+    send(&f, "admin", compact.clone(), NOW + 5).await;
+    let page_for = |task: &Value, query: &str| {
+        let notes = task["history"].as_array().unwrap().clone();
+        let mut obj = Map::new();
+        let paging = NotesPaging {
+            before: None,
+            limit: 5,
+            query: Some(query.to_lowercase()),
+        };
+        put_page(&mut obj, &notes, &paging);
+        obj
+    };
+    let task = task_of(&f.store, "t-held").await;
+    let first = page_for(&task, "wrote the parser");
+    let index = first["history"][0]["index"].as_u64().expect("index");
+    let count = first["history_count"].clone();
+
+    // Six later notes, then a compaction with news.
+    let mut stored = f.store.get(NS, "t-held").await.unwrap().unwrap();
+    for n in 0..6 {
+        stored.1.metadata["task"]["history"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({ "note": format!("note {n}"), "at": utc(NOW + 6 + n) }));
+    }
+    f.store
+        .upsert(NS, "t-held", stored.0, stored.1)
+        .await
+        .unwrap();
+    compact["excerpt"] = json!("Wrote the lexer");
+    send(&f, "admin", compact, NOW + 20).await;
+
+    let task = task_of(&f.store, "t-held").await;
+    let second = page_for(&task, "wrote the lexer");
+    assert_eq!(second["history"][0]["index"], json!(index), "{second:?}");
+    assert!(
+        page_for(&task, "wrote the parser")["history"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        second["history_count"].as_u64().unwrap(),
+        count.as_u64().unwrap() + 6
+    );
+    // The default read shows it as last_handoff: its index is below the
+    // latest five, though it is the newest note.
+    let mut obj = Map::new();
+    put_recent(&mut obj, task["history"].as_array().unwrap());
+    assert_eq!(obj["last_handoff"]["index"], json!(index), "{obj:?}");
 }

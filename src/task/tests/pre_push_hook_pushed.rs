@@ -1,4 +1,4 @@
-use super::{git_stdout_in, hook_bash, write_exec_hook, SCAFFOLDED_PRE_PUSH_HOOK};
+use super::{SCAFFOLDED_PRE_PUSH_HOOK, git_stdout_in, hook_bash, write_exec_hook};
 
 const STUB: &str = r#"#!/bin/sh
 echo "$*" >> "$STUB_LOG"
@@ -107,6 +107,8 @@ fn run_hook(stdin: &str, envs: &[(&str, &str)]) -> Option<Run> {
 }
 
 const REFS: &str = "refs/heads/main 1111111111111111111111111111111111111111 refs/heads/main 0000000000000000000000000000000000000000\n";
+/// How the hook names REFS' one pushed ref to `task gate` (#1076).
+const REF_ARGS: &str = "--rev 1111111111111111111111111111111111111111 --ref refs/heads/main";
 
 #[test]
 fn hook_gates_each_printed_namespace_strict() {
@@ -121,7 +123,7 @@ fn hook_gates_each_printed_namespace_strict() {
     );
     let want: Vec<String> = [run.folder.as_str(), "alpha", "beta"]
         .iter()
-        .map(|ns| format!("{ns} --strict"))
+        .map(|ns| format!("{ns} {REF_ARGS} --strict"))
         .collect();
     assert_eq!(
         run.gates, want,
@@ -175,8 +177,8 @@ fn no_marker_gates_exactly_folder_name_and_resolved_namespace() {
     assert_eq!(
         run.gates,
         vec![
-            format!("{} --strict", run.folder),
-            "example-project --strict".to_string()
+            format!("{} {REF_ARGS} --strict", run.folder),
+            format!("example-project {REF_ARGS} --strict")
         ]
     );
 }
