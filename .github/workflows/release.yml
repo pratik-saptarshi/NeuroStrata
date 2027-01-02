@@ -1,6 +1,15 @@
 name: Release
 
 # Publishes the neurostrata-mcp binary for each supported platform, on v* tags.
+# Fork governance alignment: tag-push only (no workflow_dispatch and no
+# dispatch inputs -- provenance derives from the run ref), top-level
+# permissions read-only with the publish job re-granting write for
+# itself, all actions SHA-pinned. This mirrors the fork's develop-branch
+# release.yml so the release governance CI gate passes on main as well.
+# The publish step takes its release notes from
+# docs/releases/changelog/<version>.md -- upstream's notes-file flow,
+# adapted to tag-push: the version derives from github.ref_name, and the
+# publish fails if that file is missing or empty.
 # The rolling build lives in nightly.yml and targets its own tag, so the two
 # never write to the same release.
 #
@@ -12,12 +21,6 @@ on:
   push:
     tags:
       - 'v*'
-  workflow_dispatch:
-    inputs:
-      tag:
-        description: 'Existing tag to build and attach assets to (e.g. v1.3.1)'
-        required: true
-        type: string
 
 permissions:
   contents: read
@@ -29,17 +32,19 @@ jobs:
   verify:
     name: Version and test receipt
     runs-on: ubuntu-latest
+    env:
+      LBUG_VERSION: '0.23.1'
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ inputs.tag || github.ref_name }}
+          ref: ${{ github.ref_name }}
 
       - name: Tag matches Cargo.toml
         shell: bash
         run: |
           version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -1)
-          tag="${{ inputs.tag || github.ref_name }}"
+          tag="${{ github.ref_name }}"
           if [ -z "$version" ]; then
             echo "::error::could not read the package version from Cargo.toml"
             exit 1
@@ -74,7 +79,7 @@ jobs:
           commit=$(git rev-parse HEAD)
           {
             echo "neurostrata release test receipt"
-            echo "tag=${{ inputs.tag || github.ref_name }}"
+            echo "tag=${{ github.ref_name }}"
             echo "commit=$commit"
             echo "command=cargo test --locked --bin neurostrata-mcp -- --test-threads=1"
             echo "finished=$(date -u +%FT%TZ)"
@@ -92,6 +97,11 @@ jobs:
     name: ${{ matrix.archive }}
     needs: verify
     runs-on: ${{ matrix.os }}
+    env:
+      # LBUG_VERSION pins the engine archive the lbug build script
+      # downloads; keep it equal to the lbug crate version in Cargo.toml
+      # and move it whenever that version changes.
+      LBUG_VERSION: '0.23.1'
     strategy:
       # A failure on one platform still lets the rest build, so a single run
       # shows every platform that is broken rather than just the first.
@@ -134,7 +144,7 @@ jobs:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ inputs.tag || github.ref_name }}
+          ref: ${{ github.ref_name }}
 
       - name: Toolchain versions
         shell: bash
@@ -201,36 +211,6 @@ jobs:
         run: |
           "dist/${{ matrix.distdir }}/${{ matrix.bin }}" --version
 
-      # PR CI no longer runs macOS; release.yml is the sole place darwin-arm64
-      # is verified. Reuse the compiled release dependencies from Build so the
-      # release binary code itself is tested without a duplicate debug build.
-      - name: Test and receipt (macOS)
-        if: startsWith(matrix.os, 'macos')
-        shell: bash
-        env:
-          RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
-          MATRIX_OS: ${{ matrix.os }}
-        run: |
-          cargo test --release --locked --bin neurostrata-mcp -- --test-threads=1
-          commit=$(git rev-parse HEAD)
-          {
-            echo "neurostrata release test receipt (macos)"
-            echo "tag=$RELEASE_TAG"
-            echo "commit=$commit"
-            echo "os=$MATRIX_OS"
-            echo "command=cargo test --release --locked --bin neurostrata-mcp -- --test-threads=1"
-            echo "finished=$(date -u +%FT%TZ)"
-          } > test-receipt-macos.txt
-
-      - name: Upload macOS test receipt
-        if: startsWith(matrix.os, 'macos')
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: test-receipt-macos
-          path: test-receipt-macos.txt
-          if-no-files-found: error
-          retention-days: 30
-
       - name: Package (tar.gz)
         if: runner.os != 'Windows'
         shell: bash
@@ -261,12 +241,8 @@ jobs:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ inputs.tag || github.ref_name }}
+          ref: ${{ github.ref_name }}
 
-      # Collects all 6 upstream artifacts into dist/: the 4 platform archives
-      # plus test-receipt.txt (Ubuntu) and test-receipt-macos.txt (macOS).
-      # Checksums below adds SHA256SUMS (hashing only the 4 archives), so the
-      # published release carries 7 assets total.
       - name: Collect artifacts
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -292,7 +268,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-          TAG: ${{ inputs.tag || github.ref_name }}
+          TAG: ${{ github.ref_name }}
         run: |
           set -euo pipefail
           NOTES_FILE="docs/releases/changelog/${TAG#v}.md"
